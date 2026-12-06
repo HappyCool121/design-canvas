@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+}
+
+.canvas-dot-grid {
+  background-color: #f4f5f7;
+  background-image: radial-gradient(circle, #cbd5e1 1.15px, transparent 1.15px);
+}
+
+@keyframes pinPop {
+  0% {
+    transform: translate(-50%, -50%) scale(0.65);
+    opacity: 0;
+  }
+  70% {
+    transform: translate(-50%, -50%) scale(1.08);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
+  }
+}
+
+.animate-pin-pop {
+  animation: pinPop 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
