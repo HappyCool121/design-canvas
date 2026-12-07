@@ -5,16 +5,19 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  History,
   Layers,
   Maximize2,
   Minus,
   PanelRight,
   Plus,
   Snowflake,
+  Undo2,
   Wifi,
   WifiOff,
   Zap,
 } from "lucide-react";
+import { FOCUS_COLOR_THEMES } from "../canvas/focusColors";
 import { useCanvasStore, type CanvasPerfMode } from "../store/useCanvasStore";
 import { zoomAtPoint } from "../canvas/viewport";
 
@@ -32,12 +35,16 @@ export function TopBar({ containerRef }: TopBarProps) {
     showPins,
     inspectorOpen,
     recentActivity,
+    historyEntries,
+    historyConflicts,
     renameBoard,
     setViewport,
     setPerfMode,
     fitToContent,
     toggleShowPins,
     toggleInspector,
+    openPanelTab,
+    undoLastVersion,
     setAgentModalOpen,
   } = useCanvasStore();
 
@@ -79,9 +86,17 @@ export function TopBar({ containerRef }: TopBarProps) {
   };
 
   const openThreadCount = (document?.threads ?? []).filter((t) => t.status === "open").length;
-  const focusedCount =
-    (document?.focus?.nodeIds.length ?? 0) + (document?.focus?.groupIds.length ?? 0);
+  const focusSessions = document?.focusSessions ?? [];
+  const activeFocusSession =
+    focusSessions.find((s) => s.id === document?.activeFocusSessionId) ?? focusSessions[0] ?? null;
+  const focusedCount = focusSessions.reduce(
+    (sum, s) => sum + s.nodeIds.length + s.groupIds.length,
+    0,
+  );
   const totalWebPreviews = (document?.nodes ?? []).filter((n) => n.type === "web-preview").length;
+  const latestUndoable = historyEntries.find(
+    (e) => e.action !== "canvas:init" && e.action !== "checkpoint:created" && e.changeCount > 0,
+  );
 
   const perfOptions: { id: CanvasPerfMode; label: string; title: string }[] = [
     {
@@ -159,6 +174,61 @@ export function TopBar({ containerRef }: TopBarProps) {
             </>
           )}
         </div>
+
+        <div className="h-4 w-px bg-slate-200" />
+
+        {/* Version History Pill + Quick Undo */}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => openPanelTab("history")}
+            title="Open Version History & Diffs"
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+              historyConflicts.length > 0
+                ? "bg-amber-100 text-amber-900 hover:bg-amber-200/80"
+                : "bg-slate-100 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700"
+            }`}
+          >
+            <History className="h-3 w-3" />
+            <span>v{document?.currentVersion ?? 1}</span>
+            {historyConflicts.length > 0 && (
+              <span className="rounded-full bg-amber-600 px-1 text-[9px] font-bold text-white">
+                {historyConflicts.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void undoLastVersion()}
+            disabled={!latestUndoable}
+            title={
+              latestUndoable
+                ? `Undo v${latestUndoable.version}: ${latestUndoable.summary} (⌘Z)`
+                : "No recent change to undo"
+            }
+            className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {activeFocusSession && focusSessions.length > 1 && (
+          <>
+            <div className="hidden xl:block h-4 w-px bg-slate-200" />
+            <button
+              type="button"
+              onClick={() => openPanelTab("focus")}
+              title={`Active focus session: ${activeFocusSession.name} (click to switch)`}
+              className="hidden xl:inline-flex items-center gap-1.5 rounded-lg bg-slate-100/90 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${FOCUS_COLOR_THEMES[activeFocusSession.color].dot}`}
+              />
+              <span className="max-w-28 truncate">{activeFocusSession.name}</span>
+            </button>
+          </>
+        )}
       </div>
 
       {/* Center Live Agent Activity Toast */}

@@ -284,4 +284,152 @@ describe("CanvasStore", () => {
       expect(fs.existsSync(posterPath)).toBe(false);
     }
   });
+
+  it("migrates legacy single-focus canvas.json into named focusSessions cleanly", () => {
+    const dir = makeTempDir();
+    const legacyDoc = {
+      id: "default",
+      name: "Legacy Board",
+      nextPinNumber: 1,
+      nodes: [
+        {
+          id: "n1",
+          type: "note",
+          title: "Old Note",
+          description: "",
+          content: "hello",
+          color: "amber",
+          x: 10,
+          y: 20,
+          width: 280,
+          height: 200,
+          zIndex: 1,
+          createdBy: "human",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      groups: [],
+      threads: [],
+      focus: {
+        nodeIds: ["n1"],
+        groupIds: [],
+        note: "Legacy cue",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    fs.writeFileSync(path.join(dir, "canvas.json"), JSON.stringify(legacyDoc, null, 2), "utf-8");
+
+    const store = new CanvasStore(dir);
+    const doc = store.getCanvas();
+    expect(doc.focusSessions).toHaveLength(1);
+    expect(doc.focusSessions[0].name).toBe("Default");
+    expect(doc.focusSessions[0].nodeIds).toEqual(["n1"]);
+    expect(doc.focusSessions[0].note).toBe("Legacy cue");
+    expect(doc.focus.nodeIds).toEqual(["n1"]);
+    expect(doc.currentVersion).toBe(1);
+  });
+
+  it("records detailed version diffs, detects multi-agent conflicts, restores deleted media assets, and supports surgical & full reverts", async () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+
+    const png = await sharp({
+      create: { width: 120, height: 120, channels: 4, background: { r: 16, g: 185, b: 129, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const img = await store.addImageNodeFromBuffer({
+      buffer: png,
+      filename: "logo.png",
+      mimeType: "image/png",
+      title: "Brand Logo",
+    });
+    const imgDiskPath = store.getAssetDiskPath(img);
+    store.createThread({
+      anchor: { kind: "node-point", nodeId: img.id, nx: 0.5, ny: 0.5 },
+      body: "Sharpen icon edges",
+    });
+
+    const preview = store.addWebPreviewNode({
+      source: { kind: "html", html: "<div>\n  <h1>Hello</h1>\n  <p>Original</p>\n</div>" },
+      title: "Landing Preview",
+    });
+
+    const cp = store.createCheckpoint({ label: "Clean Baseline", note: "Before multi-agent pass" });
+    expect(cp.isCheckpoint).toBe(true);
+    expect(cp.checkpointLabel).toBe("Clean Baseline");
+
+    // Agent A updates title & HTML
+    const agentA = { role: "agent" as const, agentName: "agent-a", isHardBound: false };
+    const agentB = { role: "agent" as const, agentName: "agent-b", isHardBound: false };
+
+    store.updateNode(
+      preview.id,
+      {
+        title: "Landing Hero A",
+        source: { kind: "html", html: "<div>\n  <h1>Hello A</h1>\n  <p>Original</p>\n</div>" },
+      },
+      agentA,
+    );
+    const vAgentA = store.getCanvas().currentVersion;
+
+    // Agent B updates description (different field on same preview) -> creates multi-agent conflict flag
+    store.updateNode(preview.id, { description: "Added responsive notes by B" }, agentB);
+    const vAgentB = store.getCanvas().currentVersion;
+
+    // Inspect exact diff documentation on vAgentA
+    const detailA = store.getVersion(vAgentA);
+    expect(detailA).not.toBeNull();
+    const htmlField = detailA!.changes[0].fields.find((f) => f.field === "source.html");
+    expect(htmlField?.diffText).toContain("-   <h1>Hello</h1>");
+    expect(htmlField?.diffText).toContain("+   <h1>Hello A</h1>");
+
+    // Multi-agent conflict detector flags Landing Preview
+    const hist = store.listHistory();
+    expect(hist.conflicts.some((c) => c.entityId === preview.id && c.actors.length >= 2)).toBe(true);
+
+    // Compare checkpoint -> vAgentB
+    const cmp = store.compareVersions(cp.version, vAgentB);
+    expect(cmp.actors).toContain("agent-a");
+    expect(cmp.actors).toContain("agent-b");
+    expect(cmp.changes.some((c) => c.entityId === preview.id)).toBe(true);
+
+    // Surgical undo of Agent A's version reverts title & HTML while KEEPING Agent B's description!
+    store.revertVersion(vAgentA, { mode: "surgical", restoreMode: "undo-change" });
+    const afterSurgical = store.getNode(preview.id);
+    expect(afterSurgical?.title).toBe("Landing Preview");
+    expect(afterSurgical?.description).toBe("Added responsive notes by B");
+    expect(
+      afterSurgical?.type === "web-preview" &&
+        afterSurgical.source.kind === "html" &&
+        afterSurgical.source.html,
+    ).toContain("<h1>Hello</h1>");
+
+    // Delete image node -> asset moves to archive, threads cascade-deleted
+    store.deleteNode(img.id);
+    const deleteImgVer = store.getCanvas().currentVersion;
+    expect(fs.existsSync(imgDiskPath)).toBe(false);
+    expect(store.getThreadsForNode(img.id)).toHaveLength(0);
+
+    // Surgical undo of image deletion restores node, PNG file on disk, AND cascade-deleted pin thread!
+    store.revertVersion(deleteImgVer, { mode: "surgical", entityKind: "node", entityId: img.id });
+    expect(store.getNode(img.id)?.title).toBe("Brand Logo");
+    expect(fs.existsSync(imgDiskPath)).toBe(true);
+    expect(store.getThreadsForNode(img.id)).toHaveLength(1);
+
+    // Full-board restore back to Clean Baseline checkpoint (non-destructive -> increments version)
+    const beforeFullVer = store.getCanvas().currentVersion;
+    const fullRes = store.revertVersion(cp.version, { mode: "full" });
+    expect(fullRes.version.version).toBe(beforeFullVer + 1);
+    expect(fullRes.version.revertedFromVersion).toBe(cp.version);
+    expect(store.getNode(preview.id)?.description).toBe("");
+
+    // Reload from disk and verify history persisted across restart
+    const reloaded = new CanvasStore(dir);
+    expect(reloaded.getCanvas().currentVersion).toBe(fullRes.version.version);
+    expect(reloaded.listHistory().entries.length).toBeGreaterThanOrEqual(7);
+  });
 });

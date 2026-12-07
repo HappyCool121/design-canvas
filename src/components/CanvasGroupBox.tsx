@@ -8,11 +8,13 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  Lock,
   Maximize2,
   StickyNote,
   Ungroup,
 } from "lucide-react";
 import type { CanvasGroup, CanvasNode, GroupColor } from "../../shared/types";
+import { FOCUS_COLOR_THEMES, type FocusBadgeInfo } from "../canvas/focusColors";
 import type { CanvasTool } from "../store/useCanvasStore";
 
 interface CanvasGroupBoxProps {
@@ -23,6 +25,9 @@ interface CanvasGroupBoxProps {
   tool: CanvasTool;
   selected: boolean;
   isFocused: boolean;
+  focusBadges?: FocusBadgeInfo[];
+  isActiveSessionFocused?: boolean;
+  activeFocusSessionName?: string;
   isDimmed: boolean;
   isDropTarget: boolean;
   onSelect: () => void;
@@ -117,6 +122,9 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
   tool,
   selected,
   isFocused,
+  focusBadges = [],
+  isActiveSessionFocused,
+  activeFocusSessionName = "Default",
   isDimmed,
   isDropTarget,
   onSelect,
@@ -299,7 +307,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
           onPointerDown={startDrag}
           className={`overflow-hidden rounded-2xl border bg-white shadow-lg shadow-slate-900/8 transition-shadow ${
             isFocused
-              ? "border-amber-500 focus-spotlight-ring"
+              ? `${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].borderClass} ${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].ringClass}`
               : selected
                 ? theme.borderSelected
                 : "border-slate-200/90 hover:border-slate-300"
@@ -353,12 +361,23 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                         {openPinCount} {openPinCount === 1 ? "pin" : "pins"}
                       </span>
                     )}
-                    {isFocused && (
+                    {isFocused && focusBadges.length > 0 ? (
+                      focusBadges.slice(0, 2).map((badge) => (
+                        <span
+                          key={badge.id}
+                          className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.2 font-semibold ${FOCUS_COLOR_THEMES[badge.color].pill}`}
+                        >
+                          <Crosshair className="h-2.5 w-2.5" />
+                          <span className="max-w-20 truncate">{badge.name}</span>
+                          {badge.locked && <Lock className="h-2.5 w-2.5" />}
+                        </span>
+                      ))
+                    ) : isFocused ? (
                       <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.2 font-semibold text-amber-800">
                         <Crosshair className="h-2.5 w-2.5" />
                         Focused
                       </span>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               </div>
@@ -544,12 +563,24 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
               {openPinCount} {openPinCount === 1 ? "pin" : "pins"}
             </span>
           )}
-          {isFocused && (
+          {isFocused && focusBadges.length > 0 ? (
+            focusBadges.slice(0, 2).map((badge) => (
+              <span
+                key={badge.id}
+                title={`Focus session: ${badge.name} (${badge.restrictionMode}${badge.locked ? ", exclusively write-locked" : ""})`}
+                className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.2 text-[10px] font-semibold ${FOCUS_COLOR_THEMES[badge.color].pill}`}
+              >
+                <Crosshair className="h-2.5 w-2.5" />
+                <span className="max-w-24 truncate">{badge.name}</span>
+                {badge.locked && <Lock className="h-2.5 w-2.5" />}
+              </span>
+            ))
+          ) : isFocused ? (
             <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.2 text-[10px] font-semibold text-amber-800">
               <Crosshair className="h-2.5 w-2.5" />
               Focused
             </span>
-          )}
+          ) : null}
         </div>
 
         {/* Group Actions */}
@@ -580,15 +611,21 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
           <button
             type="button"
             onClick={onToggleFocus}
-            title={isFocused ? "Remove group from Agent Focus" : "Highlight group for Agent Focus (F)"}
+            title={
+              (isActiveSessionFocused ?? isFocused)
+                ? `Remove group from "${activeFocusSessionName}"`
+                : `Add group to "${activeFocusSessionName}" (F)`
+            }
             className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-              isFocused
-                ? "bg-amber-500 text-white shadow-2xs"
+              (isActiveSessionFocused ?? isFocused)
+                ? FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].activeButton
                 : "text-slate-600 hover:bg-amber-50 hover:text-amber-700"
             }`}
           >
             <Crosshair className="h-3 w-3" />
-            <span className="hidden sm:inline">{isFocused ? "Focused" : "Focus"}</span>
+            <span className="hidden sm:inline">
+              {(isActiveSessionFocused ?? isFocused) ? "Focused" : "Focus"}
+            </span>
           </button>
 
           <button

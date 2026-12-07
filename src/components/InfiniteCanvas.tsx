@@ -11,6 +11,7 @@ import {
   Upload,
 } from "lucide-react";
 import type { CanvasNode, CommentAnchor, CommentThread, WebPreviewNode } from "../../shared/types";
+import type { FocusBadgeInfo } from "../canvas/focusColors";
 import { isSupportedMediaFile } from "../canvas/media";
 import { useCanvasStore } from "../store/useCanvasStore";
 import {
@@ -54,6 +55,7 @@ export function InfiniteCanvas({
     showPins,
     videoSeekRequest,
     focusSpotlightDim,
+    focusDimMode,
     setViewport,
     setLivePreviewCount,
     setTool,
@@ -82,6 +84,7 @@ export function InfiniteCanvas({
     deleteGroup,
     focusCurrentSelection,
     toggleFocusItems,
+    undoLastVersion,
     submitDraftPin,
     replyThread,
     setThreadStatus,
@@ -187,6 +190,12 @@ export function InfiniteCanvas({
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z") && !e.shiftKey) {
+        e.preventDefault();
+        void undoLastVersion();
+        return;
+      }
+
       if ((e.metaKey || e.ctrlKey) && (e.key === "g" || e.key === "G")) {
         e.preventDefault();
         if (e.shiftKey) {
@@ -278,6 +287,7 @@ export function InfiniteCanvas({
     setDraftPin,
     setTool,
     setWebPreviewModalOpen,
+    undoLastVersion,
   ]);
 
   // Global Cmd/Ctrl+V image or video paste directly onto viewport center
@@ -511,8 +521,76 @@ export function InfiniteCanvas({
 
   const nodes = document?.nodes ?? [];
   const groups = document?.groups ?? [];
-  const focusNodeSet = useMemo(() => new Set(document?.focus?.nodeIds ?? []), [document?.focus?.nodeIds]);
-  const focusGroupSet = useMemo(() => new Set(document?.focus?.groupIds ?? []), [document?.focus?.groupIds]);
+  const focusSessions = document?.focusSessions ?? [];
+  const activeFocusSession = useMemo(
+    () => focusSessions.find((s) => s.id === document?.activeFocusSessionId) ?? focusSessions[0] ?? null,
+    [focusSessions, document?.activeFocusSessionId],
+  );
+  const activeFocusNodeSet = useMemo(
+    () => new Set(activeFocusSession?.nodeIds ?? document?.focus?.nodeIds ?? []),
+    [activeFocusSession?.nodeIds, document?.focus?.nodeIds],
+  );
+  const activeFocusGroupSet = useMemo(
+    () => new Set(activeFocusSession?.groupIds ?? document?.focus?.groupIds ?? []),
+    [activeFocusSession?.groupIds, document?.focus?.groupIds],
+  );
+  const focusBadgesByGroup = useMemo(() => {
+    const map = new Map<string, FocusBadgeInfo[]>();
+    for (const session of focusSessions) {
+      const isActiveSession = session.id === activeFocusSession?.id;
+      for (const gid of session.groupIds) {
+        const list = map.get(gid) ?? [];
+        list.push({
+          id: session.id,
+          name: session.name,
+          color: session.color,
+          locked: session.exclusiveWriteLock,
+          restrictionMode: session.restrictionMode,
+          isActiveSession,
+        });
+        map.set(gid, list);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => Number(b.isActiveSession) - Number(a.isActiveSession));
+    }
+    return map;
+  }, [focusSessions, activeFocusSession?.id]);
+
+  const focusBadgesByNode = useMemo(() => {
+    const map = new Map<string, FocusBadgeInfo[]>();
+    for (const node of nodes) {
+      const badges: FocusBadgeInfo[] = [];
+      for (const session of focusSessions) {
+        const matched =
+          session.nodeIds.includes(node.id) ||
+          Boolean(node.groupId && session.groupIds.includes(node.groupId));
+        if (!matched) continue;
+        badges.push({
+          id: session.id,
+          name: session.name,
+          color: session.color,
+          locked: session.exclusiveWriteLock,
+          restrictionMode: session.restrictionMode,
+          isActiveSession: session.id === activeFocusSession?.id,
+        });
+      }
+      if (badges.length > 0) {
+        badges.sort((a, b) => Number(b.isActiveSession) - Number(a.isActiveSession));
+        map.set(node.id, badges);
+      }
+    }
+    return map;
+  }, [nodes, focusSessions, activeFocusSession?.id]);
+
+  const focusNodeSet = useMemo(
+    () => (focusDimMode === "active-session" ? activeFocusNodeSet : new Set(focusBadgesByNode.keys())),
+    [focusDimMode, activeFocusNodeSet, focusBadgesByNode],
+  );
+  const focusGroupSet = useMemo(
+    () => (focusDimMode === "active-session" ? activeFocusGroupSet : new Set(focusBadgesByGroup.keys())),
+    [focusDimMode, activeFocusGroupSet, focusBadgesByGroup],
+  );
   const selectedNodeSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
 
   const hasAnyFocus = focusNodeSet.size > 0 || focusGroupSet.size > 0;
@@ -854,9 +932,10 @@ export function InfiniteCanvas({
         {/* Collapsible Bounding-Box Groups */}
         {groups.map((group) => {
           const members = membersByGroup.get(group.id) ?? [];
-          const isGroupFocused =
+          const groupBadges = focusBadgesByGroup.get(group.id) ?? [];
+          const isGroupInDimTarget =
             focusGroupSet.has(group.id) || members.some((m) => focusNodeSet.has(m.id));
-          const isDimmed = focusSpotlightDim && hasAnyFocus && !isGroupFocused;
+          const isDimmed = focusSpotlightDim && hasAnyFocus && !isGroupInDimTarget;
           return (
             <CanvasGroupBox
               key={group.id}
@@ -866,7 +945,10 @@ export function InfiniteCanvas({
               zoom={viewport.zoom}
               tool={effectiveHand ? "hand" : tool}
               selected={selectedGroupId === group.id}
-              isFocused={focusGroupSet.has(group.id)}
+              isFocused={groupBadges.length > 0}
+              focusBadges={groupBadges}
+              isActiveSessionFocused={activeFocusGroupSet.has(group.id)}
+              activeFocusSessionName={activeFocusSession?.name ?? "Default"}
               isDimmed={isDimmed}
               isDropTarget={dropTargetGroupId === group.id}
               onSelect={() => selectGroup(group.id)}
@@ -892,9 +974,12 @@ export function InfiniteCanvas({
 
         {/* Canvas Nodes (members of collapsed groups are completely unmounted for 0 GPU cost!) */}
         {uncollapsedNodes.map((node) => {
-          const isNodeFocused =
+          const nodeBadges = focusBadgesByNode.get(node.id) ?? [];
+          const isNodeInDimTarget =
             focusNodeSet.has(node.id) || Boolean(node.groupId && focusGroupSet.has(node.groupId));
-          const isDimmed = focusSpotlightDim && hasAnyFocus && !isNodeFocused;
+          const isDimmed = focusSpotlightDim && hasAnyFocus && !isNodeInDimTarget;
+          const isNodeInActiveSession =
+            activeFocusNodeSet.has(node.id) || Boolean(node.groupId && activeFocusGroupSet.has(node.groupId));
           const shouldMountLive =
             node.type === "web-preview" ? previewRenderPlan.liveIds.has(node.id) : false;
           const snapshotReason =
@@ -908,7 +993,10 @@ export function InfiniteCanvas({
               zoom={viewport.zoom}
               tool={effectiveHand ? "hand" : tool}
               selected={selectedNodeSet.has(node.id)}
-              isFocused={isNodeFocused}
+              isFocused={nodeBadges.length > 0}
+              focusBadges={nodeBadges}
+              isActiveSessionFocused={isNodeInActiveSession}
+              activeFocusSessionName={activeFocusSession?.name ?? "Default"}
               isDimmed={isDimmed}
               showPins={showPins}
               activeThreadId={activeThreadId}

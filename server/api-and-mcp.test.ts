@@ -430,4 +430,233 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
     expect(agentVideo.title).toBe("Agent Placed Video");
     expect(agentVideo.loop).toBe(false);
   }, 35_000);
+
+  it("coordinates two sandboxed MCP agents with named focus sessions, exclusive locks, and version history revert", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-multi-agent-test-"));
+    const { httpServer, wss } = createCanvasApp({ dataDir, serveStaticDist: false });
+
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
+    cleanups.push(async () => {
+      wss.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const wsMessages: ServerWsMessage[] = [];
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.on("message", (data) => {
+      wsMessages.push(JSON.parse(String(data)) as ServerWsMessage);
+    });
+    cleanups.push(() => ws.close());
+
+    // Helper to call scoped HTTP MCP URL
+    async function callScopedMcp(
+      endpointUrl: string,
+      toolName: string,
+      args: Record<string, unknown>,
+      id: number,
+    ) {
+      const res = await fetch(endpointUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: toolName, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const ct = res.headers.get("content-type") || "";
+      const raw = await res.text();
+      if (ct.includes("text/event-stream")) {
+        const line = raw
+          .split("\n")
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trim())
+          .pop();
+        return JSON.parse(line || "{}");
+      }
+      return JSON.parse(raw);
+    }
+
+    // 1. Human creates two nodes and two named focus sessions via REST
+    const heroNode = (await (
+      await fetch(`${baseUrl}/api/nodes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "note", title: "Hero Card", content: "Original Hero" }),
+      })
+    ).json()) as { id: string };
+
+    const sidebarNode = (await (
+      await fetch(`${baseUrl}/api/nodes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "note", title: "Sidebar Card", content: "Original Sidebar" }),
+      })
+    ).json()) as { id: string };
+
+    const heroSessionRes = await fetch(`${baseUrl}/api/focus-sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Hero",
+        color: "indigo",
+        nodeIds: [heroNode.id],
+        restrictionMode: "write-scoped",
+        allowCreate: true,
+        exclusiveWriteLock: true,
+        assignedAgent: "claude-hero",
+      }),
+    });
+    expect(heroSessionRes.status).toBe(201);
+
+    const sidebarSessionRes = await fetch(`${baseUrl}/api/focus-sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Sidebar",
+        color: "emerald",
+        nodeIds: [sidebarNode.id],
+        restrictionMode: "isolated",
+        allowCreate: true,
+        exclusiveWriteLock: false,
+        assignedAgent: "codex-sidebar",
+      }),
+    });
+    expect(sidebarSessionRes.status).toBe(201);
+
+    const heroMcpUrl = `${baseUrl}/mcp?focus=Hero&agent=claude-hero`;
+    const sidebarMcpUrl = `${baseUrl}/mcp?focus=Sidebar&agent=codex-sidebar`;
+    const unscopedMcpUrl = `${baseUrl}/mcp`;
+
+    // 2. Hero agent (write-scoped) can inspect Sidebar node for context, but CANNOT edit it
+    const heroInspectSidebar = await callScopedMcp(
+      heroMcpUrl,
+      "inspect_node",
+      { nodeId: sidebarNode.id },
+      1,
+    );
+    expect(heroInspectSidebar.result.isError).toBeFalsy();
+    expect(heroInspectSidebar.result.content[0].text).toContain("Original Sidebar");
+
+    const heroEditSidebar = await callScopedMcp(
+      heroMcpUrl,
+      "update_node",
+      { nodeId: sidebarNode.id, content: "Illegal edit" },
+      2,
+    );
+    expect(heroEditSidebar.result.isError).toBe(true);
+    expect(heroEditSidebar.result.content[0].text).toContain("SANDBOX_WRITE_DENIED");
+
+    // 3. Isolated Sidebar agent CANNOT see Hero node in get_canvas or inspect_node
+    const sidebarCanvasResp = await callScopedMcp(sidebarMcpUrl, "get_canvas", {}, 3);
+    expect(sidebarCanvasResp.result.content[0].text).toContain("Sidebar Card");
+    expect(sidebarCanvasResp.result.content[0].text).not.toContain("Hero Card");
+
+    const sidebarInspectHero = await callScopedMcp(
+      sidebarMcpUrl,
+      "inspect_node",
+      { nodeId: heroNode.id },
+      4,
+    );
+    expect(sidebarInspectHero.result.isError).toBe(true);
+    expect(sidebarInspectHero.result.content[0].text).toContain("SANDBOX_READ_DENIED");
+
+    // 4. Unscoped Agent C is blocked from editing Hero Card because Hero session holds exclusiveWriteLock
+    const unscopedEditHero = await callScopedMcp(
+      unscopedMcpUrl,
+      "update_node",
+      { nodeId: heroNode.id, content: "Unscoped hijack", agentName: "rogue-agent" },
+      5,
+    );
+    expect(unscopedEditHero.result.isError).toBe(true);
+    expect(unscopedEditHero.result.content[0].text).toContain("EXCLUSIVE_LOCK_CONFLICT");
+
+    // 5. Both agents edit their own scoped nodes, create a checkpoint, and inspect history
+    const heroCpResp = await callScopedMcp(
+      heroMcpUrl,
+      "create_checkpoint",
+      { label: "Hero Pre-Edit" },
+      6,
+    );
+    const heroCp = JSON.parse(heroCpResp.result.content[0].text) as { version: number };
+
+    const heroUpdateResp = await callScopedMcp(
+      heroMcpUrl,
+      "update_node",
+      { nodeId: heroNode.id, content: "Updated by claude-hero" },
+      7,
+    );
+    expect(heroUpdateResp.result.isError).toBeFalsy();
+
+    const sidebarUpdateResp = await callScopedMcp(
+      sidebarMcpUrl,
+      "update_node",
+      { nodeId: sidebarNode.id, content: "Updated by codex-sidebar" },
+      8,
+    );
+    expect(sidebarUpdateResp.result.isError).toBeFalsy();
+
+    // Hero agent tries full revert -> blocked!
+    const heroFullRevert = await callScopedMcp(
+      heroMcpUrl,
+      "revert_version",
+      { version: heroCp.version, mode: "full" },
+      9,
+    );
+    expect(heroFullRevert.result.isError).toBe(true);
+    expect(heroFullRevert.result.content[0].text).toContain("SANDBOX_WRITE_DENIED");
+
+    // Hero agent lists history, inspects its edit version, and surgically reverts ONLY Hero Card
+    const heroHistResp = await callScopedMcp(heroMcpUrl, "list_history", { entityId: heroNode.id }, 10);
+    const heroHist = JSON.parse(heroHistResp.result.content[0].text) as {
+      entries: Array<{ version: number; actor: { name: string } }>;
+    };
+    const heroEditEntry = heroHist.entries.find((e) => e.actor.name === "claude-hero");
+    expect(heroEditEntry).toBeDefined();
+
+    const heroSurgicalRevert = await callScopedMcp(
+      heroMcpUrl,
+      "revert_version",
+      { version: heroEditEntry!.version, mode: "surgical" },
+      11,
+    );
+    expect(heroSurgicalRevert.result.isError).toBeFalsy();
+
+    // Verify Hero Card reverted to Original Hero while Sidebar Card STILL has codex-sidebar's edit!
+    const canvasDoc = (await (await fetch(`${baseUrl}/api/canvas`)).json()) as {
+      nodes: Array<{ id: string; content?: string }>;
+    };
+    expect(canvasDoc.nodes.find((n) => n.id === heroNode.id)?.content).toBe("Original Hero");
+    expect(canvasDoc.nodes.find((n) => n.id === sidebarNode.id)?.content).toBe("Updated by codex-sidebar");
+
+    // Human full-board restore via REST reverts Sidebar Card too & emits history:updated over WS
+    const humanRestoreRes = await fetch(`${baseUrl}/api/history/${heroCp.version}/revert`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "full" }),
+    });
+    expect(humanRestoreRes.status).toBe(200);
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(wsMessages.some((m) => m.type === "history:updated")).toBe(true);
+
+    const finalDoc = (await (await fetch(`${baseUrl}/api/canvas`)).json()) as {
+      nodes: Array<{ id: string; content?: string }>;
+    };
+    expect(finalDoc.nodes.find((n) => n.id === sidebarNode.id)?.content).toBe("Original Sidebar");
+  }, 20_000);
 });

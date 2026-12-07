@@ -11,14 +11,22 @@ import {
   type CanvasFocus,
   type CanvasGroup,
   type CanvasNode,
+  type CanvasVersionDetail,
+  type CanvasVersionSummary,
   type CommentAnchor,
   type CommentMessage,
   type CommentThread,
   type CommentThreadStatus,
+  type EntityConflictSummary,
+  type FocusColor,
+  type FocusRestrictionMode,
+  type FocusSession,
   type GroupColor,
+  type HistoryActionType,
   type ImageNode,
   type NoteColor,
   type NoteNode,
+  type VersionCompareResult,
   type VideoNode,
   type ViewportPreset,
   type WebPreviewNode,
@@ -26,9 +34,14 @@ import {
   type WebPreviewSource,
 } from "../shared/types.js";
 import type {
+  CreateCheckpointInput,
+  CreateFocusSessionInput,
   CreateGroupInput,
+  RevertVersionInput,
   SetFocusInput,
   ToggleFocusInput,
+  ToggleFocusSessionInput,
+  UpdateFocusSessionInput,
   UpdateGroupInput,
   UpdateNodeInput,
 } from "../shared/schemas.js";
@@ -38,6 +51,35 @@ import {
   probeVideoMetadata,
   resolveVideoMimeAndExt,
 } from "./video-meta.js";
+import {
+  HistoryManager,
+  buildFullRevertDocument,
+  buildSurgicalRevertDocument,
+  computeDocumentChanges,
+} from "./history.js";
+import {
+  HUMAN_ACTOR,
+  SandboxError,
+  assertCanCreate,
+  assertCanManageFocusSession,
+  assertCanMutateGroup,
+  assertCanMutateNode,
+  assertCanMutateThread,
+  assertCanReadGroup,
+  assertCanReadNode,
+  assertCanReadThread,
+  assertCanRenameCanvas,
+  assertCanRevert,
+  assertExclusiveLockAvailable,
+  filterDocumentForActor,
+  filterHistorySummariesForActor,
+  findFocusSession,
+  getSessionScope,
+  resolveEffectiveFocusSession,
+  toVersionActor,
+  type ActorContext,
+  type RevertTargetCheck,
+} from "./sandbox.js";
 
 const MIME_TO_EXT: Record<string, string> = {
   "image/png": ".png",
@@ -59,6 +101,8 @@ const EXT_TO_MIME: Record<string, string> = {
   ".avif": "image/avif",
 };
 
+const FOCUS_COLOR_CYCLE: FocusColor[] = ["amber", "indigo", "emerald", "rose", "violet", "sky"];
+
 const PREVIEW_LIFECYCLE_BRIDGE = `<style data-dc-bridge>html.dc-paused *,html.dc-paused *::before,html.dc-paused *::after{animation-play-state:paused!important;transition:none!important;}</style><script data-dc-bridge>(function(){if(window.__dcLifecycleInstalled)return;window.__dcLifecycleInstalled=true;var origRAF=window.requestAnimationFrame.bind(window);var origCAF=window.cancelAnimationFrame.bind(window);var paused=false;var nextId=1000000;var queued=new Map();window.requestAnimationFrame=function(cb){if(!paused)return origRAF(cb);var id=nextId++;queued.set(id,cb);return id;};window.cancelAnimationFrame=function(id){if(queued.has(id)){queued.delete(id);return;}origCAF(id);};window.addEventListener("message",function(ev){var d=ev&&ev.data;if(!d||d.type!=="design-canvas:set-active")return;var nextPaused=!d.active;if(nextPaused===paused)return;paused=nextPaused;document.documentElement.classList.toggle("dc-paused",paused);if(!paused&&queued.size>0){var cbs=Array.from(queued.values());queued.clear();for(var i=0;i<cbs.length;i++){origRAF(cbs[i]);}}});})();</script>`;
 
 function createEmptyFocus(): CanvasFocus {
@@ -70,7 +114,43 @@ function createEmptyFocus(): CanvasFocus {
   };
 }
 
+function createDefaultFocusSession(seed?: Partial<CanvasFocus>): FocusSession {
+  const now = seed?.updatedAt || new Date().toISOString();
+  return {
+    id: "default",
+    name: "Default",
+    color: "amber",
+    nodeIds: Array.isArray(seed?.nodeIds) ? [...seed.nodeIds] : [],
+    groupIds: Array.isArray(seed?.groupIds) ? [...seed.groupIds] : [],
+    note: typeof seed?.note === "string" ? seed.note : "",
+    restrictionMode: "unrestricted",
+    allowCreate: true,
+    exclusiveWriteLock: false,
+    assignedAgent: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function syncLegacyFocusProjection(doc: CanvasDocument): void {
+  if (!Array.isArray(doc.focusSessions) || doc.focusSessions.length === 0) {
+    const def = createDefaultFocusSession(doc.focus);
+    doc.focusSessions = [def];
+    doc.activeFocusSessionId = def.id;
+  }
+  const active =
+    doc.focusSessions.find((s) => s.id === doc.activeFocusSessionId) ?? doc.focusSessions[0];
+  doc.activeFocusSessionId = active.id;
+  doc.focus = {
+    nodeIds: [...active.nodeIds],
+    groupIds: [...active.groupIds],
+    note: active.note,
+    updatedAt: active.updatedAt,
+  };
+}
+
 function createEmptyDocument(): CanvasDocument {
+  const defaultSession = createDefaultFocusSession();
   return {
     id: "default",
     name: "Untitled Design Board",
@@ -78,8 +158,16 @@ function createEmptyDocument(): CanvasDocument {
     nodes: [],
     groups: [],
     threads: [],
-    focus: createEmptyFocus(),
-    updatedAt: new Date().toISOString(),
+    focus: {
+      nodeIds: [],
+      groupIds: [],
+      note: "",
+      updatedAt: defaultSession.updatedAt,
+    },
+    focusSessions: [defaultSession],
+    activeFocusSessionId: defaultSession.id,
+    currentVersion: 1,
+    updatedAt: defaultSession.updatedAt,
   };
 }
 
@@ -104,6 +192,7 @@ function fitInitialCanvasSize(naturalWidth: number, naturalHeight: number): {
 export class CanvasStore {
   public readonly dataDir: string;
   public readonly assetsDir: string;
+  public readonly history: HistoryManager;
   private readonly docPath: string;
   private readonly events = new EventEmitter();
   private doc: CanvasDocument;
@@ -113,7 +202,13 @@ export class CanvasStore {
     this.assetsDir = path.join(this.dataDir, "assets");
     this.docPath = path.join(this.dataDir, "canvas.json");
     fs.mkdirSync(this.assetsDir, { recursive: true });
+    this.history = new HistoryManager(this.dataDir);
     this.doc = this.loadFromDisk();
+    const baseline = this.history.ensureBaseline(this.doc);
+    if (this.doc.currentVersion !== baseline.version) {
+      this.doc.currentVersion = baseline.version;
+      this.saveToDisk(this.doc);
+    }
   }
 
   private loadFromDisk(): CanvasDocument {
@@ -127,29 +222,72 @@ export class CanvasStore {
       const parsed = JSON.parse(raw) as Partial<CanvasDocument>;
       const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
       const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
-      const rawFocus = parsed.focus;
       const nodeIdSet = new Set(nodes.map((n) => n.id));
       const groupIdSet = new Set(groups.map((g) => g.id));
-      const focus: CanvasFocus = {
-        nodeIds: Array.isArray(rawFocus?.nodeIds)
-          ? Array.from(new Set(rawFocus.nodeIds.filter((id) => nodeIdSet.has(id))))
-          : [],
-        groupIds: Array.isArray(rawFocus?.groupIds)
-          ? Array.from(new Set(rawFocus.groupIds.filter((id) => groupIdSet.has(id))))
-          : [],
-        note: typeof rawFocus?.note === "string" ? rawFocus.note : "",
-        updatedAt: rawFocus?.updatedAt || parsed.updatedAt || new Date().toISOString(),
-      };
-      return {
+      const now = parsed.updatedAt || new Date().toISOString();
+
+      let focusSessions: FocusSession[] = [];
+      if (Array.isArray(parsed.focusSessions) && parsed.focusSessions.length > 0) {
+        focusSessions = parsed.focusSessions.map((rawS, idx) => ({
+          id: typeof rawS?.id === "string" && rawS.id.trim() ? rawS.id : idx === 0 ? "default" : nanoid(8),
+          name: typeof rawS?.name === "string" && rawS.name.trim() ? rawS.name.trim() : `Focus ${idx + 1}`,
+          color: FOCUS_COLOR_CYCLE.includes(rawS?.color as FocusColor)
+            ? (rawS.color as FocusColor)
+            : FOCUS_COLOR_CYCLE[idx % FOCUS_COLOR_CYCLE.length],
+          nodeIds: Array.isArray(rawS?.nodeIds)
+            ? Array.from(new Set(rawS.nodeIds.filter((id) => nodeIdSet.has(id))))
+            : [],
+          groupIds: Array.isArray(rawS?.groupIds)
+            ? Array.from(new Set(rawS.groupIds.filter((id) => groupIdSet.has(id))))
+            : [],
+          note: typeof rawS?.note === "string" ? rawS.note : "",
+          restrictionMode:
+            rawS?.restrictionMode === "write-scoped" || rawS?.restrictionMode === "isolated"
+              ? rawS.restrictionMode
+              : "unrestricted",
+          allowCreate: typeof rawS?.allowCreate === "boolean" ? rawS.allowCreate : true,
+          exclusiveWriteLock: Boolean(rawS?.exclusiveWriteLock),
+          assignedAgent: typeof rawS?.assignedAgent === "string" && rawS.assignedAgent.trim() ? rawS.assignedAgent.trim() : null,
+          createdAt: rawS?.createdAt || now,
+          updatedAt: rawS?.updatedAt || now,
+        }));
+      } else {
+        const rawFocus = parsed.focus;
+        const migrated = createDefaultFocusSession({
+          nodeIds: Array.isArray(rawFocus?.nodeIds)
+            ? Array.from(new Set(rawFocus.nodeIds.filter((id) => nodeIdSet.has(id))))
+            : [],
+          groupIds: Array.isArray(rawFocus?.groupIds)
+            ? Array.from(new Set(rawFocus.groupIds.filter((id) => groupIdSet.has(id))))
+            : [],
+          note: typeof rawFocus?.note === "string" ? rawFocus.note : "",
+          updatedAt: rawFocus?.updatedAt || now,
+        });
+        focusSessions = [migrated];
+      }
+
+      const activeId =
+        typeof parsed.activeFocusSessionId === "string" &&
+        focusSessions.some((s) => s.id === parsed.activeFocusSessionId)
+          ? parsed.activeFocusSessionId
+          : focusSessions[0].id;
+
+      const doc: CanvasDocument = {
         id: parsed.id || "default",
         name: parsed.name || "Untitled Design Board",
-        nextPinNumber: typeof parsed.nextPinNumber === "number" ? parsed.nextPinNumber : (parsed.threads?.length || 0) + 1,
+        nextPinNumber:
+          typeof parsed.nextPinNumber === "number" ? parsed.nextPinNumber : (parsed.threads?.length || 0) + 1,
         nodes,
         groups,
         threads: Array.isArray(parsed.threads) ? parsed.threads : [],
-        focus,
-        updatedAt: parsed.updatedAt || new Date().toISOString(),
+        focus: createEmptyFocus(),
+        focusSessions,
+        activeFocusSessionId: activeId,
+        currentVersion: typeof parsed.currentVersion === "number" ? parsed.currentVersion : 1,
+        updatedAt: now,
       };
+      syncLegacyFocusProjection(doc);
+      return doc;
     } catch {
       const fallback = createEmptyDocument();
       this.saveToDisk(fallback);
@@ -164,12 +302,50 @@ export class CanvasStore {
     fs.renameSync(tmpPath, this.docPath);
   }
 
-  private commit(): CanvasDocument {
+  private commit(
+    beforeDoc: CanvasDocument,
+    meta: {
+      action: HistoryActionType;
+      actor?: ActorContext;
+      summary?: string;
+      details?: string;
+      checkpointLabel?: string;
+      forceRecord?: boolean;
+      revertedFromVersion?: number;
+      revertScope?: "full" | "surgical";
+    },
+  ): { doc: CanvasDocument; version: CanvasVersionSummary | null } {
+    syncLegacyFocusProjection(this.doc);
     this.doc.updatedAt = new Date().toISOString();
+
+    const versionActor = toVersionActor(this.doc, meta.actor ?? HUMAN_ACTOR);
+    const recorded = this.history.recordVersion({
+      beforeDoc,
+      afterDoc: this.doc,
+      action: meta.action,
+      actor: versionActor,
+      summary: meta.summary,
+      details: meta.details,
+      checkpointLabel: meta.checkpointLabel,
+      forceRecord: meta.forceRecord,
+      revertedFromVersion: meta.revertedFromVersion,
+      revertScope: meta.revertScope,
+    });
+
+    if (recorded) {
+      this.doc.currentVersion = recorded.version;
+    }
+
     this.saveToDisk(this.doc);
-    const snapshot = this.getCanvas();
+    const snapshot = structuredClone(this.doc);
     this.events.emit("change", snapshot);
-    return snapshot;
+    if (recorded) {
+      this.events.emit("history", {
+        latestVersion: recorded,
+        totalVersions: this.history.getTotalCount(),
+      });
+    }
+    return { doc: snapshot, version: recorded };
   }
 
   public onChange(listener: (doc: CanvasDocument) => void): () => void {
@@ -182,10 +358,25 @@ export class CanvasStore {
     return () => this.events.off("activity", listener);
   }
 
+  public onHistory(
+    listener: (payload: { latestVersion: CanvasVersionSummary; totalVersions: number }) => void,
+  ): () => void {
+    this.events.on("history", listener);
+    return () => this.events.off("history", listener);
+  }
+
   public emitAgentActivity(
     action: string,
     detail: string,
-    extra?: { nodeId?: string; groupId?: string; threadId?: string },
+    extra?: {
+      nodeId?: string;
+      groupId?: string;
+      threadId?: string;
+      agentName?: string;
+      focusSessionId?: string;
+      focusSessionName?: string;
+      version?: number;
+    },
   ): AgentActivityEvent {
     const activity: AgentActivityEvent = {
       id: nanoid(10),
@@ -194,37 +385,124 @@ export class CanvasStore {
       nodeId: extra?.nodeId,
       groupId: extra?.groupId,
       threadId: extra?.threadId,
+      agentName: extra?.agentName,
+      focusSessionId: extra?.focusSessionId,
+      focusSessionName: extra?.focusSessionName,
+      version: extra?.version ?? this.doc.currentVersion,
       timestamp: new Date().toISOString(),
     };
     this.events.emit("activity", activity);
     return activity;
   }
 
-  public getCanvas(): CanvasDocument {
-    return structuredClone(this.doc);
+  public getCanvas(actor?: ActorContext): CanvasDocument {
+    return filterDocumentForActor(this.doc, actor);
   }
 
-  public getNode(nodeId: string): CanvasNode | undefined {
+  public getNode(nodeId: string, actor?: ActorContext): CanvasNode | undefined {
+    assertCanReadNode(this.doc, actor, nodeId);
     const found = this.doc.nodes.find((n) => n.id === nodeId);
     return found ? structuredClone(found) : undefined;
   }
 
-  public getGroup(groupId: string): CanvasGroup | undefined {
+  public getGroup(groupId: string, actor?: ActorContext): CanvasGroup | undefined {
+    assertCanReadGroup(this.doc, actor, groupId);
     const found = this.doc.groups.find((g) => g.id === groupId);
     return found ? structuredClone(found) : undefined;
   }
 
-  public getNodesInGroup(groupId: string): CanvasNode[] {
+  public getNodesInGroup(groupId: string, actor?: ActorContext): CanvasNode[] {
+    assertCanReadGroup(this.doc, actor, groupId);
     return this.doc.nodes
       .filter((n) => n.groupId === groupId)
       .map((n) => structuredClone(n));
   }
 
-  public getFocus(): CanvasFocus {
-    return structuredClone(this.doc.focus);
+  public getFocus(actor?: ActorContext): CanvasFocus {
+    const session = this.getActiveFocusSession(actor);
+    if (!session) return createEmptyFocus();
+    return {
+      nodeIds: [...session.nodeIds],
+      groupIds: [...session.groupIds],
+      note: session.note,
+      updatedAt: session.updatedAt,
+    };
   }
 
-  public getThread(threadId: string): CommentThread | undefined {
+  public listFocusSessions(actor?: ActorContext): {
+    focusSessions: FocusSession[];
+    activeFocusSessionId: string | null;
+  } {
+    if (actor && actor.role === "agent") {
+      const resolved = resolveEffectiveFocusSession(this.doc, actor);
+      if (resolved?.restrictionMode === "isolated") {
+        return {
+          focusSessions: [structuredClone(resolved)],
+          activeFocusSessionId: resolved.id,
+        };
+      }
+    }
+    return {
+      focusSessions: structuredClone(this.doc.focusSessions),
+      activeFocusSessionId: this.doc.activeFocusSessionId,
+    };
+  }
+
+  public getFocusSession(ref?: string | null, actor?: ActorContext): FocusSession | null {
+    if (actor && actor.role === "agent") {
+      const bound = resolveEffectiveFocusSession(this.doc, actor);
+      if (bound?.restrictionMode === "isolated") {
+        if (!ref) return structuredClone(bound);
+        const requested = findFocusSession(this.doc, ref);
+        if (!requested || requested.id !== bound.id) {
+          throw new SandboxError(
+            `Access denied: focus session "${ref}" is outside isolated focus session "${bound.name}".`,
+            403,
+            "SANDBOX_READ_DENIED",
+            bound,
+          );
+        }
+        return structuredClone(bound);
+      }
+      if (!ref && bound) {
+        return structuredClone(bound);
+      }
+    }
+    const found = ref ? findFocusSession(this.doc, ref) : this.getActiveFocusSession();
+    return found ? structuredClone(found) : null;
+  }
+
+  public getActiveFocusSession(actor?: ActorContext): FocusSession | null {
+    if (actor && actor.role === "agent") {
+      const resolved = resolveEffectiveFocusSession(this.doc, actor);
+      if (resolved) return structuredClone(resolved);
+    }
+    const active =
+      this.doc.focusSessions.find((s) => s.id === this.doc.activeFocusSessionId) ??
+      this.doc.focusSessions[0] ??
+      null;
+    return active ? structuredClone(active) : null;
+  }
+
+  public getFocusSessionsForNode(nodeId: string): FocusSession[] {
+    const node = this.doc.nodes.find((n) => n.id === nodeId);
+    return this.doc.focusSessions
+      .filter(
+        (s) =>
+          s.nodeIds.includes(nodeId) ||
+          Boolean(node?.groupId && s.groupIds.includes(node.groupId)),
+      )
+      .map((s) => structuredClone(s));
+  }
+
+  public getFocusSessionsForGroup(groupId: string): FocusSession[] {
+    return this.doc.focusSessions
+      .filter((s) => s.groupIds.includes(groupId))
+      .map((s) => structuredClone(s));
+  }
+
+  public getThread(threadId: string, actor?: ActorContext): CommentThread | undefined {
+    assertCanReadThread(this.doc, actor, threadId);
     const found = this.doc.threads.find((t) => t.id === threadId);
     return found ? structuredClone(found) : undefined;
   }
@@ -242,24 +520,50 @@ export class CanvasStore {
 
   private cleanupNodeAssets(node: CanvasNode): void {
     if (node.type === "image" || node.type === "video") {
-      const diskPath = this.getAssetDiskPath(node);
-      if (fs.existsSync(diskPath)) {
-        try {
-          fs.unlinkSync(diskPath);
-        } catch {
-          // Ignore best-effort asset cleanup error
-        }
+      const fileName = path.basename(node.assetUrl);
+      this.history.archiveAssetFile(this.assetsDir, fileName);
+    }
+    if (node.type === "video" && node.posterUrl) {
+      const posterName = path.basename(node.posterUrl);
+      this.history.archiveAssetFile(this.assetsDir, posterName);
+    }
+  }
+
+  private pruneDeletedEntityFromAllFocusSessions(opts: { nodeIds?: string[]; groupIds?: string[] }): void {
+    const removeNodes = new Set(opts.nodeIds ?? []);
+    const removeGroups = new Set(opts.groupIds ?? []);
+    const now = new Date().toISOString();
+    for (const session of this.doc.focusSessions) {
+      let changed = false;
+      if (removeNodes.size > 0 && session.nodeIds.some((id) => removeNodes.has(id))) {
+        session.nodeIds = session.nodeIds.filter((id) => !removeNodes.has(id));
+        changed = true;
+      }
+      if (removeGroups.size > 0 && session.groupIds.some((id) => removeGroups.has(id))) {
+        session.groupIds = session.groupIds.filter((id) => !removeGroups.has(id));
+        changed = true;
+      }
+      if (changed) {
+        session.updatedAt = now;
       }
     }
-    if (node.type === "video") {
-      const posterPath = this.getPosterDiskPath(node);
-      if (posterPath && fs.existsSync(posterPath)) {
-        try {
-          fs.unlinkSync(posterPath);
-        } catch {
-          // Ignore best-effort poster cleanup error
-        }
-      }
+  }
+
+  private autoJoinFocusSession(
+    sessionId: string | null,
+    target: { nodeId?: string; groupId?: string },
+  ): void {
+    if (!sessionId) return;
+    const session = this.doc.focusSessions.find((s) => s.id === sessionId);
+    if (!session) return;
+    const now = new Date().toISOString();
+    if (target.nodeId && !session.nodeIds.includes(target.nodeId)) {
+      session.nodeIds.push(target.nodeId);
+      session.updatedAt = now;
+    }
+    if (target.groupId && !session.groupIds.includes(target.groupId)) {
+      session.groupIds.push(target.groupId);
+      session.updatedAt = now;
     }
   }
 
@@ -316,24 +620,41 @@ export class CanvasStore {
     };
   }
 
-  public renameCanvas(name: string): CanvasDocument {
+  public renameCanvas(name: string, actor?: ActorContext): CanvasDocument {
+    assertCanRenameCanvas(this.doc, actor);
+    const beforeDoc = structuredClone(this.doc);
     this.doc.name = name.trim();
-    return this.commit();
+    return this.commit(beforeDoc, { action: "canvas:renamed", actor }).doc;
   }
 
-  public async addImageNodeFromBuffer(params: {
-    buffer: Buffer;
-    filename: string;
-    mimeType?: string;
-    title?: string;
-    description?: string;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): Promise<ImageNode> {
+  public async addImageNodeFromBuffer(
+    params: {
+      buffer: Buffer;
+      filename: string;
+      mimeType?: string;
+      title?: string;
+      description?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor?: ActorContext,
+  ): Promise<ImageNode> {
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.createdBy ?? "human",
+        agentName: params.createdByName,
+        isHardBound: false,
+      };
+    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "node",
+      groupId: params.groupId,
+    });
+
     const origExt = path.extname(params.filename).toLowerCase();
     const mimeType = params.mimeType || EXT_TO_MIME[origExt] || "image/png";
     const ext = MIME_TO_EXT[mimeType] || (origExt || ".png");
@@ -361,7 +682,9 @@ export class CanvasStore {
     const suggested = this.suggestPlacement(width);
     const now = new Date().toISOString();
     const baseName = path.basename(params.filename, path.extname(params.filename)) || "Image";
+    const createdBy = params.createdBy ?? effectiveActor.role;
 
+    const beforeDoc = structuredClone(this.doc);
     const node: ImageNode = {
       id: nanoid(10),
       type: "image",
@@ -373,7 +696,8 @@ export class CanvasStore {
       height,
       zIndex: this.nextZIndex(),
       ...(params.groupId ? { groupId: params.groupId } : {}),
-      createdBy: params.createdBy ?? "human",
+      createdBy,
+      createdByName: params.createdByName || effectiveActor.agentName || defaultAuthorName(createdBy),
       createdAt: now,
       updatedAt: now,
       assetId,
@@ -385,21 +709,26 @@ export class CanvasStore {
     };
 
     this.doc.nodes.push(node);
-    this.commit();
+    this.autoJoinFocusSession(autoAddToSessionId, { nodeId: node.id });
+    this.commit(beforeDoc, { action: "node:created", actor: effectiveActor });
     return structuredClone(node);
   }
 
-  public async addImageNodeFromPath(params: {
-    filePath: string;
-    title?: string;
-    description?: string;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): Promise<ImageNode> {
+  public async addImageNodeFromPath(
+    params: {
+      filePath: string;
+      title?: string;
+      description?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor?: ActorContext,
+  ): Promise<ImageNode> {
     const resolved = path.resolve(params.filePath);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Image file not found: ${resolved}`);
@@ -408,133 +737,182 @@ export class CanvasStore {
     const filename = path.basename(resolved);
     const ext = path.extname(filename).toLowerCase();
     const mimeType = EXT_TO_MIME[ext] || "image/png";
-    return this.addImageNodeFromBuffer({
-      buffer,
-      filename,
-      mimeType,
-      title: params.title,
-      description: params.description,
-      x: params.x,
-      y: params.y,
-      width: params.width,
-      height: params.height,
-      groupId: params.groupId,
-      createdBy: params.createdBy ?? "agent",
-    });
+    return this.addImageNodeFromBuffer(
+      {
+        buffer,
+        filename,
+        mimeType,
+        title: params.title,
+        description: params.description,
+        x: params.x,
+        y: params.y,
+        width: params.width,
+        height: params.height,
+        groupId: params.groupId,
+        createdBy: params.createdBy ?? "agent",
+        createdByName: params.createdByName,
+      },
+      actor,
+    );
   }
 
-  public async addVideoNodeFromFile(params: {
-    sourceFilePath: string;
-    filename: string;
-    mimeType?: string;
-    title?: string;
-    description?: string;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    naturalWidth?: number;
-    naturalHeight?: number;
-    duration?: number;
-    loop?: boolean;
-    muted?: boolean;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): Promise<VideoNode> {
+  public async addVideoNodeFromFile(
+    params: {
+      sourceFilePath: string;
+      filename: string;
+      mimeType?: string;
+      title?: string;
+      description?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      naturalWidth?: number;
+      naturalHeight?: number;
+      duration?: number;
+      loop?: boolean;
+      muted?: boolean;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor?: ActorContext,
+  ): Promise<VideoNode> {
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.createdBy ?? "human",
+        agentName: params.createdByName,
+        isHardBound: false,
+      };
+    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "node",
+      groupId: params.groupId,
+    });
+
     const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename);
     const assetId = nanoid(12);
     const storedFileName = `${assetId}${ext}`;
     const fullPath = path.join(this.assetsDir, storedFileName);
 
     fs.copyFileSync(params.sourceFilePath, fullPath);
-    return this.finalizeVideoNode({
-      assetId,
-      storedFileName,
-      fullPath,
-      filename: params.filename,
-      mimeType,
-      title: params.title,
-      description: params.description,
-      x: params.x,
-      y: params.y,
-      width: params.width,
-      height: params.height,
-      naturalWidth: params.naturalWidth,
-      naturalHeight: params.naturalHeight,
-      duration: params.duration,
-      loop: params.loop,
-      muted: params.muted,
-      groupId: params.groupId,
-      createdBy: params.createdBy,
-    });
+    return this.finalizeVideoNode(
+      {
+        assetId,
+        storedFileName,
+        fullPath,
+        filename: params.filename,
+        mimeType,
+        title: params.title,
+        description: params.description,
+        x: params.x,
+        y: params.y,
+        width: params.width,
+        height: params.height,
+        naturalWidth: params.naturalWidth,
+        naturalHeight: params.naturalHeight,
+        duration: params.duration,
+        loop: params.loop,
+        muted: params.muted,
+        groupId: params.groupId,
+        createdBy: params.createdBy,
+        createdByName: params.createdByName,
+      },
+      effectiveActor,
+      autoAddToSessionId,
+    );
   }
 
-  public async addVideoNodeFromBuffer(params: {
-    buffer: Buffer;
-    filename: string;
-    mimeType?: string;
-    title?: string;
-    description?: string;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    naturalWidth?: number;
-    naturalHeight?: number;
-    duration?: number;
-    loop?: boolean;
-    muted?: boolean;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): Promise<VideoNode> {
+  public async addVideoNodeFromBuffer(
+    params: {
+      buffer: Buffer;
+      filename: string;
+      mimeType?: string;
+      title?: string;
+      description?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      naturalWidth?: number;
+      naturalHeight?: number;
+      duration?: number;
+      loop?: boolean;
+      muted?: boolean;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor?: ActorContext,
+  ): Promise<VideoNode> {
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.createdBy ?? "human",
+        agentName: params.createdByName,
+        isHardBound: false,
+      };
+    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "node",
+      groupId: params.groupId,
+    });
+
     const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename);
     const assetId = nanoid(12);
     const storedFileName = `${assetId}${ext}`;
     const fullPath = path.join(this.assetsDir, storedFileName);
 
     fs.writeFileSync(fullPath, params.buffer);
-    return this.finalizeVideoNode({
-      assetId,
-      storedFileName,
-      fullPath,
-      filename: params.filename,
-      mimeType,
-      title: params.title,
-      description: params.description,
-      x: params.x,
-      y: params.y,
-      width: params.width,
-      height: params.height,
-      naturalWidth: params.naturalWidth,
-      naturalHeight: params.naturalHeight,
-      duration: params.duration,
-      loop: params.loop,
-      muted: params.muted,
-      groupId: params.groupId,
-      createdBy: params.createdBy,
-    });
+    return this.finalizeVideoNode(
+      {
+        assetId,
+        storedFileName,
+        fullPath,
+        filename: params.filename,
+        mimeType,
+        title: params.title,
+        description: params.description,
+        x: params.x,
+        y: params.y,
+        width: params.width,
+        height: params.height,
+        naturalWidth: params.naturalWidth,
+        naturalHeight: params.naturalHeight,
+        duration: params.duration,
+        loop: params.loop,
+        muted: params.muted,
+        groupId: params.groupId,
+        createdBy: params.createdBy,
+        createdByName: params.createdByName,
+      },
+      effectiveActor,
+      autoAddToSessionId,
+    );
   }
 
-  private async finalizeVideoNode(params: {
-    assetId: string;
-    storedFileName: string;
-    fullPath: string;
-    filename: string;
-    mimeType: string;
-    title?: string;
-    description?: string;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    naturalWidth?: number;
-    naturalHeight?: number;
-    duration?: number;
-    loop?: boolean;
-    muted?: boolean;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): Promise<VideoNode> {
+  private async finalizeVideoNode(
+    params: {
+      assetId: string;
+      storedFileName: string;
+      fullPath: string;
+      filename: string;
+      mimeType: string;
+      title?: string;
+      description?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      naturalWidth?: number;
+      naturalHeight?: number;
+      duration?: number;
+      loop?: boolean;
+      muted?: boolean;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor: ActorContext,
+    autoAddToSessionId: string | null,
+  ): Promise<VideoNode> {
     const probed = await probeVideoMetadata(params.fullPath);
     const naturalWidth = probed.width ?? params.naturalWidth ?? 1280;
     const naturalHeight = probed.height ?? params.naturalHeight ?? 720;
@@ -554,7 +932,9 @@ export class CanvasStore {
     const suggested = this.suggestPlacement(width);
     const now = new Date().toISOString();
     const baseName = path.basename(params.filename, path.extname(params.filename)) || "Video";
+    const createdBy = params.createdBy ?? actor.role;
 
+    const beforeDoc = structuredClone(this.doc);
     const node: VideoNode = {
       id: nanoid(10),
       type: "video",
@@ -566,7 +946,8 @@ export class CanvasStore {
       height,
       zIndex: this.nextZIndex(),
       ...(params.groupId ? { groupId: params.groupId } : {}),
-      createdBy: params.createdBy ?? "human",
+      createdBy,
+      createdByName: params.createdByName || actor.agentName || defaultAuthorName(createdBy),
       createdAt: now,
       updatedAt: now,
       assetId: params.assetId,
@@ -582,100 +963,143 @@ export class CanvasStore {
     };
 
     this.doc.nodes.push(node);
-    this.commit();
+    this.autoJoinFocusSession(autoAddToSessionId, { nodeId: node.id });
+    this.commit(beforeDoc, { action: "node:created", actor });
     return structuredClone(node);
   }
 
-  public async addVideoNodeFromPath(params: {
-    filePath: string;
-    title?: string;
-    description?: string;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    loop?: boolean;
-    muted?: boolean;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): Promise<VideoNode> {
+  public async addVideoNodeFromPath(
+    params: {
+      filePath: string;
+      title?: string;
+      description?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      loop?: boolean;
+      muted?: boolean;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor?: ActorContext,
+  ): Promise<VideoNode> {
     const resolved = path.resolve(params.filePath);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Video file not found: ${resolved}`);
     }
     const filename = path.basename(resolved);
-    return this.addVideoNodeFromFile({
-      sourceFilePath: resolved,
-      filename,
-      title: params.title,
-      description: params.description,
-      x: params.x,
-      y: params.y,
-      width: params.width,
-      height: params.height,
-      loop: params.loop,
-      muted: params.muted,
-      groupId: params.groupId,
-      createdBy: params.createdBy ?? "agent",
-    });
+    return this.addVideoNodeFromFile(
+      {
+        sourceFilePath: resolved,
+        filename,
+        title: params.title,
+        description: params.description,
+        x: params.x,
+        y: params.y,
+        width: params.width,
+        height: params.height,
+        loop: params.loop,
+        muted: params.muted,
+        groupId: params.groupId,
+        createdBy: params.createdBy ?? "agent",
+        createdByName: params.createdByName,
+      },
+      actor,
+    );
   }
 
-  public addNoteNode(params: {
-    title?: string;
-    description?: string;
-    content?: string;
-    color?: NoteColor;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): NoteNode {
+  public addNoteNode(
+    params: {
+      title?: string;
+      description?: string;
+      content?: string;
+      color?: NoteColor;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor?: ActorContext,
+  ): NoteNode {
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.createdBy ?? "human",
+        agentName: params.createdByName,
+        isHardBound: false,
+      };
+    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "node",
+      groupId: params.groupId,
+    });
+
     const width = params.width ?? 280;
     const height = params.height ?? 220;
     const suggested = this.suggestPlacement(width);
     const now = new Date().toISOString();
+    const createdBy = params.createdBy ?? effectiveActor.role;
 
+    const beforeDoc = structuredClone(this.doc);
     const node: NoteNode = {
       id: nanoid(10),
       type: "note",
       title: params.title?.trim() || "Design Note",
       description: params.description ?? "",
       content: params.content ?? "",
-      color: params.color ?? (params.createdBy === "agent" ? "emerald" : "amber"),
+      color: params.color ?? (createdBy === "agent" ? "emerald" : "amber"),
       x: params.x ?? suggested.x,
       y: params.y ?? suggested.y,
       width,
       height,
       zIndex: this.nextZIndex(),
       ...(params.groupId ? { groupId: params.groupId } : {}),
-      createdBy: params.createdBy ?? "human",
+      createdBy,
+      createdByName: params.createdByName || effectiveActor.agentName || defaultAuthorName(createdBy),
       createdAt: now,
       updatedAt: now,
     };
 
     this.doc.nodes.push(node);
-    this.commit();
+    this.autoJoinFocusSession(autoAddToSessionId, { nodeId: node.id });
+    this.commit(beforeDoc, { action: "node:created", actor: effectiveActor });
     return structuredClone(node);
   }
 
-  public addWebPreviewNode(params: {
-    source: WebPreviewSource;
-    title?: string;
-    description?: string;
-    viewportPreset?: ViewportPreset;
-    viewportWidth?: number;
-    viewportHeight?: number;
-    aspectLocked?: boolean;
-    renderMode?: WebPreviewRenderMode;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-    groupId?: string | null;
-    createdBy?: AuthorRole;
-  }): WebPreviewNode {
+  public addWebPreviewNode(
+    params: {
+      source: WebPreviewSource;
+      title?: string;
+      description?: string;
+      viewportPreset?: ViewportPreset;
+      viewportWidth?: number;
+      viewportHeight?: number;
+      aspectLocked?: boolean;
+      renderMode?: WebPreviewRenderMode;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      groupId?: string | null;
+      createdBy?: AuthorRole;
+      createdByName?: string;
+    },
+    actor?: ActorContext,
+  ): WebPreviewNode {
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.createdBy ?? "human",
+        agentName: params.createdByName,
+        isHardBound: false,
+      };
+    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "node",
+      groupId: params.groupId,
+    });
+
     const preset: ViewportPreset = params.viewportPreset ?? "desktop";
     let viewportWidth: number;
     let viewportHeight: number;
@@ -688,7 +1112,6 @@ export class CanvasStore {
       viewportHeight = params.viewportHeight ?? (preset === "responsive" ? params.height ?? 420 : 800);
     }
 
-    // Fit initial card cleanly on the canvas while keeping aspect ratio proportional to virtual viewport
     const maxCardWidth = preset === "mobile" ? 320 : preset === "tablet" ? 440 : 680;
     const defaultScale = preset === "responsive" ? 1 : Math.min(1, maxCardWidth / viewportWidth);
     const width = params.width ?? Math.max(240, Math.round(viewportWidth * defaultScale));
@@ -714,6 +1137,8 @@ export class CanvasStore {
       defaultTitle = "HTML Prototype";
     }
 
+    const createdBy = params.createdBy ?? effectiveActor.role;
+    const beforeDoc = structuredClone(this.doc);
     const node: WebPreviewNode = {
       id: nanoid(10),
       type: "web-preview",
@@ -725,7 +1150,8 @@ export class CanvasStore {
       height,
       zIndex: this.nextZIndex(),
       ...(params.groupId ? { groupId: params.groupId } : {}),
-      createdBy: params.createdBy ?? "human",
+      createdBy,
+      createdByName: params.createdByName || effectiveActor.agentName || defaultAuthorName(createdBy),
       createdAt: now,
       updatedAt: now,
       source: params.source,
@@ -738,7 +1164,8 @@ export class CanvasStore {
     };
 
     this.doc.nodes.push(node);
-    this.commit();
+    this.autoJoinFocusSession(autoAddToSessionId, { nodeId: node.id });
+    this.commit(beforeDoc, { action: "node:created", actor: effectiveActor });
     return structuredClone(node);
   }
 
@@ -782,9 +1209,13 @@ export class CanvasStore {
 </html>`;
   }
 
-  public updateNode(nodeId: string, patch: UpdateNodeInput): CanvasNode | null {
+  public updateNode(nodeId: string, patch: UpdateNodeInput, actor?: ActorContext): CanvasNode | null {
     const node = this.doc.nodes.find((n) => n.id === nodeId);
     if (!node) return null;
+
+    assertCanMutateNode(this.doc, actor, nodeId, { targetGroupId: patch.groupId });
+
+    const beforeDoc = structuredClone(this.doc);
 
     if (patch.title !== undefined) node.title = patch.title;
     if (patch.description !== undefined) node.description = patch.description;
@@ -850,11 +1281,33 @@ export class CanvasStore {
     }
 
     node.updatedAt = new Date().toISOString();
-    this.commit();
+    const isMoveOnly =
+      (patch.x !== undefined || patch.y !== undefined) &&
+      patch.title === undefined &&
+      patch.description === undefined &&
+      patch.content === undefined &&
+      patch.source === undefined &&
+      patch.width === undefined &&
+      patch.height === undefined;
+
+    this.commit(beforeDoc, {
+      action: isMoveOnly ? "node:moved" : "node:updated",
+      actor,
+    });
     return structuredClone(node);
   }
 
-  public batchMoveNodes(moves: Array<{ id: string; x: number; y: number }>): CanvasNode[] {
+  public batchMoveNodes(
+    moves: Array<{ id: string; x: number; y: number }>,
+    actor?: ActorContext,
+  ): CanvasNode[] {
+    for (const move of moves) {
+      if (this.doc.nodes.some((n) => n.id === move.id)) {
+        assertCanMutateNode(this.doc, actor, move.id);
+      }
+    }
+
+    const beforeDoc = structuredClone(this.doc);
     const now = new Date().toISOString();
     const updated: CanvasNode[] = [];
     for (const move of moves) {
@@ -866,37 +1319,46 @@ export class CanvasStore {
       updated.push(structuredClone(node));
     }
     if (updated.length > 0) {
-      this.commit();
+      this.commit(beforeDoc, { action: "node:moved", actor });
     }
     return updated;
   }
 
-  public deleteNode(nodeId: string): boolean {
+  public deleteNode(nodeId: string, actor?: ActorContext): boolean {
     const index = this.doc.nodes.findIndex((n) => n.id === nodeId);
     if (index === -1) return false;
+
+    assertCanMutateNode(this.doc, actor, nodeId);
+
+    const beforeDoc = structuredClone(this.doc);
     const [removed] = this.doc.nodes.splice(index, 1);
 
-    // Cascade delete threads anchored to this node
     this.doc.threads = this.doc.threads.filter(
       (t) => !(t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId),
     );
 
-    // Remove from current focus if present
-    if (this.doc.focus.nodeIds.includes(nodeId)) {
-      this.doc.focus.nodeIds = this.doc.focus.nodeIds.filter((id) => id !== nodeId);
-      this.doc.focus.updatedAt = new Date().toISOString();
-    }
-
-    // Remove stored asset files if image or video node
+    this.pruneDeletedEntityFromAllFocusSessions({ nodeIds: [nodeId] });
     this.cleanupNodeAssets(removed);
 
-    this.commit();
+    this.commit(beforeDoc, { action: "node:deleted", actor });
     return true;
   }
 
-  public addGroup(params: Partial<CreateGroupInput> = {}): CanvasGroup {
-    const now = new Date().toISOString();
+  public addGroup(params: Partial<CreateGroupInput> = {}, actor?: ActorContext): CanvasGroup {
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.createdBy ?? "human",
+        agentName: params.createdByName,
+        isHardBound: false,
+      };
     const requestedIds = Array.from(new Set(params.nodeIds ?? []));
+    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "group",
+      memberNodeIds: requestedIds,
+    });
+
+    const beforeDoc = structuredClone(this.doc);
+    const now = new Date().toISOString();
     const members = requestedIds
       .map((id) => this.doc.nodes.find((n) => n.id === id))
       .filter((n): n is CanvasNode => Boolean(n));
@@ -916,6 +1378,7 @@ export class CanvasStore {
       };
     }
 
+    const createdBy = params.createdBy ?? effectiveActor.role;
     const group: CanvasGroup = {
       id: nanoid(10),
       title: params.title?.trim() || "Group",
@@ -927,7 +1390,8 @@ export class CanvasStore {
       height: bounds.height,
       collapsed: Boolean(params.collapsed),
       zIndex: this.nextGroupZIndex(),
-      createdBy: params.createdBy ?? "human",
+      createdBy,
+      createdByName: params.createdByName || effectiveActor.agentName || defaultAuthorName(createdBy),
       createdAt: now,
       updatedAt: now,
     };
@@ -938,14 +1402,21 @@ export class CanvasStore {
     }
 
     this.doc.groups.push(group);
-    this.commit();
+    this.autoJoinFocusSession(autoAddToSessionId, { groupId: group.id });
+    this.commit(beforeDoc, { action: "group:created", actor: effectiveActor });
     return structuredClone(group);
   }
 
-  public updateGroup(groupId: string, patch: UpdateGroupInput): CanvasGroup | null {
+  public updateGroup(groupId: string, patch: UpdateGroupInput, actor?: ActorContext): CanvasGroup | null {
     const group = this.doc.groups.find((g) => g.id === groupId);
     if (!group) return null;
 
+    assertCanMutateGroup(this.doc, actor, groupId, {
+      addNodeIds: patch.addNodeIds,
+      removeNodeIds: patch.removeNodeIds,
+    });
+
+    const beforeDoc = structuredClone(this.doc);
     const now = new Date().toISOString();
     if (patch.title !== undefined) group.title = patch.title;
     if (patch.description !== undefined) group.description = patch.description;
@@ -1005,29 +1476,38 @@ export class CanvasStore {
     }
 
     group.updatedAt = now;
-    this.commit();
+    this.commit(beforeDoc, { action: "group:updated", actor });
     return structuredClone(group);
   }
 
-  public deleteGroup(groupId: string, options?: { deleteMembers?: boolean }): boolean {
+  public deleteGroup(
+    groupId: string,
+    options?: { deleteMembers?: boolean },
+    actor?: ActorContext,
+  ): boolean {
     const idx = this.doc.groups.findIndex((g) => g.id === groupId);
     if (idx === -1) return false;
+
+    assertCanMutateGroup(this.doc, actor, groupId, { deleteMembers: options?.deleteMembers });
+
+    const beforeDoc = structuredClone(this.doc);
     this.doc.groups.splice(idx, 1);
 
     const now = new Date().toISOString();
+    const deletedMemberIds: string[] = [];
     if (options?.deleteMembers) {
       const memberIds = this.doc.nodes.filter((n) => n.groupId === groupId).map((n) => n.id);
       for (const memberId of memberIds) {
         const nodeIdx = this.doc.nodes.findIndex((n) => n.id === memberId);
         if (nodeIdx !== -1) {
           const [removed] = this.doc.nodes.splice(nodeIdx, 1);
+          deletedMemberIds.push(memberId);
           this.doc.threads = this.doc.threads.filter(
             (t) => !(t.anchor.kind === "node-point" && t.anchor.nodeId === memberId),
           );
           this.cleanupNodeAssets(removed);
         }
       }
-      this.doc.focus.nodeIds = this.doc.focus.nodeIds.filter((id) => !memberIds.includes(id));
     } else {
       for (const node of this.doc.nodes) {
         if (node.groupId === groupId) {
@@ -1037,39 +1517,159 @@ export class CanvasStore {
       }
     }
 
-    if (this.doc.focus.groupIds.includes(groupId)) {
-      this.doc.focus.groupIds = this.doc.focus.groupIds.filter((id) => id !== groupId);
-      this.doc.focus.updatedAt = now;
-    }
+    this.pruneDeletedEntityFromAllFocusSessions({
+      groupIds: [groupId],
+      nodeIds: deletedMemberIds,
+    });
 
-    this.commit();
+    this.commit(beforeDoc, { action: "group:deleted", actor });
     return true;
   }
 
-  public setFocus(input: SetFocusInput): CanvasFocus {
+  public createFocusSession(input: CreateFocusSessionInput, actor?: ActorContext): FocusSession {
+    assertCanManageFocusSession(this.doc, actor, "create");
+
+    const trimmedName = input.name.trim();
+    if (!trimmedName) {
+      throw new Error("Focus session name cannot be empty");
+    }
+    if (this.doc.focusSessions.some((s) => s.name.trim().toLowerCase() === trimmedName.toLowerCase())) {
+      throw new Error(`A focus session named "${trimmedName}" already exists.`);
+    }
+
     const validNodeIds = new Set(this.doc.nodes.map((n) => n.id));
     const validGroupIds = new Set(this.doc.groups.map((g) => g.id));
+    const nodeIds = Array.from(new Set((input.nodeIds ?? []).filter((id) => validNodeIds.has(id))));
+    const groupIds = Array.from(new Set((input.groupIds ?? []).filter((id) => validGroupIds.has(id))));
+    const exclusiveWriteLock = Boolean(input.exclusiveWriteLock);
 
-    if (input.nodeIds !== undefined) {
-      this.doc.focus.nodeIds = Array.from(new Set(input.nodeIds.filter((id) => validNodeIds.has(id))));
+    if (exclusiveWriteLock) {
+      assertExclusiveLockAvailable(this.doc, null, nodeIds, groupIds);
     }
-    if (input.groupIds !== undefined) {
-      this.doc.focus.groupIds = Array.from(new Set(input.groupIds.filter((id) => validGroupIds.has(id))));
+
+    const usedColors = new Set(this.doc.focusSessions.map((s) => s.color));
+    const defaultColor =
+      FOCUS_COLOR_CYCLE.find((c) => !usedColors.has(c)) ??
+      FOCUS_COLOR_CYCLE[this.doc.focusSessions.length % FOCUS_COLOR_CYCLE.length];
+
+    const now = new Date().toISOString();
+    const beforeDoc = structuredClone(this.doc);
+    const session: FocusSession = {
+      id: nanoid(8),
+      name: trimmedName,
+      color: (input.color ?? defaultColor) as FocusColor,
+      nodeIds,
+      groupIds,
+      note: input.note ?? "",
+      restrictionMode: (input.restrictionMode ?? "unrestricted") as FocusRestrictionMode,
+      allowCreate: input.allowCreate ?? true,
+      exclusiveWriteLock,
+      assignedAgent: input.assignedAgent?.trim() || null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.doc.focusSessions.push(session);
+    if (input.setActive !== false) {
+      this.doc.activeFocusSessionId = session.id;
     }
-    if (input.note !== undefined) {
-      this.doc.focus.note = input.note;
-    }
-    this.doc.focus.updatedAt = new Date().toISOString();
-    this.commit();
-    return structuredClone(this.doc.focus);
+
+    this.commit(beforeDoc, { action: "focus:created", actor });
+    return structuredClone(session);
   }
 
-  public toggleFocus(input: ToggleFocusInput): CanvasFocus {
-    const mode = input.mode ?? "toggle";
+  public updateFocusSession(
+    ref: string,
+    patch: UpdateFocusSessionInput,
+    actor?: ActorContext,
+  ): FocusSession | null {
+    const session = findFocusSession(this.doc, ref);
+    if (!session) return null;
+
+    assertCanManageFocusSession(this.doc, actor, "update", session, patch);
+
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim();
+      if (!trimmed) throw new Error("Focus session name cannot be empty");
+      const duplicate = this.doc.focusSessions.find(
+        (s) => s.id !== session.id && s.name.trim().toLowerCase() === trimmed.toLowerCase(),
+      );
+      if (duplicate) {
+        throw new Error(`A focus session named "${trimmed}" already exists.`);
+      }
+    }
+
     const validNodeIds = new Set(this.doc.nodes.map((n) => n.id));
     const validGroupIds = new Set(this.doc.groups.map((g) => g.id));
-    const nextNodes = new Set(this.doc.focus.nodeIds.filter((id) => validNodeIds.has(id)));
-    const nextGroups = new Set(this.doc.focus.groupIds.filter((id) => validGroupIds.has(id)));
+    const nextNodeIds =
+      patch.nodeIds !== undefined
+        ? Array.from(new Set(patch.nodeIds.filter((id) => validNodeIds.has(id))))
+        : session.nodeIds;
+    const nextGroupIds =
+      patch.groupIds !== undefined
+        ? Array.from(new Set(patch.groupIds.filter((id) => validGroupIds.has(id))))
+        : session.groupIds;
+    const nextLock =
+      patch.exclusiveWriteLock !== undefined ? patch.exclusiveWriteLock : session.exclusiveWriteLock;
+
+    if (nextLock) {
+      assertExclusiveLockAvailable(this.doc, session.id, nextNodeIds, nextGroupIds);
+    }
+
+    const beforeDoc = structuredClone(this.doc);
+
+    if (patch.name !== undefined) session.name = patch.name.trim();
+    if (patch.color !== undefined) session.color = patch.color;
+    if (patch.nodeIds !== undefined) session.nodeIds = nextNodeIds;
+    if (patch.groupIds !== undefined) session.groupIds = nextGroupIds;
+    if (patch.note !== undefined) session.note = patch.note;
+    if (patch.restrictionMode !== undefined) session.restrictionMode = patch.restrictionMode;
+    if (patch.allowCreate !== undefined) session.allowCreate = patch.allowCreate;
+    if (patch.exclusiveWriteLock !== undefined) session.exclusiveWriteLock = patch.exclusiveWriteLock;
+    if (patch.assignedAgent !== undefined) {
+      session.assignedAgent = patch.assignedAgent?.trim() || null;
+    }
+
+    const activeChanged = Boolean(patch.setActive && this.doc.activeFocusSessionId !== session.id);
+    if (patch.setActive) {
+      this.doc.activeFocusSessionId = session.id;
+    }
+
+    session.updatedAt = new Date().toISOString();
+    const { version } = this.commit(beforeDoc, { action: "focus:updated", actor });
+    if (!version && activeChanged) {
+      // Switching active focus session updates activeFocusSessionId on disk & notifies clients without polluting history
+      syncLegacyFocusProjection(this.doc);
+      this.saveToDisk(this.doc);
+      this.events.emit("change", structuredClone(this.doc));
+    }
+    return structuredClone(session);
+  }
+
+  public setActiveFocusSession(ref: string, actor?: ActorContext): FocusSession | null {
+    return this.updateFocusSession(ref, { setActive: true }, actor);
+  }
+
+  public toggleFocusSessionItems(
+    ref: string,
+    input: ToggleFocusSessionInput,
+    actor?: ActorContext,
+  ): FocusSession | null {
+    const session = findFocusSession(this.doc, ref);
+    if (!session) return null;
+
+    const mode = input.mode ?? "toggle";
+    const addingNodes = mode === "remove" ? [] : (input.nodeIds ?? []);
+    const addingGroups = mode === "remove" ? [] : (input.groupIds ?? []);
+    assertCanManageFocusSession(this.doc, actor, "toggle", session, {
+      nodeIds: addingNodes,
+      groupIds: addingGroups,
+    });
+
+    const validNodeIds = new Set(this.doc.nodes.map((n) => n.id));
+    const validGroupIds = new Set(this.doc.groups.map((g) => g.id));
+    const nextNodes = new Set(session.nodeIds.filter((id) => validNodeIds.has(id)));
+    const nextGroups = new Set(session.groupIds.filter((id) => validGroupIds.has(id)));
 
     for (const id of input.nodeIds ?? []) {
       if (!validNodeIds.has(id)) continue;
@@ -1087,28 +1687,111 @@ export class CanvasStore {
       else nextGroups.add(id);
     }
 
-    this.doc.focus.nodeIds = Array.from(nextNodes);
-    this.doc.focus.groupIds = Array.from(nextGroups);
-    if (this.doc.focus.nodeIds.length === 0 && this.doc.focus.groupIds.length === 0) {
-      this.doc.focus.note = "";
+    const nextNodeList = Array.from(nextNodes);
+    const nextGroupList = Array.from(nextGroups);
+    if (session.exclusiveWriteLock) {
+      assertExclusiveLockAvailable(this.doc, session.id, nextNodeList, nextGroupList);
     }
-    this.doc.focus.updatedAt = new Date().toISOString();
-    this.commit();
-    return structuredClone(this.doc.focus);
+
+    const beforeDoc = structuredClone(this.doc);
+    session.nodeIds = nextNodeList;
+    session.groupIds = nextGroupList;
+    if (session.nodeIds.length === 0 && session.groupIds.length === 0) {
+      session.note = "";
+    }
+    session.updatedAt = new Date().toISOString();
+    this.commit(beforeDoc, { action: "focus:updated", actor });
+    return structuredClone(session);
   }
 
-  public clearFocus(): CanvasFocus {
-    this.doc.focus = createEmptyFocus();
-    this.commit();
-    return structuredClone(this.doc.focus);
+  public deleteFocusSession(ref: string, actor?: ActorContext): boolean {
+    const session = findFocusSession(this.doc, ref);
+    if (!session) return false;
+
+    assertCanManageFocusSession(this.doc, actor, "delete", session);
+
+    const beforeDoc = structuredClone(this.doc);
+    this.doc.focusSessions = this.doc.focusSessions.filter((s) => s.id !== session.id);
+    if (this.doc.focusSessions.length === 0) {
+      const fresh = createDefaultFocusSession();
+      this.doc.focusSessions = [fresh];
+      this.doc.activeFocusSessionId = fresh.id;
+    } else if (this.doc.activeFocusSessionId === session.id) {
+      this.doc.activeFocusSessionId = this.doc.focusSessions[0].id;
+    }
+    this.commit(beforeDoc, { action: "focus:deleted", actor });
+    return true;
   }
 
-  public createThread(params: {
-    anchor: CommentAnchor;
-    body: string;
-    author?: AuthorRole;
-    authorName?: string;
-  }): CommentThread {
+  // Legacy single-focus helpers (operate on sessionRef, actor's bound session, or activeFocusSessionId)
+  private resolveLegacyTargetSessionId(sessionRef?: string, actor?: ActorContext): string {
+    if (sessionRef) {
+      const found = findFocusSession(this.doc, sessionRef);
+      if (!found) throw new SandboxError(`Focus session "${sessionRef}" not found.`, 404, "SESSION_NOT_FOUND");
+      return found.id;
+    }
+    if (actor && actor.role === "agent") {
+      const resolved = resolveEffectiveFocusSession(this.doc, actor);
+      if (resolved) return resolved.id;
+    }
+    syncLegacyFocusProjection(this.doc);
+    return this.doc.activeFocusSessionId!;
+  }
+
+  public setFocus(input: SetFocusInput, actor?: ActorContext): CanvasFocus {
+    const targetId = this.resolveLegacyTargetSessionId(input.sessionRef, actor);
+    const updated = this.updateFocusSession(
+      targetId,
+      {
+        ...(input.nodeIds !== undefined ? { nodeIds: input.nodeIds } : {}),
+        ...(input.groupIds !== undefined ? { groupIds: input.groupIds } : {}),
+        ...(input.note !== undefined ? { note: input.note } : {}),
+      },
+      actor,
+    );
+    return updated
+      ? { nodeIds: updated.nodeIds, groupIds: updated.groupIds, note: updated.note, updatedAt: updated.updatedAt }
+      : createEmptyFocus();
+  }
+
+  public toggleFocus(input: ToggleFocusInput, actor?: ActorContext): CanvasFocus {
+    const targetId = this.resolveLegacyTargetSessionId(input.sessionRef, actor);
+    const updated = this.toggleFocusSessionItems(
+      targetId,
+      {
+        nodeIds: input.nodeIds,
+        groupIds: input.groupIds,
+        mode: input.mode,
+      },
+      actor,
+    );
+    return updated
+      ? { nodeIds: updated.nodeIds, groupIds: updated.groupIds, note: updated.note, updatedAt: updated.updatedAt }
+      : createEmptyFocus();
+  }
+
+  public clearFocus(sessionRef?: string, actor?: ActorContext): CanvasFocus {
+    const targetId = this.resolveLegacyTargetSessionId(sessionRef, actor);
+    const updated = this.updateFocusSession(
+      targetId,
+      { nodeIds: [], groupIds: [], note: "" },
+      actor,
+    );
+    return updated
+      ? { nodeIds: updated.nodeIds, groupIds: updated.groupIds, note: updated.note, updatedAt: updated.updatedAt }
+      : createEmptyFocus();
+  }
+
+  public createThread(
+    params: {
+      anchor: CommentAnchor;
+      body: string;
+      author?: AuthorRole;
+      authorName?: string;
+      focusSessionId?: string | null;
+    },
+    actor?: ActorContext,
+  ): CommentThread {
     if (params.anchor.kind === "node-point") {
       const targetNodeId = params.anchor.nodeId;
       const target = this.doc.nodes.find((n) => n.id === targetNodeId);
@@ -1117,12 +1800,24 @@ export class CanvasStore {
       }
     }
 
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.author ?? "human",
+        agentName: params.authorName,
+        isHardBound: false,
+      };
+    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "thread",
+      anchor: params.anchor,
+    });
+
+    const beforeDoc = structuredClone(this.doc);
     const now = new Date().toISOString();
-    const author = params.author ?? "human";
+    const author = params.author ?? effectiveActor.role;
     const message: CommentMessage = {
       id: nanoid(10),
       author,
-      authorName: params.authorName?.trim() || defaultAuthorName(author),
+      authorName: params.authorName?.trim() || effectiveActor.agentName || defaultAuthorName(author),
       body: params.body.trim(),
       createdAt: now,
     };
@@ -1133,81 +1828,374 @@ export class CanvasStore {
       anchor: params.anchor,
       status: "open",
       messages: [message],
+      ...(params.anchor.kind === "canvas-point" && (params.focusSessionId || autoAddToSessionId)
+        ? { focusSessionId: params.focusSessionId ?? autoAddToSessionId }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };
 
     this.doc.threads.push(thread);
-    this.commit();
+    this.commit(beforeDoc, { action: "thread:created", actor: effectiveActor });
     return structuredClone(thread);
   }
 
   public replyToThread(
     threadId: string,
     params: { body: string; author?: AuthorRole; authorName?: string },
+    actor?: ActorContext,
   ): CommentThread | null {
     const thread = this.doc.threads.find((t) => t.id === threadId);
     if (!thread) return null;
 
+    const effectiveActor: ActorContext =
+      actor ?? {
+        role: params.author ?? "human",
+        agentName: params.authorName,
+        isHardBound: false,
+      };
+    assertCanMutateThread(this.doc, effectiveActor, threadId);
+
+    const beforeDoc = structuredClone(this.doc);
     const now = new Date().toISOString();
-    const author = params.author ?? "human";
+    const author = params.author ?? effectiveActor.role;
     thread.messages.push({
       id: nanoid(10),
       author,
-      authorName: params.authorName?.trim() || defaultAuthorName(author),
+      authorName: params.authorName?.trim() || effectiveActor.agentName || defaultAuthorName(author),
       body: params.body.trim(),
       createdAt: now,
     });
     thread.updatedAt = now;
-    this.commit();
+    this.commit(beforeDoc, { action: "thread:replied", actor: effectiveActor });
     return structuredClone(thread);
   }
 
   public updateThread(
     threadId: string,
     patch: { status?: CommentThreadStatus; anchor?: CommentAnchor },
+    actor?: ActorContext,
   ): CommentThread | null {
     const thread = this.doc.threads.find((t) => t.id === threadId);
     if (!thread) return null;
 
-    if (patch.status !== undefined) thread.status = patch.status;
-    if (patch.anchor !== undefined) {
-      if (patch.anchor.kind === "node-point") {
-        const targetNodeId = patch.anchor.nodeId;
-        const target = this.doc.nodes.find((n) => n.id === targetNodeId);
-        if (!target) {
-          throw new Error(`Target node not found: ${targetNodeId}`);
-        }
+    assertCanMutateThread(this.doc, actor, threadId);
+
+    if (patch.anchor !== undefined && patch.anchor.kind === "node-point") {
+      const targetNodeId = patch.anchor.nodeId;
+      const target = this.doc.nodes.find((n) => n.id === targetNodeId);
+      if (!target) {
+        throw new Error(`Target node not found: ${targetNodeId}`);
       }
-      thread.anchor = patch.anchor;
+      assertCanMutateNode(this.doc, actor, targetNodeId);
     }
 
+    const beforeDoc = structuredClone(this.doc);
+    if (patch.status !== undefined) thread.status = patch.status;
+    if (patch.anchor !== undefined) thread.anchor = patch.anchor;
+
     thread.updatedAt = new Date().toISOString();
-    this.commit();
+    this.commit(beforeDoc, { action: "thread:updated", actor });
     return structuredClone(thread);
   }
 
-  public deleteThread(threadId: string): boolean {
+  public deleteThread(threadId: string, actor?: ActorContext): boolean {
     const idx = this.doc.threads.findIndex((t) => t.id === threadId);
     if (idx === -1) return false;
+
+    assertCanMutateThread(this.doc, actor, threadId);
+
+    const beforeDoc = structuredClone(this.doc);
     this.doc.threads.splice(idx, 1);
-    this.commit();
+    this.commit(beforeDoc, { action: "thread:deleted", actor });
     return true;
   }
 
-  public getThreadsForNode(nodeId: string): CommentThread[] {
+  public getThreadsForNode(nodeId: string, actor?: ActorContext): CommentThread[] {
+    assertCanReadNode(this.doc, actor, nodeId);
     return this.doc.threads
       .filter((t) => t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId)
       .sort((a, b) => a.pinNumber - b.pinNumber)
       .map((t) => structuredClone(t));
   }
 
-  private appendNodeMarkdown(lines: string[], node: CanvasNode, headingPrefix: string): void {
-    const isFocused = this.doc.focus.nodeIds.includes(node.id);
-    const focusTag = isFocused ? " 🎯 FOCUSED" : "";
+  // ==================== Version History & Revert ====================
+
+  public listHistory(
+    filters?: {
+      limit?: number;
+      offset?: number;
+      actorName?: string;
+      role?: "human" | "agent";
+      focusSessionId?: string;
+      entityId?: string;
+      checkpointsOnly?: boolean;
+    },
+    actor?: ActorContext,
+  ): {
+    entries: CanvasVersionSummary[];
+    total: number;
+    conflicts: EntityConflictSummary[];
+    currentVersion: number;
+  } {
+    let all = this.history.getAllSummariesNewestFirst();
+    all = filterHistorySummariesForActor(this.doc, all, actor);
+
+    if (filters?.role) {
+      all = all.filter((e) => e.actor.role === filters.role);
+    }
+    if (filters?.actorName) {
+      const target = filters.actorName.trim().toLowerCase();
+      all = all.filter((e) => e.actor.name.trim().toLowerCase() === target);
+    }
+    if (filters?.focusSessionId) {
+      const session = findFocusSession(this.doc, filters.focusSessionId);
+      const targetId = session?.id ?? filters.focusSessionId;
+      all = all.filter(
+        (e) =>
+          e.actor.focusSessionId === targetId ||
+          e.affectedEntities.some((ref) => ref.kind === "focus" && ref.id === targetId),
+      );
+    }
+    if (filters?.entityId) {
+      all = all.filter((e) => e.affectedEntities.some((ref) => ref.id === filters.entityId));
+    }
+    if (filters?.checkpointsOnly) {
+      all = all.filter((e) => e.isCheckpoint);
+    }
+
+    const total = all.length;
+    const offset = Math.max(0, filters?.offset ?? 0);
+    const limit = Math.max(1, Math.min(200, filters?.limit ?? 60));
+    const entries = all.slice(offset, offset + limit);
+
+    let conflicts = this.history.detectConflicts(50);
+    if (actor && actor.role === "agent") {
+      const session = resolveEffectiveFocusSession(this.doc, actor);
+      if (session?.restrictionMode === "isolated") {
+        const scope = getSessionScope(this.doc, session);
+        conflicts = conflicts.filter((c) => {
+          if (c.entityKind === "node") return scope.nodeIds.has(c.entityId);
+          if (c.entityKind === "group") return scope.groupIds.has(c.entityId);
+          if (c.entityKind === "thread") return scope.threadIds.has(c.entityId);
+          return false;
+        });
+      }
+    }
+
+    return {
+      entries,
+      total,
+      conflicts,
+      currentVersion: this.doc.currentVersion,
+    };
+  }
+
+  public getVersion(
+    version: number,
+    options?: { includeSnapshot?: boolean },
+    actor?: ActorContext,
+  ): CanvasVersionDetail | null {
+    const detail = this.history.getVersion(version, options);
+    if (!detail) return null;
+
+    if (actor && actor.role === "agent") {
+      const session = resolveEffectiveFocusSession(this.doc, actor);
+      if (session?.restrictionMode === "isolated") {
+        const scope = getSessionScope(this.doc, session);
+        const touchesSession =
+          detail.actor.focusSessionId === session.id ||
+          detail.isCheckpoint ||
+          detail.affectedEntities.some((ref) => {
+            if (ref.kind === "node") return scope.nodeIds.has(ref.id);
+            if (ref.kind === "group") return scope.groupIds.has(ref.id);
+            if (ref.kind === "thread") return scope.threadIds.has(ref.id);
+            if (ref.kind === "focus") return ref.id === session.id;
+            return false;
+          });
+        if (!touchesSession) {
+          throw new SandboxError(
+            `Access denied: version v${version} is outside isolated focus session "${session.name}".`,
+            403,
+            "SANDBOX_READ_DENIED",
+            session,
+          );
+        }
+        detail.changes = detail.changes.filter((c) => {
+          if (c.entityKind === "node") return scope.nodeIds.has(c.entityId) || detail.actor.focusSessionId === session.id;
+          if (c.entityKind === "group") return scope.groupIds.has(c.entityId) || detail.actor.focusSessionId === session.id;
+          if (c.entityKind === "thread") return scope.threadIds.has(c.entityId) || detail.actor.focusSessionId === session.id;
+          if (c.entityKind === "focus") return c.entityId === session.id;
+          return false;
+        });
+        if (detail.snapshot) {
+          detail.snapshot = filterDocumentForActor(detail.snapshot, actor);
+        }
+      }
+    }
+
+    return detail;
+  }
+
+  public compareVersions(fromVersion: number, toVersion: number, actor?: ActorContext): VersionCompareResult {
+    const result = this.history.compareVersions(fromVersion, toVersion);
+    if (actor && actor.role === "agent") {
+      const session = resolveEffectiveFocusSession(this.doc, actor);
+      if (session?.restrictionMode === "isolated") {
+        const scope = getSessionScope(this.doc, session);
+        result.interveningVersions = filterHistorySummariesForActor(this.doc, result.interveningVersions, actor);
+        result.changes = result.changes.filter((c) => {
+          if (c.entityKind === "node") return scope.nodeIds.has(c.entityId);
+          if (c.entityKind === "group") return scope.groupIds.has(c.entityId);
+          if (c.entityKind === "thread") return scope.threadIds.has(c.entityId);
+          if (c.entityKind === "focus") return c.entityId === session.id;
+          return false;
+        });
+      }
+    }
+    return result;
+  }
+
+  public createCheckpoint(input: CreateCheckpointInput, actor?: ActorContext): CanvasVersionSummary {
+    if (actor && actor.role === "agent") {
+      // Validate actor session binding before recording checkpoint
+      resolveEffectiveFocusSession(this.doc, actor);
+    }
+    const beforeDoc = structuredClone(this.doc);
+    const label = input.label.trim();
+    const { version } = this.commit(beforeDoc, {
+      action: "checkpoint:created",
+      actor,
+      summary: `Checkpoint: ${label}`,
+      details: input.note?.trim() || `Saved named checkpoint "${label}".`,
+      checkpointLabel: label,
+      forceRecord: true,
+    });
+    return version!;
+  }
+
+  public revertVersion(
+    targetVersion: number,
+    input: RevertVersionInput,
+    actor?: ActorContext,
+  ): {
+    document: CanvasDocument;
+    version: CanvasVersionSummary;
+    affectedWebPreviewIds: string[];
+  } {
+    const targetDetail = this.history.getVersion(targetVersion, { includeSnapshot: true });
+    if (!targetDetail) {
+      throw new Error(`Version v${targetVersion} not found`);
+    }
+
+    const mode = input.mode ?? "full";
+    const resolvedActorSession =
+      actor && actor.role === "agent" ? resolveEffectiveFocusSession(this.doc, actor) : null;
+
+    // Build dry-run document first so SandboxGuard inspects the exact entities affected
+    const built =
+      mode === "full"
+        ? buildFullRevertDocument(this.doc, targetDetail.snapshot!, targetVersion, {
+            includeFocus: input.includeFocus,
+          })
+        : buildSurgicalRevertDocument(this.doc, targetDetail, {
+            entityKind: input.entityKind,
+            entityId: input.entityId,
+            restoreMode: input.restoreMode,
+            autoAddRestoredToSessionId:
+              resolvedActorSession &&
+              (resolvedActorSession.restrictionMode === "write-scoped" ||
+                resolvedActorSession.restrictionMode === "isolated")
+                ? resolvedActorSession.id
+                : null,
+          });
+
+    const resultingChanges = computeDocumentChanges(this.doc, built.nextDoc);
+    const isTargetFocusMutation = targetDetail.action.startsWith("focus:");
+    const targets: RevertTargetCheck[] = resultingChanges
+      .filter(
+        (c) =>
+          !(
+            !isTargetFocusMutation &&
+            mode === "surgical" &&
+            c.entityKind === "focus" &&
+            resolvedActorSession &&
+            c.entityId === resolvedActorSession.id
+          ),
+      )
+      .map((c) => {
+      let restoredGroupId: string | null = null;
+      let threadNodeId: string | null = null;
+      if (c.entityKind === "node") {
+        const refNode = (c.after ?? c.before) as CanvasNode | null;
+        restoredGroupId = refNode?.groupId ?? null;
+      } else if (c.entityKind === "thread") {
+        const refThread = (c.after ?? c.before) as CommentThread | null;
+        if (refThread?.anchor.kind === "node-point") {
+          threadNodeId = refThread.anchor.nodeId;
+        }
+      }
+      // Note: if resultingChanges says "created" during revert, we are restoring a deletion!
+      const originalOp =
+        c.operation === "created" ? "deleted" : c.operation === "deleted" ? "created" : "updated";
+      return {
+        entityKind: c.entityKind,
+        entityId: c.entityId,
+        operation: originalOp,
+        sourceVersionFocusSessionId: targetDetail.actor.focusSessionId ?? null,
+        restoredGroupId,
+        threadNodeId,
+      };
+    });
+
+    assertCanRevert(this.doc, actor, mode, targets);
+
+    // Restore archived assets and archive newly removed assets
+    for (const file of built.assetsToRestore) {
+      this.history.restoreAssetFile(this.assetsDir, file);
+    }
+    for (const file of built.assetsToArchive) {
+      this.history.archiveAssetFile(this.assetsDir, file);
+    }
+
+    const beforeDoc = structuredClone(this.doc);
+    this.doc = built.nextDoc;
+    const { version } = this.commit(beforeDoc, {
+      action: mode === "full" ? "version:reverted" : "change:reverted",
+      actor,
+      summary: built.summary,
+      revertedFromVersion: targetVersion,
+      revertScope: mode,
+      forceRecord: true,
+    });
+
+    return {
+      document: this.getCanvas(actor),
+      version: version!,
+      affectedWebPreviewIds: built.affectedWebPreviewIds,
+    };
+  }
+
+  // ==================== Markdown Context Export ====================
+
+  private appendNodeMarkdown(
+    lines: string[],
+    doc: CanvasDocument,
+    node: CanvasNode,
+    headingPrefix: string,
+  ): void {
+    const memberSessions = doc.focusSessions.filter(
+      (s) => s.nodeIds.includes(node.id) || Boolean(node.groupId && s.groupIds.includes(node.groupId)),
+    );
+    const focusTag =
+      memberSessions.length > 0
+        ? ` 🎯 FOCUSED (${memberSessions
+            .map((s) => `${s.name}${s.exclusiveWriteLock ? " 🔒" : ""}`)
+            .join(", ")})`
+        : "";
     lines.push(`${headingPrefix} [${node.type.toUpperCase()}] ${node.title} (id: \`${node.id}\`)${focusTag}`);
     lines.push(
-      `- Position: (${Math.round(node.x)}, ${Math.round(node.y)}), Size: ${Math.round(node.width)}x${Math.round(node.height)}, Created by: ${node.createdBy}`,
+      `- Position: (${Math.round(node.x)}, ${Math.round(node.y)}), Size: ${Math.round(node.width)}x${Math.round(node.height)}, Created by: ${node.createdByName || node.createdBy}`,
     );
     if (node.description.trim()) {
       lines.push(`- **Overall Intent / Note:** ${node.description.trim()}`);
@@ -1239,7 +2227,9 @@ export class CanvasStore {
       );
     }
 
-    const nodeThreads = this.getThreadsForNode(node.id);
+    const nodeThreads = doc.threads
+      .filter((t) => t.anchor.kind === "node-point" && t.anchor.nodeId === node.id)
+      .sort((a, b) => a.pinNumber - b.pinNumber);
     if (nodeThreads.length > 0) {
       lines.push(`- **Pinned Comments (${nodeThreads.length}):**`);
       for (const thread of nodeThreads) {
@@ -1268,62 +2258,95 @@ export class CanvasStore {
     lines.push("");
   }
 
-  public buildAgentMarkdownContext(): string {
+  public buildAgentMarkdownContext(actor?: ActorContext, focusSessionRef?: string): string {
+    const scopedDoc = filterDocumentForActor(this.doc, actor);
     const lines: string[] = [];
-    lines.push(`# Design Canvas: ${this.doc.name}`);
+    lines.push(`# Design Canvas: ${scopedDoc.name} (v${scopedDoc.currentVersion})`);
     lines.push(
-      `Items: ${this.doc.nodes.length} | Groups: ${this.doc.groups.length} | Comment Threads: ${this.doc.threads.length} (${
-        this.doc.threads.filter((t) => t.status === "open").length
+      `Items: ${scopedDoc.nodes.length} | Groups: ${scopedDoc.groups.length} | Focus Sessions: ${scopedDoc.focusSessions.length} | Comment Threads: ${scopedDoc.threads.length} (${
+        scopedDoc.threads.filter((t) => t.status === "open").length
       } open)`,
     );
     lines.push("");
 
-    const focusedGroups = this.doc.focus.groupIds
-      .map((id) => this.doc.groups.find((g) => g.id === id))
-      .filter((g): g is CanvasGroup => Boolean(g));
-    const focusedNodes = this.doc.focus.nodeIds
-      .map((id) => this.doc.nodes.find((n) => n.id === id))
-      .filter((n): n is CanvasNode => Boolean(n));
+    const activeSession = focusSessionRef
+      ? findFocusSession(scopedDoc, focusSessionRef)
+      : scopedDoc.focusSessions.find((s) => s.id === scopedDoc.activeFocusSessionId) ??
+        scopedDoc.focusSessions[0] ??
+        null;
 
-    if (focusedGroups.length > 0 || focusedNodes.length > 0) {
+    // Show active / requested focus prominently (preserving CURRENT USER FOCUS heading)
+    if (activeSession && (activeSession.groupIds.length > 0 || activeSession.nodeIds.length > 0)) {
+      const focusedGroups = activeSession.groupIds
+        .map((id) => scopedDoc.groups.find((g) => g.id === id))
+        .filter((g): g is CanvasGroup => Boolean(g));
+      const focusedNodes = activeSession.nodeIds
+        .map((id) => scopedDoc.nodes.find((n) => n.id === id))
+        .filter((n): n is CanvasNode => Boolean(n));
       const totalFocused = focusedGroups.length + focusedNodes.length;
-      lines.push(`## 🎯 CURRENT USER FOCUS (${totalFocused} ${totalFocused === 1 ? "target" : "targets"})`);
-      lines.push(
-        `> The user has explicitly highlighted these elements as their current focus. When the user says "this", "these", or "the highlighted item(s)", refer to these items first.`,
-      );
-      if (this.doc.focus.note.trim()) {
-        lines.push(`- **Focus Cue:** ${this.doc.focus.note.trim()}`);
-      }
-      for (const group of focusedGroups) {
-        const members = this.doc.nodes.filter((n) => n.groupId === group.id);
+      if (totalFocused > 0) {
         lines.push(
-          `- **Focused Group:** ${group.title} (id: \`${group.id}\`, ${members.length} ${
-            members.length === 1 ? "member" : "members"
-          })${group.description.trim() ? ` — Shared Context: ${group.description.trim()}` : ""}`,
+          `## 🎯 CURRENT USER FOCUS — "${activeSession.name}" (${totalFocused} ${totalFocused === 1 ? "target" : "targets"})`,
         );
-      }
-      for (const node of focusedNodes) {
-        const parentGroup = node.groupId ? this.doc.groups.find((g) => g.id === node.groupId) : null;
         lines.push(
-          `- **Focused Node:** [${node.type}] ${node.title} (id: \`${node.id}\`)${
-            parentGroup ? ` (in group "${parentGroup.title}")` : ""
+          `- **Sandbox:** \`${activeSession.restrictionMode}\` | **Allow Create:** ${activeSession.allowCreate ? "yes" : "no"} | **Exclusive Write Lock:** ${activeSession.exclusiveWriteLock ? "LOCKED 🔒" : "no"}${
+            activeSession.assignedAgent ? ` | **Assigned Agent:** ${activeSession.assignedAgent}` : ""
+          }`,
+        );
+        if (activeSession.note.trim()) {
+          lines.push(`- **Focus Cue:** ${activeSession.note.trim()}`);
+        }
+        for (const group of focusedGroups) {
+          const members = scopedDoc.nodes.filter((n) => n.groupId === group.id);
+          lines.push(
+            `- **Focused Group:** ${group.title} (id: \`${group.id}\`, ${members.length} ${
+              members.length === 1 ? "member" : "members"
+            })${group.description.trim() ? ` — Shared Context: ${group.description.trim()}` : ""}`,
+          );
+        }
+        for (const node of focusedNodes) {
+          const parentGroup = node.groupId ? scopedDoc.groups.find((g) => g.id === node.groupId) : null;
+          lines.push(
+            `- **Focused Node:** [${node.type}] ${node.title} (id: \`${node.id}\`)${
+              parentGroup ? ` (in group "${parentGroup.title}")` : ""
+            }`,
+          );
+        }
+        lines.push("");
+      }
+    }
+
+    // List other named focus sessions if multiple exist
+    const otherSessions = scopedDoc.focusSessions.filter((s) => s.id !== activeSession?.id);
+    if (otherSessions.length > 0) {
+      lines.push(`## Named Focus Sessions (${scopedDoc.focusSessions.length} total)`);
+      for (const s of scopedDoc.focusSessions) {
+        const count = s.groupIds.length + s.nodeIds.length;
+        const lockLabel = s.exclusiveWriteLock ? " · 🔒 Exclusive Lock" : "";
+        const agentLabel = s.assignedAgent ? ` · Agent: ${s.assignedAgent}` : "";
+        lines.push(
+          `- **${s.name}** (id: \`${s.id}\`, ${count} target${count === 1 ? "" : "s"}, sandbox: \`${s.restrictionMode}\`${lockLabel}${agentLabel})${
+            s.note.trim() ? ` — ${s.note.trim()}` : ""
           }`,
         );
       }
       lines.push("");
     }
 
-    if (this.doc.nodes.length === 0 && this.doc.groups.length === 0 && this.doc.threads.length === 0) {
+    if (scopedDoc.nodes.length === 0 && scopedDoc.groups.length === 0 && scopedDoc.threads.length === 0) {
       lines.push("_The canvas is currently empty._");
       return lines.join("\n");
     }
 
     const groupedNodeIds = new Set<string>();
-    for (const group of this.doc.groups) {
-      const members = this.doc.nodes.filter((n) => n.groupId === group.id);
+    for (const group of scopedDoc.groups) {
+      const members = scopedDoc.nodes.filter((n) => n.groupId === group.id);
       for (const m of members) groupedNodeIds.add(m.id);
-      const isFocused = this.doc.focus.groupIds.includes(group.id);
-      const focusTag = isFocused ? " 🎯 FOCUSED" : "";
+      const groupSessions = scopedDoc.focusSessions.filter((s) => s.groupIds.includes(group.id));
+      const focusTag =
+        groupSessions.length > 0
+          ? ` 🎯 FOCUSED (${groupSessions.map((s) => `${s.name}${s.exclusiveWriteLock ? " 🔒" : ""}`).join(", ")})`
+          : "";
       lines.push(
         `## [GROUP] ${group.title} (id: \`${group.id}\`, ${members.length} ${
           members.length === 1 ? "item" : "items"
@@ -1337,16 +2360,16 @@ export class CanvasStore {
       }
       lines.push("");
       for (const member of members) {
-        this.appendNodeMarkdown(lines, member, "###");
+        this.appendNodeMarkdown(lines, scopedDoc, member, "###");
       }
     }
 
-    const ungroupedNodes = this.doc.nodes.filter((n) => !groupedNodeIds.has(n.id));
+    const ungroupedNodes = scopedDoc.nodes.filter((n) => !groupedNodeIds.has(n.id));
     for (const node of ungroupedNodes) {
-      this.appendNodeMarkdown(lines, node, "##");
+      this.appendNodeMarkdown(lines, scopedDoc, node, "##");
     }
 
-    const canvasThreads = this.doc.threads
+    const canvasThreads = scopedDoc.threads
       .filter((t) => t.anchor.kind === "canvas-point")
       .sort((a, b) => a.pinNumber - b.pinNumber);
 

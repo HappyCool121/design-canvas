@@ -4,16 +4,27 @@ import type {
   CanvasDocument,
   CanvasGroup,
   CanvasNode,
+  CanvasVersionDetail,
+  CanvasVersionSummary,
   CommentAnchor,
   CommentThread,
   CommentThreadStatus,
+  EntityConflictSummary,
+  FocusSession,
   GroupColor,
+  HistoryEntityKind,
   NoteColor,
   ServerWsMessage,
   ViewportPreset,
   WebPreviewSource,
 } from "../../shared/types";
-import type { UpdateGroupInput, UpdateNodeInput } from "../../shared/schemas";
+import type {
+  CreateFocusSessionInput,
+  ToggleFocusSessionInput,
+  UpdateFocusSessionInput,
+  UpdateGroupInput,
+  UpdateNodeInput,
+} from "../../shared/schemas";
 import * as api from "../api/client";
 import {
   centerOnWorldPoint,
@@ -23,7 +34,8 @@ import {
 
 export type CanvasTool = "select" | "hand" | "comment" | "note";
 export type CanvasPerfMode = "auto" | "eco" | "live";
-export type RightPanelTab = "inspector" | "comments" | "focus";
+export type RightPanelTab = "inspector" | "comments" | "focus" | "history";
+export type FocusDimMode = "active-session" | "all-sessions";
 
 export interface DraftPin {
   anchor: CommentAnchor;
@@ -42,6 +54,15 @@ function loadSavedPerfMode(): CanvasPerfMode {
     // Ignore storage error
   }
   return "auto";
+}
+
+function getActiveSessionFromDoc(doc: CanvasDocument | null): FocusSession | null {
+  if (!doc || !doc.focusSessions?.length) return null;
+  return (
+    doc.focusSessions.find((s) => s.id === doc.activeFocusSessionId) ??
+    doc.focusSessions[0] ??
+    null
+  );
 }
 
 interface CanvasStoreState {
@@ -64,9 +85,18 @@ interface CanvasStoreState {
   contextEditorTarget: ContextEditorTarget | null;
   videoSeekRequest: { nodeId: string; timestamp: number; nonce: number } | null;
   focusSpotlightDim: boolean;
+  focusDimMode: FocusDimMode;
   autoFollowFocus: boolean;
   recentActivity: AgentActivityEvent | null;
   errorMessage: string | null;
+
+  // Version History state
+  historyEntries: CanvasVersionSummary[];
+  historyConflicts: EntityConflictSummary[];
+  historyTotal: number;
+  historyLoading: boolean;
+  historyEntityFilterId: string | null;
+  versionDetailsByNumber: Record<number, CanvasVersionDetail>;
 
   // Lifecycle & sync
   connect: () => () => void;
@@ -90,7 +120,10 @@ interface CanvasStoreState {
   toggleInspector: () => void;
   setActivePanelTab: (tab: RightPanelTab) => void;
   openPanelTab: (tab: RightPanelTab) => void;
+  openEntityHistory: (entityId: string | null) => void;
+  setHistoryEntityFilterId: (entityId: string | null) => void;
   toggleFocusSpotlightDim: () => void;
+  setFocusDimMode: (mode: FocusDimMode) => void;
   toggleAutoFollowFocus: () => void;
   setAgentModalOpen: (open: boolean) => void;
   setWebPreviewModalOpen: (open: boolean) => void;
@@ -130,7 +163,12 @@ interface CanvasStoreState {
   toggleGroupCollapse: (groupId: string) => Promise<void>;
   deleteGroup: (groupId: string, deleteMembers?: boolean) => Promise<void>;
 
-  // Mutations — Current Focus
+  // Mutations — Named Focus Sessions & Active Focus
+  selectActiveFocusSession: (sessionId: string) => Promise<void>;
+  createFocusSession: (input: CreateFocusSessionInput) => Promise<FocusSession | null>;
+  updateFocusSession: (ref: string, patch: UpdateFocusSessionInput) => Promise<FocusSession | null>;
+  toggleFocusSessionItems: (ref: string, input: ToggleFocusSessionInput) => Promise<FocusSession | null>;
+  deleteFocusSession: (ref: string) => Promise<void>;
   setFocusItems: (input: { nodeIds?: string[]; groupIds?: string[]; note?: string }) => Promise<void>;
   toggleFocusItems: (input: {
     nodeIds?: string[];
@@ -146,6 +184,28 @@ interface CanvasStoreState {
   replyThread: (threadId: string, body: string) => Promise<void>;
   setThreadStatus: (threadId: string, status: CommentThreadStatus) => Promise<void>;
   deleteThread: (threadId: string) => Promise<void>;
+
+  // Actions — Version History & Revert
+  loadHistory: (filters?: {
+    limit?: number;
+    actor?: string;
+    role?: "human" | "agent";
+    focusSessionId?: string;
+    entityId?: string;
+    checkpointsOnly?: boolean;
+  }) => Promise<void>;
+  loadVersionDetail: (version: number) => Promise<CanvasVersionDetail | null>;
+  createCheckpoint: (label: string, note?: string) => Promise<CanvasVersionSummary | null>;
+  revertToVersion: (version: number, includeFocus?: boolean) => Promise<boolean>;
+  revertChange: (
+    version: number,
+    options?: {
+      entityKind?: HistoryEntityKind;
+      entityId?: string;
+      restoreMode?: "undo-change" | "restore-snapshot";
+    },
+  ) => Promise<boolean>;
+  undoLastVersion: () => Promise<boolean>;
 }
 
 let activityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -180,9 +240,17 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   contextEditorTarget: null,
   videoSeekRequest: null,
   focusSpotlightDim: false,
+  focusDimMode: "active-session",
   autoFollowFocus: false,
   recentActivity: null,
   errorMessage: null,
+
+  historyEntries: [],
+  historyConflicts: [],
+  historyTotal: 0,
+  historyLoading: false,
+  historyEntityFilterId: null,
+  versionDetailsByNumber: {},
 
   connect: () => {
     let closed = false;
@@ -196,6 +264,21 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       })
       .catch((err) => {
         if (!closed) set({ errorMessage: err instanceof Error ? err.message : "Failed to load canvas" });
+      });
+
+    api
+      .fetchHistory({ limit: 80 })
+      .then((hist) => {
+        if (!closed) {
+          set({
+            historyEntries: hist.entries,
+            historyConflicts: hist.conflicts,
+            historyTotal: hist.total,
+          });
+        }
+      })
+      .catch(() => {
+        // Non-fatal on boot
       });
 
     const openSocket = () => {
@@ -235,6 +318,23 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             activityTimer = setTimeout(() => {
               set({ recentActivity: null });
             }, 6000);
+          } else if (msg.type === "history:updated") {
+            set((state) => {
+              const withoutDup = state.historyEntries.filter(
+                (e) => e.version !== msg.latestVersion.version,
+              );
+              return {
+                historyEntries: [msg.latestVersion, ...withoutDup].slice(0, 120),
+                historyTotal: msg.totalVersions,
+              };
+            });
+            // Keep conflict summary fresh when History panel is open
+            if (get().activePanelTab === "history" && get().inspectorOpen) {
+              void get().loadHistory({
+                limit: 80,
+                entityId: get().historyEntityFilterId ?? undefined,
+              });
+            }
           }
         } catch {
           // Ignore malformed frame
@@ -314,7 +414,6 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       const targetNodeId = thread.anchor.nodeId;
       const node = doc.nodes.find((n) => n.id === targetNodeId);
       if (!node) return;
-      // If inside a collapsed group, expand it first so user can see the pin
       if (node.groupId) {
         const parentGroup = doc.groups.find((g) => g.id === node.groupId);
         if (parentGroup?.collapsed) {
@@ -382,7 +481,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     const w = group.collapsed ? 320 : group.width;
     const h = group.collapsed ? 140 : group.height;
     set({
-      viewport: computeFitViewport([{ x: group.x, y: group.y, width: w, height: h }], containerWidth, containerHeight, 120),
+      viewport: computeFitViewport(
+        [{ x: group.x, y: group.y, width: w, height: h }],
+        containerWidth,
+        containerHeight,
+        120,
+      ),
       selectedGroupId: group.id,
       selectedNodeId: null,
       selectedNodeIds: [],
@@ -444,9 +548,27 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   setDraftPin: (draft) => set({ draftPin: draft, activeThreadId: null }),
   toggleShowPins: () => set((s) => ({ showPins: !s.showPins })),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
-  setActivePanelTab: (tab) => set({ activePanelTab: tab }),
-  openPanelTab: (tab) => set({ inspectorOpen: true, activePanelTab: tab }),
+  setActivePanelTab: (tab) => {
+    set({ activePanelTab: tab });
+    if (tab === "history") {
+      void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
+    }
+  },
+  openPanelTab: (tab) => {
+    set({ inspectorOpen: true, activePanelTab: tab });
+    if (tab === "history") {
+      void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
+    }
+  },
+  openEntityHistory: (entityId) => {
+    set({ inspectorOpen: true, activePanelTab: "history", historyEntityFilterId: entityId });
+    void get().loadHistory({ limit: 80, entityId: entityId ?? undefined });
+  },
+  setHistoryEntityFilterId: (entityId) => {
+    set({ historyEntityFilterId: entityId });
+  },
   toggleFocusSpotlightDim: () => set((s) => ({ focusSpotlightDim: !s.focusSpotlightDim })),
+  setFocusDimMode: (mode) => set({ focusDimMode: mode }),
   toggleAutoFollowFocus: () => {
     const next = !get().autoFollowFocus;
     set({ autoFollowFocus: next });
@@ -654,6 +776,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
               ...state.document.focus,
               nodeIds: state.document.focus.nodeIds.filter((id) => id !== nodeId),
             },
+            focusSessions: (state.document.focusSessions ?? []).map((s) => ({
+              ...s,
+              nodeIds: s.nodeIds.filter((id) => id !== nodeId),
+            })),
           },
           selectedNodeIds: nextSelected,
           selectedNodeId: nextSelected.length === 1 ? nextSelected[0] : null,
@@ -782,12 +908,63 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     }
   },
 
+  // ==================== Named Focus Sessions ====================
+
+  selectActiveFocusSession: async (sessionId) => {
+    try {
+      await api.updateFocusSession(sessionId, { setActive: true });
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to switch focus session" });
+    }
+  },
+
+  createFocusSession: async (input) => {
+    try {
+      const created = await api.createFocusSession(input);
+      return created;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to create focus session" });
+      return null;
+    }
+  },
+
+  updateFocusSession: async (ref, patch) => {
+    try {
+      const updated = await api.updateFocusSession(ref, patch);
+      return updated;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to update focus session" });
+      return null;
+    }
+  },
+
+  toggleFocusSessionItems: async (ref, input) => {
+    try {
+      const updated = await api.toggleFocusSessionItems(ref, input);
+      return updated;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to update focus items" });
+      return null;
+    }
+  },
+
+  deleteFocusSession: async (ref) => {
+    try {
+      await api.deleteFocusSession(ref);
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to delete focus session" });
+    }
+  },
+
   setFocusItems: async (input) => {
     try {
-      const focus = await api.setFocus(input);
-      set((state) =>
-        state.document ? { document: { ...state.document, focus } } : state,
-      );
+      const active = getActiveSessionFromDoc(get().document);
+      if (active) {
+        await api.updateFocusSession(active.id, input);
+      } else {
+        const focus = await api.setFocus(input);
+        set((state) => (state.document ? { document: { ...state.document, focus } } : state));
+      }
     } catch (err) {
       set({ errorMessage: err instanceof Error ? err.message : "Failed to update focus" });
     }
@@ -795,10 +972,13 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
 
   toggleFocusItems: async (input) => {
     try {
-      const focus = await api.toggleFocus(input);
-      set((state) =>
-        state.document ? { document: { ...state.document, focus } } : state,
-      );
+      const active = getActiveSessionFromDoc(get().document);
+      if (active) {
+        await api.toggleFocusSessionItems(active.id, input);
+      } else {
+        const focus = await api.toggleFocus(input);
+        set((state) => (state.document ? { document: { ...state.document, focus } } : state));
+      }
     } catch (err) {
       set({ errorMessage: err instanceof Error ? err.message : "Failed to toggle focus" });
     }
@@ -811,7 +991,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     if (additive) {
       await get().toggleFocusItems({ nodeIds: selectedNodeIds, groupIds, mode: "toggle" });
     } else {
-      const currentFocus = get().document?.focus;
+      const active = getActiveSessionFromDoc(get().document);
+      const currentFocus = active ?? get().document?.focus;
       const sameNodes =
         currentFocus &&
         currentFocus.nodeIds.length === selectedNodeIds.length &&
@@ -830,10 +1011,13 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
 
   updateFocusNote: async (note) => {
     try {
-      const focus = await api.setFocus({ note });
-      set((state) =>
-        state.document ? { document: { ...state.document, focus } } : state,
-      );
+      const active = getActiveSessionFromDoc(get().document);
+      if (active) {
+        await api.updateFocusSession(active.id, { note });
+      } else {
+        const focus = await api.setFocus({ note });
+        set((state) => (state.document ? { document: { ...state.document, focus } } : state));
+      }
     } catch (err) {
       set({ errorMessage: err instanceof Error ? err.message : "Failed to save focus cue" });
     }
@@ -841,16 +1025,24 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
 
   clearFocus: async () => {
     try {
-      const focus = await api.clearFocus();
-      set((state) =>
-        state.document
-          ? { document: { ...state.document, focus }, focusSpotlightDim: false }
-          : { focusSpotlightDim: false },
-      );
+      const active = getActiveSessionFromDoc(get().document);
+      if (active) {
+        await api.updateFocusSession(active.id, { nodeIds: [], groupIds: [], note: "" });
+        set({ focusSpotlightDim: false });
+      } else {
+        const focus = await api.clearFocus();
+        set((state) =>
+          state.document
+            ? { document: { ...state.document, focus }, focusSpotlightDim: false }
+            : { focusSpotlightDim: false },
+        );
+      }
     } catch (err) {
       set({ errorMessage: err instanceof Error ? err.message : "Failed to clear focus" });
     }
   },
+
+  // ==================== Comments ====================
 
   submitDraftPin: async (body) => {
     const draft = get().draftPin;
@@ -929,5 +1121,100 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     } catch (err) {
       set({ errorMessage: err instanceof Error ? err.message : "Failed to delete comment" });
     }
+  },
+
+  // ==================== Version History & Revert ====================
+
+  loadHistory: async (filters) => {
+    set({ historyLoading: true });
+    try {
+      const res = await api.fetchHistory({ limit: 80, ...filters });
+      set({
+        historyEntries: res.entries,
+        historyConflicts: res.conflicts,
+        historyTotal: res.total,
+        historyLoading: false,
+      });
+    } catch (err) {
+      set({
+        historyLoading: false,
+        errorMessage: err instanceof Error ? err.message : "Failed to load version history",
+      });
+    }
+  },
+
+  loadVersionDetail: async (version) => {
+    const cached = get().versionDetailsByNumber[version];
+    if (cached) return cached;
+    try {
+      const detail = await api.fetchVersionDetail(version, false);
+      set((state) => ({
+        versionDetailsByNumber: {
+          ...state.versionDetailsByNumber,
+          [version]: detail,
+        },
+      }));
+      return detail;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : `Failed to load v${version} details` });
+      return null;
+    }
+  },
+
+  createCheckpoint: async (label, note) => {
+    const trimmed = label.trim();
+    if (!trimmed) return null;
+    try {
+      const cp = await api.createCheckpoint({ label: trimmed, note });
+      return cp;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to create checkpoint" });
+      return null;
+    }
+  },
+
+  revertToVersion: async (version, includeFocus = false) => {
+    try {
+      const res = await api.revertVersion(version, {
+        mode: "full",
+        includeFocus,
+      });
+      set({ document: res.document });
+      void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
+      return true;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : `Failed to restore v${version}` });
+      return false;
+    }
+  },
+
+  revertChange: async (version, options) => {
+    try {
+      const res = await api.revertVersion(version, {
+        mode: "surgical",
+        entityKind: options?.entityKind,
+        entityId: options?.entityId,
+        restoreMode: options?.restoreMode ?? "undo-change",
+      });
+      set({ document: res.document });
+      void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
+      return true;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : `Failed to revert v${version}` });
+      return false;
+    }
+  },
+
+  undoLastVersion: async () => {
+    let entries = get().historyEntries;
+    if (entries.length === 0) {
+      await get().loadHistory({ limit: 40 });
+      entries = get().historyEntries;
+    }
+    const target = entries.find(
+      (e) => e.action !== "canvas:init" && e.action !== "checkpoint:created" && e.changeCount > 0,
+    );
+    if (!target) return false;
+    return get().revertChange(target.version, { restoreMode: "undo-change" });
   },
 }));

@@ -1,20 +1,51 @@
 import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { CanvasGroup, CanvasNode, CommentThread } from "../shared/types.js";
-import { groupColorSchema, httpUrlSchema, viewportPresetSchema } from "../shared/schemas.js";
+import type { CanvasGroup, CanvasNode, CommentThread, EntityChange } from "../shared/types.js";
+import {
+  focusColorSchema,
+  focusRestrictionModeSchema,
+  groupColorSchema,
+  historyEntityKindSchema,
+  httpUrlSchema,
+  viewportPresetSchema,
+} from "../shared/schemas.js";
 import type { CanvasStore } from "./store.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
 import { extractVideoFrameBuffer, formatVideoTimestamp } from "./video-meta.js";
+import {
+  SandboxError,
+  normalizeAgentActor,
+  resolveEffectiveFocusSession,
+  type ActorContext,
+} from "./sandbox.js";
+
+function mcpError(err: unknown) {
+  if (err instanceof SandboxError) {
+    return {
+      isError: true,
+      content: [{ type: "text" as const, text: `[${err.code}] ${err.message}` }],
+    };
+  }
+  return {
+    isError: true,
+    content: [{ type: "text" as const, text: err instanceof Error ? err.message : "Operation failed" }],
+  };
+}
 
 function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: CommentThread[]): string {
   const lines: string[] = [];
-  const focus = store.getFocus();
-  const isFocused = focus.nodeIds.includes(node.id);
-  lines.push(`Node: ${node.title} (${node.type}, id: ${node.id})${isFocused ? " [🎯 CURRENTLY FOCUSED BY USER]" : ""}`);
-  lines.push(`Position: (${Math.round(node.x)}, ${Math.round(node.y)}), Size: ${Math.round(node.width)}x${Math.round(node.height)}`);
-  lines.push(`Created by: ${node.createdBy}`);
+  const memberSessions = store.getFocusSessionsForNode(node.id);
+  const focusBadge =
+    memberSessions.length > 0
+      ? ` [🎯 FOCUSED IN: ${memberSessions.map((s) => `${s.name}${s.exclusiveWriteLock ? " 🔒" : ""}`).join(", ")}]`
+      : "";
+  lines.push(`Node: ${node.title} (${node.type}, id: ${node.id})${focusBadge}`);
+  lines.push(
+    `Position: (${Math.round(node.x)}, ${Math.round(node.y)}), Size: ${Math.round(node.width)}x${Math.round(node.height)}`,
+  );
+  lines.push(`Created by: ${node.createdByName || node.createdBy}`);
   if (node.groupId) {
     const group = store.getGroup(node.groupId);
     if (group) {
@@ -33,7 +64,8 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
     lines.push(`Canvas asset URL (usable in HTML prototypes): ${node.assetUrl}`);
   } else if (node.type === "video") {
     lines.push(`Video path: ${store.getAssetDiskPath(node)}`);
-    const durationPart = node.duration > 0 ? `, duration ${formatVideoTimestamp(node.duration)} (${node.duration}s)` : "";
+    const durationPart =
+      node.duration > 0 ? `, duration ${formatVideoTimestamp(node.duration)} (${node.duration}s)` : "";
     lines.push(`Natural size: ${node.naturalWidth}x${node.naturalHeight}px${durationPart} (${node.mimeType})`);
     lines.push(`Canvas asset URL (usable in HTML prototypes): ${node.assetUrl}`);
     if (node.posterUrl) {
@@ -85,23 +117,78 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
   return lines.join("\n");
 }
 
+function formatChangesMarkdown(changes: EntityChange[]): string {
+  if (changes.length === 0) return "_No field-level changes._";
+  const lines: string[] = [];
+  for (const ch of changes) {
+    lines.push(`### [${ch.operation.toUpperCase()}] ${ch.entityKind} "${ch.entityTitle}" (id: \`${ch.entityId}\`)`);
+    for (const f of ch.fields) {
+      lines.push(`- **${f.field}**: ${f.summary}`);
+      if (f.diffText) {
+        lines.push("```diff");
+        lines.push(f.diffText);
+        lines.push("```");
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
 export function createCanvasMcpServer(
   store: CanvasStore,
-  options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache },
+  options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache; actor?: ActorContext },
 ): McpServer {
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
   const snapshotCache = options?.snapshotCache ?? new SnapshotCache(store.dataDir);
+  const baseActor: ActorContext = options?.actor ?? {
+    role: "agent",
+    agentName: "Design Agent",
+    isHardBound: false,
+  };
+
   const server = new McpServer({
     name: "design-canvas",
-    version: "0.3.0",
+    version: "0.4.0",
   });
+
+  function resolveCallActor(args?: { focusSession?: string; agentName?: string }): ActorContext {
+    return normalizeAgentActor(baseActor, args);
+  }
+
+  function emitScopedActivity(
+    action: string,
+    detail: string,
+    actor: ActorContext,
+    extra?: { nodeId?: string; groupId?: string; threadId?: string; version?: number },
+  ): void {
+    let focusSessionId: string | undefined;
+    let focusSessionName: string | undefined;
+    try {
+      const s = resolveEffectiveFocusSession(store.getCanvas(), actor);
+      if (s) {
+        focusSessionId = s.id;
+        focusSessionName = s.name;
+      }
+    } catch {
+      // Ignore lookup errors for activity log
+    }
+    const label = actor.agentName || "Agent";
+    const prefix = focusSessionName ? `${label} [${focusSessionName}]` : label;
+    store.emitAgentActivity(action, `${prefix}: ${detail}`, {
+      ...extra,
+      agentName: label,
+      focusSessionId,
+      focusSessionName,
+    });
+  }
 
   async function renderVisualForNode(
     node: CanvasNode,
     includePins: boolean,
+    actor: ActorContext,
     timestampSec?: number,
   ): Promise<{ data: string; mimeType: string; annotated: boolean } | null> {
-    const threads = store.getThreadsForNode(node.id);
+    const threads = store.getThreadsForNode(node.id, actor);
     if (node.type === "image") {
       const rendered = await renderAnnotatedImage({
         diskPath: store.getAssetDiskPath(node),
@@ -173,181 +260,117 @@ export function createCanvasMcpServer(
 
   server.tool(
     "get_canvas",
-    "Read the entire design canvas: current user focus, groups (with shared context), all images/videos/notes/web previews, and all pinned comment threads with coordinates.",
-    {},
-    async () => {
-      store.emitAgentActivity("canvas:read", "Agent read the canvas overview");
-      const doc = store.getCanvas();
-      const markdown = store.buildAgentMarkdownContext();
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${markdown}\n\n---\nJSON Summary:\n${JSON.stringify(
-              {
-                id: doc.id,
-                name: doc.name,
-                focus: doc.focus,
-                nodeCount: doc.nodes.length,
-                groupCount: doc.groups.length,
-                threadCount: doc.threads.length,
-                groups: doc.groups,
-                nodes: doc.nodes.map((n) => ({
-                  id: n.id,
-                  type: n.type,
-                  title: n.title,
-                  description: n.description,
-                  groupId: n.groupId ?? null,
-                  x: n.x,
-                  y: n.y,
-                  width: n.width,
-                  height: n.height,
-                  ...(n.type === "image"
-                    ? {
-                        diskPath: store.getAssetDiskPath(n),
-                        assetUrl: n.assetUrl,
-                        naturalWidth: n.naturalWidth,
-                        naturalHeight: n.naturalHeight,
-                      }
-                    : n.type === "video"
+    "Read the design canvas: named focus sessions, sandbox rules, groups (with shared context), images/videos/notes/web previews, and pinned comment threads. If bound to an isolated focus session, returns only items in that session.",
+    {
+      focusSession: z.string().optional().describe("Optional focus session ID or name to operate under"),
+      agentName: z.string().optional().describe("Optional display name for this agent"),
+    },
+    async ({ focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const doc = store.getCanvas(actor);
+        const markdown = store.buildAgentMarkdownContext(actor, focusSession);
+        emitScopedActivity("canvas:read", "read the canvas overview", actor);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${markdown}\n\n---\nJSON Summary:\n${JSON.stringify(
+                {
+                  id: doc.id,
+                  name: doc.name,
+                  currentVersion: doc.currentVersion,
+                  activeFocusSessionId: doc.activeFocusSessionId,
+                  focus: doc.focus,
+                  focusSessions: doc.focusSessions,
+                  nodeCount: doc.nodes.length,
+                  groupCount: doc.groups.length,
+                  threadCount: doc.threads.length,
+                  groups: doc.groups,
+                  nodes: doc.nodes.map((n) => ({
+                    id: n.id,
+                    type: n.type,
+                    title: n.title,
+                    description: n.description,
+                    groupId: n.groupId ?? null,
+                    x: n.x,
+                    y: n.y,
+                    width: n.width,
+                    height: n.height,
+                    ...(n.type === "image"
                       ? {
                           diskPath: store.getAssetDiskPath(n),
                           assetUrl: n.assetUrl,
-                          posterUrl: n.posterUrl ?? null,
-                          mimeType: n.mimeType,
                           naturalWidth: n.naturalWidth,
                           naturalHeight: n.naturalHeight,
-                          duration: n.duration,
-                          loop: n.loop ?? true,
-                          muted: n.muted ?? true,
                         }
-                      : n.type === "note"
-                        ? { content: n.content, color: n.color }
-                        : {
-                            sourceKind: n.source.kind,
-                            url: n.source.kind === "url" ? n.source.url : `/previews/${n.id}`,
-                            viewportPreset: n.viewportPreset,
-                            viewportWidth: n.viewportWidth,
-                            viewportHeight: n.viewportHeight,
-                            renderMode: n.renderMode ?? "auto",
-                            revision: n.revision,
-                          }),
-                })),
-                threads: doc.threads,
-              },
-              null,
-              2,
-            )}`,
-          },
-        ],
-      };
+                      : n.type === "video"
+                        ? {
+                            diskPath: store.getAssetDiskPath(n),
+                            assetUrl: n.assetUrl,
+                            posterUrl: n.posterUrl ?? null,
+                            mimeType: n.mimeType,
+                            naturalWidth: n.naturalWidth,
+                            naturalHeight: n.naturalHeight,
+                            duration: n.duration,
+                            loop: n.loop ?? true,
+                            muted: n.muted ?? true,
+                          }
+                        : n.type === "note"
+                          ? { content: n.content, color: n.color }
+                          : {
+                              sourceKind: n.source.kind,
+                              url: n.source.kind === "url" ? n.source.url : `/previews/${n.id}`,
+                              viewportPreset: n.viewportPreset,
+                              viewportWidth: n.viewportWidth,
+                              viewportHeight: n.viewportHeight,
+                              renderMode: n.renderMode ?? "auto",
+                              revision: n.revision,
+                            }),
+                  })),
+                  threads: doc.threads,
+                },
+                null,
+                2,
+              )}`,
+            },
+          ],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
   server.tool(
     "inspect_node",
-    "Inspect a specific canvas node in detail. For image, video, and web-preview nodes, returns a frame/screenshot with numbered comment pins (#1, #2, ...) composited directly onto the visual spots so you can see exactly what each comment refers to.",
+    "Inspect a specific canvas node in detail. For image, video, and web-preview nodes, returns a frame/screenshot with numbered comment pins (#1, #2, ...) composited directly onto the visual spots.",
     {
       nodeId: z.string().min(1).describe("The ID of the node to inspect"),
-      includePins: z
-        .boolean()
-        .optional()
-        .default(true)
-        .describe("Whether to overlay numbered comment pin badges onto the returned image (default: true)"),
-      timestamp: z
-        .number()
-        .min(0)
-        .optional()
-        .describe("Optional timestamp in seconds to extract a specific frame when inspecting a video node"),
+      includePins: z.boolean().optional().default(true),
+      timestamp: z.number().min(0).optional().describe("Optional timestamp in seconds for video nodes"),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ nodeId, includePins, timestamp }) => {
-      const node = store.getNode(nodeId);
-      if (!node) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Node not found: ${nodeId}` }],
-        };
-      }
-
-      const threads = store.getThreadsForNode(node.id);
-      store.emitAgentActivity("node:inspected", `Agent inspected "${node.title}"`, { nodeId: node.id });
-      const textSummary = formatNodeDetails(store, node, threads);
-
-      if (node.type === "image") {
-        const rendered = await renderAnnotatedImage({
-          diskPath: store.getAssetDiskPath(node),
-          node,
-          threads,
-          includePins,
-        });
-        return {
-          content: [
-            {
-              type: "text",
-              text: `${textSummary}\n\n${
-                rendered.annotated
-                  ? "The image below has numbered pin markers (#1, #2, ...) drawn directly over each commented spot."
-                  : "Raw image attached below."
-              }`,
-            },
-            {
-              type: "image",
-              data: rendered.buffer.toString("base64"),
-              mimeType: rendered.mimeType,
-            },
-          ],
-        };
-      }
-
-      if (node.type === "video") {
-        const visual = await renderVisualForNode(node, includePins, timestamp);
-        if (visual) {
-          const tsLabel =
-            timestamp !== undefined ? ` at ${formatVideoTimestamp(timestamp)}` : " (poster frame)";
+    async ({ nodeId, includePins, timestamp, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const node = store.getNode(nodeId, actor);
+        if (!node) {
           return {
-            content: [
-              {
-                type: "text",
-                text: `${textSummary}\n\n${
-                  visual.annotated
-                    ? `Video frame${tsLabel} below with numbered pin markers (#1, #2, ...) composited over each commented spot.`
-                    : `Video frame${tsLabel} attached below.`
-                }`,
-              },
-              {
-                type: "image",
-                data: visual.data,
-                mimeType: visual.mimeType,
-              },
-            ],
+            isError: true,
+            content: [{ type: "text", text: `Node not found: ${nodeId}` }],
           };
         }
-        return {
-          content: [
-            {
-              type: "text",
-              text: `${textSummary}\n\nVideo frame extraction unavailable; returning video metadata and file path.`,
-            },
-          ],
-        };
-      }
 
-      if (node.type === "web-preview") {
-        const targetUrl =
-          node.source.kind === "url"
-            ? node.source.url
-            : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
-        try {
-          const shot = await snapshotCache.getOrBakeSnapshot({
+        const threads = store.getThreadsForNode(node.id, actor);
+        emitScopedActivity("node:inspected", `inspected "${node.title}"`, actor, { nodeId: node.id });
+        const textSummary = formatNodeDetails(store, node, threads);
+
+        if (node.type === "image") {
+          const rendered = await renderAnnotatedImage({
+            diskPath: store.getAssetDiskPath(node),
             node,
-            targetUrl,
-          });
-          const rendered = await renderAnnotatedBuffer({
-            rawBuffer: shot.buffer,
-            nodeId: node.id,
-            fallbackWidth: shot.width,
-            fallbackHeight: shot.height,
-            fallbackMimeType: "image/png",
             threads,
             includePins,
           });
@@ -357,8 +380,8 @@ export function createCanvasMcpServer(
                 type: "text",
                 text: `${textSummary}\n\n${
                   rendered.annotated
-                    ? "Live headless Chrome screenshot below with numbered pin markers (#1, #2, ...) composited onto the rendered page."
-                    : "Live headless Chrome screenshot of the website preview attached below."
+                    ? "The image below has numbered pin markers (#1, #2, ...) drawn directly over each commented spot."
+                    : "Raw image attached below."
                 }`,
               },
               {
@@ -368,23 +391,94 @@ export function createCanvasMcpServer(
               },
             ],
           };
-        } catch (err) {
-          const fallbackNote = `Live screenshot unavailable (${err instanceof Error ? err.message : "capture failed"}). Returning metadata${
-            node.source.kind === "html" ? " and HTML source" : ""
-          }.`;
-          const htmlSection =
-            node.source.kind === "html"
-              ? `\n\n--- HTML ---\n${node.source.html}${node.source.css ? `\n\n--- CSS ---\n${node.source.css}` : ""}`
-              : "";
+        }
+
+        if (node.type === "video") {
+          const visual = await renderVisualForNode(node, includePins, actor, timestamp);
+          if (visual) {
+            const tsLabel =
+              timestamp !== undefined ? ` at ${formatVideoTimestamp(timestamp)}` : " (poster frame)";
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `${textSummary}\n\n${
+                    visual.annotated
+                      ? `Video frame${tsLabel} below with numbered pin markers (#1, #2, ...) composited over each commented spot.`
+                      : `Video frame${tsLabel} attached below.`
+                  }`,
+                },
+                {
+                  type: "image",
+                  data: visual.data,
+                  mimeType: visual.mimeType,
+                },
+              ],
+            };
+          }
           return {
-            content: [{ type: "text", text: `${textSummary}\n\n${fallbackNote}${htmlSection}` }],
+            content: [
+              {
+                type: "text",
+                text: `${textSummary}\n\nVideo frame extraction unavailable; returning video metadata and file path.`,
+              },
+            ],
           };
         }
-      }
 
-      return {
-        content: [{ type: "text", text: textSummary }],
-      };
+        if (node.type === "web-preview") {
+          const targetUrl =
+            node.source.kind === "url"
+              ? node.source.url
+              : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
+          try {
+            const shot = await snapshotCache.getOrBakeSnapshot({ node, targetUrl });
+            const rendered = await renderAnnotatedBuffer({
+              rawBuffer: shot.buffer,
+              nodeId: node.id,
+              fallbackWidth: shot.width,
+              fallbackHeight: shot.height,
+              fallbackMimeType: "image/png",
+              threads,
+              includePins,
+            });
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `${textSummary}\n\n${
+                    rendered.annotated
+                      ? "Live headless Chrome screenshot below with numbered pin markers (#1, #2, ...) composited onto the rendered page."
+                      : "Live headless Chrome screenshot of the website preview attached below."
+                  }`,
+                },
+                {
+                  type: "image",
+                  data: rendered.buffer.toString("base64"),
+                  mimeType: rendered.mimeType,
+                },
+              ],
+            };
+          } catch (err) {
+            const fallbackNote = `Live screenshot unavailable (${err instanceof Error ? err.message : "capture failed"}). Returning metadata${
+              node.source.kind === "html" ? " and HTML source" : ""
+            }.`;
+            const htmlSection =
+              node.source.kind === "html"
+                ? `\n\n--- HTML ---\n${node.source.html}${node.source.css ? `\n\n--- CSS ---\n${node.source.css}` : ""}`
+                : "";
+            return {
+              content: [{ type: "text", text: `${textSummary}\n\n${fallbackNote}${htmlSection}` }],
+            };
+          }
+        }
+
+        return {
+          content: [{ type: "text", text: textSummary }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
@@ -392,40 +486,49 @@ export function createCanvasMcpServer(
     "list_comments",
     "List comment threads on the canvas, optionally filtered by nodeId or status (open/resolved).",
     {
-      nodeId: z.string().optional().describe("Filter comments anchored to a specific node ID"),
+      nodeId: z.string().optional(),
       status: z.enum(["open", "resolved", "all"]).optional().default("all"),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ nodeId, status }) => {
-      const doc = store.getCanvas();
-      let threads = doc.threads;
-      if (nodeId) {
-        threads = threads.filter((t) => t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId);
+    async ({ nodeId, status, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const doc = store.getCanvas(actor);
+        let threads = doc.threads;
+        if (nodeId) {
+          threads = threads.filter((t) => t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId);
+        }
+        if (status !== "all") {
+          threads = threads.filter((t) => t.status === status);
+        }
+        threads.sort((a, b) => a.pinNumber - b.pinNumber);
+        return {
+          content: [{ type: "text", text: JSON.stringify(threads, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
       }
-      if (status !== "all") {
-        threads = threads.filter((t) => t.status === status);
-      }
-      threads.sort((a, b) => a.pinNumber - b.pinNumber);
-      return {
-        content: [{ type: "text", text: JSON.stringify(threads, null, 2) }],
-      };
     },
   );
 
   server.tool(
     "create_comment",
-    "Drop a new numbered comment pin on a specific spot of an image/video/node (using normalized nx, ny in 0..1) or on the freeform canvas (using x, y). Appears live in the user's browser.",
+    "Drop a new numbered comment pin on a node (nx, ny in 0..1) or on the freeform canvas (x, y). Respects focus-session sandboxing and exclusive write-locks.",
     {
-      nodeId: z.string().optional().describe("Node ID to attach the pin to (provide nx & ny when set)"),
-      nx: z.number().min(0).max(1).optional().describe("Normalized horizontal position 0..1 on the node"),
-      ny: z.number().min(0).max(1).optional().describe("Normalized vertical position 0..1 on the node"),
-      timestamp: z.number().min(0).optional().describe("Optional video timestamp in seconds when commenting on a video node"),
-      x: z.number().optional().describe("Canvas world X coordinate (when not attached to a node)"),
-      y: z.number().optional().describe("Canvas world Y coordinate (when not attached to a node)"),
-      body: z.string().min(1).describe("The comment text"),
-      authorName: z.string().optional().default("Design Agent"),
+      nodeId: z.string().optional(),
+      nx: z.number().min(0).max(1).optional(),
+      ny: z.number().min(0).max(1).optional(),
+      timestamp: z.number().min(0).optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      body: z.string().min(1),
+      authorName: z.string().optional(),
+      focusSession: z.string().optional(),
     },
-    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName }) => {
+    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName, focusSession }) => {
       try {
+        const actor = resolveCallActor({ focusSession, agentName: authorName });
         const anchor = nodeId
           ? {
               kind: "node-point" as const,
@@ -435,13 +538,16 @@ export function createCanvasMcpServer(
               ...(timestamp !== undefined ? { timestamp } : {}),
             }
           : { kind: "canvas-point" as const, x: x ?? 160, y: y ?? 160 };
-        const thread = store.createThread({
-          anchor,
-          body,
-          author: "agent",
-          authorName,
-        });
-        store.emitAgentActivity("thread:created", `Agent dropped pin #${thread.pinNumber}`, {
+        const thread = store.createThread(
+          {
+            anchor,
+            body,
+            author: "agent",
+            authorName: actor.agentName,
+          },
+          actor,
+        );
+        emitScopedActivity("thread:created", `dropped pin #${thread.pinNumber}`, actor, {
           threadId: thread.id,
           nodeId,
         });
@@ -449,41 +555,44 @@ export function createCanvasMcpServer(
           content: [{ type: "text", text: JSON.stringify(thread, null, 2) }],
         };
       } catch (err) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: err instanceof Error ? err.message : "Failed to create comment" }],
-        };
+        return mcpError(err);
       }
     },
   );
 
   server.tool(
     "reply_to_comment",
-    "Reply to an existing comment thread on the canvas. Appears live in the user's browser.",
+    "Reply to an existing comment thread on the canvas.",
     {
-      threadId: z.string().min(1).describe("ID of the comment thread to reply to"),
-      body: z.string().min(1).describe("Reply text"),
-      authorName: z.string().optional().default("Design Agent"),
+      threadId: z.string().min(1),
+      body: z.string().min(1),
+      authorName: z.string().optional(),
+      focusSession: z.string().optional(),
     },
-    async ({ threadId, body, authorName }) => {
-      const updated = store.replyToThread(threadId, {
-        body,
-        author: "agent",
-        authorName,
-      });
-      if (!updated) {
+    async ({ threadId, body, authorName, focusSession }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName: authorName });
+        const updated = store.replyToThread(
+          threadId,
+          { body, author: "agent", authorName: actor.agentName },
+          actor,
+        );
+        if (!updated) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Thread not found: ${threadId}` }],
+          };
+        }
+        emitScopedActivity("thread:replied", `replied to pin #${updated.pinNumber}`, actor, {
+          threadId: updated.id,
+          nodeId: updated.anchor.kind === "node-point" ? updated.anchor.nodeId : undefined,
+        });
         return {
-          isError: true,
-          content: [{ type: "text", text: `Thread not found: ${threadId}` }],
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
         };
+      } catch (err) {
+        return mcpError(err);
       }
-      store.emitAgentActivity("thread:replied", `Agent replied to pin #${updated.pinNumber}`, {
-        threadId: updated.id,
-        nodeId: updated.anchor.kind === "node-point" ? updated.anchor.nodeId : undefined,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
-      };
     },
   );
 
@@ -493,29 +602,34 @@ export function createCanvasMcpServer(
     {
       threadId: z.string().min(1),
       status: z.enum(["open", "resolved"]),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ threadId, status }) => {
-      const updated = store.updateThread(threadId, { status });
-      if (!updated) {
+    async ({ threadId, status, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const updated = store.updateThread(threadId, { status }, actor);
+        if (!updated) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Thread not found: ${threadId}` }],
+          };
+        }
+        emitScopedActivity("thread:status", `marked pin #${updated.pinNumber} as ${status}`, actor, {
+          threadId: updated.id,
+        });
         return {
-          isError: true,
-          content: [{ type: "text", text: `Thread not found: ${threadId}` }],
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
         };
+      } catch (err) {
+        return mcpError(err);
       }
-      store.emitAgentActivity(
-        "thread:status",
-        `Agent marked pin #${updated.pinNumber} as ${status}`,
-        { threadId: updated.id },
-      );
-      return {
-        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
-      };
     },
   );
 
   server.tool(
     "add_note",
-    "Add a sticky note / design brief card onto the canvas (useful for summarizing design specs, clarifying questions, or implementation plans). Appears live in the user's browser.",
+    "Add a sticky note / design brief card onto the canvas. When sandboxed in a focus session with allowCreate enabled, automatically joins that focus session.",
     {
       title: z.string().min(1).default("Agent Note"),
       content: z.string().default(""),
@@ -525,55 +639,64 @@ export function createCanvasMcpServer(
       y: z.number().optional(),
       width: z.number().optional(),
       height: z.number().optional(),
+      groupId: z.string().nullable().optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async (args) => {
-      const node = store.addNoteNode({
-        ...args,
-        createdBy: "agent",
-      });
-      store.emitAgentActivity("node:added", `Agent added note "${node.title}"`, { nodeId: node.id });
-      return {
-        content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
-      };
+    async ({ focusSession, agentName, ...args }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const node = store.addNoteNode(
+          { ...args, createdBy: "agent", createdByName: actor.agentName },
+          actor,
+        );
+        emitScopedActivity("node:added", `added note "${node.title}"`, actor, { nodeId: node.id });
+        return {
+          content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
   server.tool(
     "add_image_from_path",
-    "Place a local image file (e.g. a generated mockup or screenshot) onto the canvas. Appears live in the user's browser.",
+    "Place a local image file onto the canvas.",
     {
-      filePath: z.string().min(1).describe("Absolute or relative local path to the image file"),
+      filePath: z.string().min(1),
       title: z.string().optional(),
       description: z.string().optional().default(""),
       x: z.number().optional(),
       y: z.number().optional(),
       width: z.number().optional(),
       height: z.number().optional(),
+      groupId: z.string().nullable().optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async (args) => {
+    async ({ focusSession, agentName, ...args }) => {
       try {
-        const node = await store.addImageNodeFromPath({
-          ...args,
-          createdBy: "agent",
-        });
-        store.emitAgentActivity("node:added", `Agent placed image "${node.title}"`, { nodeId: node.id });
+        const actor = resolveCallActor({ focusSession, agentName });
+        const node = await store.addImageNodeFromPath(
+          { ...args, createdBy: "agent", createdByName: actor.agentName },
+          actor,
+        );
+        emitScopedActivity("node:added", `placed image "${node.title}"`, actor, { nodeId: node.id });
         return {
           content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
         };
       } catch (err) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: err instanceof Error ? err.message : "Failed to add image" }],
-        };
+        return mcpError(err);
       }
     },
   );
 
   server.tool(
     "add_video_from_path",
-    "Place a local video file (MP4, WebM, MOV, etc.) onto the canvas with native playback controls and poster frame extraction. Appears live in the user's browser.",
+    "Place a local video file (MP4, WebM, MOV, etc.) onto the canvas.",
     {
-      filePath: z.string().min(1).describe("Absolute or relative local path to the video file"),
+      filePath: z.string().min(1),
       title: z.string().optional(),
       description: z.string().optional().default(""),
       x: z.number().optional(),
@@ -582,33 +705,34 @@ export function createCanvasMcpServer(
       height: z.number().optional(),
       loop: z.boolean().optional(),
       muted: z.boolean().optional(),
+      groupId: z.string().nullable().optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async (args) => {
+    async ({ focusSession, agentName, ...args }) => {
       try {
-        const node = await store.addVideoNodeFromPath({
-          ...args,
-          createdBy: "agent",
-        });
-        store.emitAgentActivity("node:added", `Agent placed video "${node.title}"`, { nodeId: node.id });
+        const actor = resolveCallActor({ focusSession, agentName });
+        const node = await store.addVideoNodeFromPath(
+          { ...args, createdBy: "agent", createdByName: actor.agentName },
+          actor,
+        );
+        emitScopedActivity("node:added", `placed video "${node.title}"`, actor, { nodeId: node.id });
         return {
           content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
         };
       } catch (err) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: err instanceof Error ? err.message : "Failed to add video" }],
-        };
+        return mcpError(err);
       }
     },
   );
 
   server.tool(
     "add_web_preview",
-    "Place a live website preview onto the canvas from either a live URL (e.g. http://localhost:3000) or inline HTML/CSS prototype. Inline prototypes can directly reference uploaded canvas images via their assetUrl (e.g. /assets/...). Appears live in the user's browser.",
+    "Place a live website preview onto the canvas from either a live URL or inline HTML/CSS prototype.",
     {
-      url: httpUrlSchema.optional().describe("Live http:// or https:// URL to embed (mutually exclusive with html)"),
-      html: z.string().optional().describe("Inline HTML document or body fragment to render live (mutually exclusive with url)"),
-      css: z.string().optional().describe("Optional CSS stylesheet injected into an inline HTML prototype"),
+      url: httpUrlSchema.optional(),
+      html: z.string().optional(),
+      css: z.string().optional(),
       title: z.string().optional(),
       description: z.string().optional().default(""),
       viewportPreset: viewportPresetSchema.optional().default("desktop"),
@@ -618,35 +742,40 @@ export function createCanvasMcpServer(
       y: z.number().optional(),
       width: z.number().optional(),
       height: z.number().optional(),
+      groupId: z.string().nullable().optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ url, html, css, ...rest }) => {
-      if (!url && !html) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Provide either 'url' or 'html' to create a web preview." }],
-        };
-      }
-      const source = url
-        ? ({ kind: "url", url } as const)
-        : ({ kind: "html", html: html!, ...(css ? { css } : {}) } as const);
+    async ({ url, html, css, focusSession, agentName, ...rest }) => {
+      try {
+        if (!url && !html) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Provide either 'url' or 'html' to create a web preview." }],
+          };
+        }
+        const actor = resolveCallActor({ focusSession, agentName });
+        const source = url
+          ? ({ kind: "url", url } as const)
+          : ({ kind: "html", html: html!, ...(css ? { css } : {}) } as const);
 
-      const node = store.addWebPreviewNode({
-        source,
-        ...rest,
-        createdBy: "agent",
-      });
-      store.emitAgentActivity("node:added", `Agent added web preview "${node.title}"`, {
-        nodeId: node.id,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
-      };
+        const node = store.addWebPreviewNode(
+          { source, ...rest, createdBy: "agent", createdByName: actor.agentName },
+          actor,
+        );
+        emitScopedActivity("node:added", `added web preview "${node.title}"`, actor, { nodeId: node.id });
+        return {
+          content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
   server.tool(
     "update_web_preview",
-    "Update an existing website preview's URL, HTML/CSS prototype source, viewport preset/dimensions, title, or description. Automatically reloads the live iframe in the user's browser.",
+    "Update an existing website preview's URL, HTML/CSS source, viewport preset/dimensions, title, or description.",
     {
       nodeId: z.string().min(1),
       url: httpUrlSchema.optional(),
@@ -660,235 +789,420 @@ export function createCanvasMcpServer(
       width: z.number().optional(),
       height: z.number().optional(),
       reload: z.boolean().optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ nodeId, url, html, css, reload, ...rest }) => {
-      const existing = store.getNode(nodeId);
-      if (!existing || existing.type !== "web-preview") {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Web preview node not found: ${nodeId}` }],
-        };
-      }
+    async ({ nodeId, url, html, css, reload, focusSession, agentName, ...rest }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const existing = store.getNode(nodeId, actor);
+        if (!existing || existing.type !== "web-preview") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Web preview node not found: ${nodeId}` }],
+          };
+        }
 
-      let nextSource = undefined;
-      if (url !== undefined) {
-        nextSource = { kind: "url" as const, url };
-      } else if (html !== undefined || css !== undefined) {
-        const prevHtml = existing.source.kind === "html" ? existing.source.html : "";
-        const prevCss = existing.source.kind === "html" ? existing.source.css : undefined;
-        nextSource = {
-          kind: "html" as const,
-          html: html ?? prevHtml,
-          ...(css !== undefined ? { css } : prevCss ? { css: prevCss } : {}),
-        };
-      }
+        let nextSource = undefined;
+        if (url !== undefined) {
+          nextSource = { kind: "url" as const, url };
+        } else if (html !== undefined || css !== undefined) {
+          const prevHtml = existing.source.kind === "html" ? existing.source.html : "";
+          const prevCss = existing.source.kind === "html" ? existing.source.css : undefined;
+          nextSource = {
+            kind: "html" as const,
+            html: html ?? prevHtml,
+            ...(css !== undefined ? { css } : prevCss ? { css: prevCss } : {}),
+          };
+        }
 
-      const updated = store.updateNode(nodeId, {
-        ...rest,
-        ...(nextSource ? { source: nextSource } : {}),
-        bumpRevision: reload || Boolean(nextSource),
-      });
-      if (!updated) {
+        const updated = store.updateNode(
+          nodeId,
+          {
+            ...rest,
+            ...(nextSource ? { source: nextSource } : {}),
+            bumpRevision: reload || Boolean(nextSource),
+          },
+          actor,
+        );
+        if (!updated) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Failed to update web preview: ${nodeId}` }],
+          };
+        }
+        snapshotCache.invalidateNode(updated.id);
+        emitScopedActivity("node:updated", `updated preview "${updated.title}"`, actor, {
+          nodeId: updated.id,
+        });
         return {
-          isError: true,
-          content: [{ type: "text", text: `Failed to update web preview: ${nodeId}` }],
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
         };
+      } catch (err) {
+        return mcpError(err);
       }
-      snapshotCache.invalidateNode(updated.id);
-      store.emitAgentActivity("node:updated", `Agent updated preview "${updated.title}"`, {
-        nodeId: updated.id,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
-      };
     },
   );
 
   server.tool(
     "update_node",
-    "Update an existing node's title, description, content (for notes), color, position, or size.",
+    "Update an existing node's title, description, content (for notes), color, groupId, position, or size.",
     {
       nodeId: z.string().min(1),
       title: z.string().optional(),
       description: z.string().optional(),
       content: z.string().optional(),
       color: z.enum(["neutral", "amber", "indigo", "emerald"]).optional(),
+      groupId: z.string().nullable().optional(),
       x: z.number().optional(),
       y: z.number().optional(),
       width: z.number().optional(),
       height: z.number().optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ nodeId, ...patch }) => {
-      const updated = store.updateNode(nodeId, patch);
-      if (!updated) {
+    async ({ nodeId, focusSession, agentName, ...patch }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const updated = store.updateNode(nodeId, patch, actor);
+        if (!updated) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Node not found: ${nodeId}` }],
+          };
+        }
+        emitScopedActivity("node:updated", `updated "${updated.title}"`, actor, { nodeId: updated.id });
         return {
-          isError: true,
-          content: [{ type: "text", text: `Node not found: ${nodeId}` }],
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
         };
+      } catch (err) {
+        return mcpError(err);
       }
-      store.emitAgentActivity("node:updated", `Agent updated "${updated.title}"`, { nodeId: updated.id });
-      return {
-        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
-      };
+    },
+  );
+
+  server.tool(
+    "delete_node",
+    "Delete a node from the canvas (recoverable via Version History). Respects focus-session sandboxing and exclusive write-locks.",
+    {
+      nodeId: z.string().min(1),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ nodeId, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const existing = store.getNode(nodeId, actor);
+        if (!existing) {
+          return { isError: true, content: [{ type: "text", text: `Node not found: ${nodeId}` }] };
+        }
+        const ok = store.deleteNode(nodeId, actor);
+        if (!ok) {
+          return { isError: true, content: [{ type: "text", text: `Node not found: ${nodeId}` }] };
+        }
+        snapshotCache.invalidateNode(nodeId);
+        emitScopedActivity("node:deleted", `deleted "${existing.title}"`, actor, { nodeId });
+        return {
+          content: [{ type: "text", text: JSON.stringify({ deleted: true, nodeId, title: existing.title }) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  // ==================== Named Focus Session Tools ====================
+
+  server.tool(
+    "list_focus_sessions",
+    "List all named Focus Sessions on the canvas, including their item counts, sandbox restriction modes (unrestricted / write-scoped / isolated), exclusive write-locks, and assigned agents.",
+    {
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const result = store.listFocusSessions(actor);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
   server.tool(
     "get_focus",
-    "Read the elements the user has currently highlighted as their Current Focus (nodes, groups with shared context, focus cue note, open comment pins, and optional pin-annotated visuals). Call this first whenever the user says 'this', 'these', or 'the highlighted items'.",
+    "Read the elements inside a named Focus Session (defaults to your bound session or the board's active session), including groups with shared context, sandbox rules, focus cue note, open comment pins, and optional pin-annotated visuals.",
     {
-      includeVisuals: z
-        .boolean()
+      focusSession: z
+        .string()
         .optional()
-        .default(true)
-        .describe("Attach pin-annotated images/screenshots for up to 4 focused visual items (default: true)"),
-      includePins: z
-        .boolean()
-        .optional()
-        .default(true)
-        .describe("Overlay numbered comment pin markers on attached visuals (default: true)"),
+        .describe("Focus session ID or name (optional; defaults to your bound session or active focus session)"),
+      includeVisuals: z.boolean().optional().default(true),
+      includePins: z.boolean().optional().default(true),
+      agentName: z.string().optional(),
     },
-    async ({ includeVisuals, includePins }) => {
-      const focus = store.getFocus();
-      const doc = store.getCanvas();
-      const focusedGroups = focus.groupIds
-        .map((id) => doc.groups.find((g) => g.id === id))
-        .filter((g): g is CanvasGroup => Boolean(g));
-      const directNodes = focus.nodeIds
-        .map((id) => doc.nodes.find((n) => n.id === id))
-        .filter((n): n is CanvasNode => Boolean(n));
-
-      if (focusedGroups.length === 0 && directNodes.length === 0) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: "No items are currently highlighted in User Focus. Use get_canvas to inspect the full board, or ask the user to highlight elements with F.",
-            },
-          ],
-        };
-      }
-
-      store.emitAgentActivity(
-        "focus:read",
-        `Agent read Current Focus (${focusedGroups.length + directNodes.length} targets)`,
-      );
-
-      const lines: string[] = [];
-      lines.push(`# 🎯 Current User Focus`);
-      if (focus.note.trim()) {
-        lines.push(`**Focus Cue:** ${focus.note.trim()}`);
-      }
-      lines.push("");
-
-      const visualCandidates: CanvasNode[] = [];
-      const seenNodeIds = new Set<string>();
-
-      for (const group of focusedGroups) {
-        const members = doc.nodes.filter((n) => n.groupId === group.id);
-        lines.push(`## [FOCUSED GROUP] ${group.title} (id: ${group.id}, ${members.length} members, ${group.collapsed ? "collapsed" : "expanded"})`);
-        if (group.description.trim()) {
-          lines.push(`**Shared Group Context:** ${group.description.trim()}`);
+    async ({ focusSession, includeVisuals, includePins, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const session = store.getFocusSession(focusSession, actor);
+        if (!session) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Focus session not found: ${focusSession ?? "(active)"}` }],
+          };
         }
-        lines.push("");
-        for (const member of members) {
-          seenNodeIds.add(member.id);
-          visualCandidates.push(member);
-          lines.push(formatNodeDetails(store, member, store.getThreadsForNode(member.id)));
-          lines.push("");
-        }
-      }
 
-      const standaloneFocused = directNodes.filter((n) => !seenNodeIds.has(n.id));
-      for (const node of standaloneFocused) {
-        visualCandidates.push(node);
-        lines.push(formatNodeDetails(store, node, store.getThreadsForNode(node.id)));
-        lines.push("");
-      }
+        const doc = store.getCanvas(actor);
+        const focusedGroups = session.groupIds
+          .map((id) => doc.groups.find((g) => g.id === id))
+          .filter((g): g is CanvasGroup => Boolean(g));
+        const directNodes = session.nodeIds
+          .map((id) => doc.nodes.find((n) => n.id === id))
+          .filter((n): n is CanvasNode => Boolean(n));
 
-      const content: Array<
-        { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
-      > = [{ type: "text", text: lines.join("\n").trim() }];
-
-      if (includeVisuals) {
-        let attached = 0;
-        for (const candidate of visualCandidates) {
-          if (attached >= 4) break;
-          if (candidate.type !== "image" && candidate.type !== "video" && candidate.type !== "web-preview") continue;
-          try {
-            const visual = await renderVisualForNode(candidate, includePins);
-            if (visual) {
-              content.push({
+        if (focusedGroups.length === 0 && directNodes.length === 0) {
+          return {
+            content: [
+              {
                 type: "text",
-                text: `Visual for focused item "${candidate.title}" (id: ${candidate.id}):`,
-              });
-              content.push({
-                type: "image",
-                data: visual.data,
-                mimeType: visual.mimeType,
-              });
-              attached++;
-            }
-          } catch {
-            // Skip unavailable preview screenshot cleanly
+                text: `Focus session "${session.name}" (id: ${session.id}, sandbox: ${session.restrictionMode}${
+                  session.exclusiveWriteLock ? ", exclusively write-locked" : ""
+                }) currently has no highlighted items. Use list_focus_sessions or get_canvas to inspect other sessions/items.`,
+              },
+            ],
+          };
+        }
+
+        emitScopedActivity(
+          "focus:read",
+          `read focus "${session.name}" (${focusedGroups.length + directNodes.length} targets)`,
+          actor,
+        );
+
+        const lines: string[] = [];
+        lines.push(`# 🎯 Focus Session: ${session.name} (id: ${session.id})`);
+        lines.push(
+          `**Sandbox Policy:** \`${session.restrictionMode}\` | **Allow Create:** ${session.allowCreate ? "yes" : "no"} | **Exclusive Write-Lock:** ${session.exclusiveWriteLock ? "LOCKED 🔒" : "no"}${
+            session.assignedAgent ? ` | **Assigned Agent:** ${session.assignedAgent}` : ""
+          }`,
+        );
+        if (session.note.trim()) {
+          lines.push(`**Focus Cue:** ${session.note.trim()}`);
+        }
+        lines.push("");
+
+        const visualCandidates: CanvasNode[] = [];
+        const seenNodeIds = new Set<string>();
+
+        for (const group of focusedGroups) {
+          const members = doc.nodes.filter((n) => n.groupId === group.id);
+          lines.push(
+            `## [FOCUSED GROUP] ${group.title} (id: ${group.id}, ${members.length} members, ${group.collapsed ? "collapsed" : "expanded"})`,
+          );
+          if (group.description.trim()) {
+            lines.push(`**Shared Group Context:** ${group.description.trim()}`);
+          }
+          lines.push("");
+          for (const member of members) {
+            seenNodeIds.add(member.id);
+            visualCandidates.push(member);
+            lines.push(formatNodeDetails(store, member, store.getThreadsForNode(member.id, actor)));
+            lines.push("");
           }
         }
-      }
 
-      return { content };
+        const standaloneFocused = directNodes.filter((n) => !seenNodeIds.has(n.id));
+        for (const node of standaloneFocused) {
+          visualCandidates.push(node);
+          lines.push(formatNodeDetails(store, node, store.getThreadsForNode(node.id, actor)));
+          lines.push("");
+        }
+
+        const content: Array<
+          { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+        > = [{ type: "text", text: lines.join("\n").trim() }];
+
+        if (includeVisuals) {
+          let attached = 0;
+          for (const candidate of visualCandidates) {
+            if (attached >= 4) break;
+            if (candidate.type !== "image" && candidate.type !== "video" && candidate.type !== "web-preview") continue;
+            try {
+              const visual = await renderVisualForNode(candidate, includePins, actor);
+              if (visual) {
+                content.push({
+                  type: "text",
+                  text: `Visual for focused item "${candidate.title}" (id: ${candidate.id}):`,
+                });
+                content.push({
+                  type: "image",
+                  data: visual.data,
+                  mimeType: visual.mimeType,
+                });
+                attached++;
+              }
+            } catch {
+              // Skip unavailable preview screenshot cleanly
+            }
+          }
+        }
+
+        return { content };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "create_focus_session",
+    "Create a new named Focus Session on the canvas for organizing a workstream or scoping an agent.",
+    {
+      name: z.string().min(1).max(80).describe("Unique human-friendly name, e.g. 'Hero Redesign' or 'Auth Flow'"),
+      color: focusColorSchema.optional(),
+      nodeIds: z.array(z.string().min(1)).optional().default([]),
+      groupIds: z.array(z.string().min(1)).optional().default([]),
+      note: z.string().max(1000).optional().default(""),
+      restrictionMode: focusRestrictionModeSchema.optional().default("unrestricted"),
+      allowCreate: z.boolean().optional().default(true),
+      exclusiveWriteLock: z.boolean().optional().default(false),
+      assignedAgent: z.string().max(80).nullable().optional(),
+      setActive: z.boolean().optional().default(false),
+      agentName: z.string().optional(),
+    },
+    async ({ agentName, ...input }) => {
+      try {
+        const actor = resolveCallActor({ agentName });
+        const created = store.createFocusSession(input, actor);
+        emitScopedActivity("focus:created", `created focus session "${created.name}"`, actor);
+        return {
+          content: [{ type: "text", text: JSON.stringify(created, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
   server.tool(
     "set_focus",
-    "Highlight one or more nodes and/or groups on the user's canvas as the Current Focus (appears live with a glowing spotlight ring & Focus Bar in the user's browser).",
+    "Update highlighted nodes, groups, or cue note on a named Focus Session (or the active/bound session).",
     {
-      nodeIds: z.array(z.string().min(1)).optional().default([]),
-      groupIds: z.array(z.string().min(1)).optional().default([]),
-      note: z.string().max(1000).optional().default(""),
+      focusSession: z.string().optional().describe("Focus session ID or name (defaults to bound or active session)"),
+      nodeIds: z.array(z.string().min(1)).optional(),
+      groupIds: z.array(z.string().min(1)).optional(),
+      note: z.string().max(1000).optional(),
+      agentName: z.string().optional(),
     },
-    async ({ nodeIds, groupIds, note }) => {
-      const updated = store.setFocus({ nodeIds, groupIds, note });
-      const count = updated.nodeIds.length + updated.groupIds.length;
-      store.emitAgentActivity(
-        "focus:updated",
-        count > 0 ? `Agent focused ${count} item${count === 1 ? "" : "s"}` : "Agent cleared focus",
-      );
-      return {
-        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
-      };
+    async ({ focusSession, nodeIds, groupIds, note, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const updated = store.setFocus({ sessionRef: focusSession, nodeIds, groupIds, note }, actor);
+        const count = updated.nodeIds.length + updated.groupIds.length;
+        emitScopedActivity(
+          "focus:updated",
+          count > 0 ? `focused ${count} item${count === 1 ? "" : "s"}` : "cleared focus",
+          actor,
+        );
+        return {
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
   server.tool(
+    "claim_focus_session",
+    "Claim an existing named Focus Session by setting its assignedAgent label so humans and peer agents see who is working in it.",
+    {
+      focusSession: z.string().min(1).describe("Focus session ID or name to claim"),
+      agentName: z.string().min(1).describe("Agent name claiming this session (e.g. 'claude-hero')"),
+    },
+    async ({ focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const updated = store.updateFocusSession(focusSession, { assignedAgent: agentName }, actor);
+        if (!updated) {
+          return { isError: true, content: [{ type: "text", text: `Focus session not found: ${focusSession}` }] };
+        }
+        emitScopedActivity("focus:claimed", `claimed focus session "${updated.name}"`, actor);
+        return {
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "delete_focus_session",
+    "Delete a named Focus Session (blocked for hard-bound sandboxed agents or exclusively locked sessions).",
+    {
+      focusSession: z.string().min(1),
+      agentName: z.string().optional(),
+    },
+    async ({ focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ agentName });
+        const ok = store.deleteFocusSession(focusSession, actor);
+        if (!ok) {
+          return { isError: true, content: [{ type: "text", text: `Focus session not found: ${focusSession}` }] };
+        }
+        emitScopedActivity("focus:deleted", `deleted focus session "${focusSession}"`, actor);
+        return {
+          content: [{ type: "text", text: JSON.stringify({ deleted: true, focusSession }) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  // ==================== Group Tools ====================
+
+  server.tool(
     "create_group",
-    "Create a collapsible bounding-box group around existing nodes (or an empty section box) with shared design context that applies to all grouped members.",
+    "Create a collapsible bounding-box group around existing nodes (or empty) with shared context.",
     {
       title: z.string().min(1).default("Group"),
-      description: z.string().optional().default("").describe("Shared context for all items in this group"),
+      description: z.string().optional().default(""),
       color: groupColorSchema.optional().default("indigo"),
-      nodeIds: z.array(z.string().min(1)).optional().describe("Existing node IDs to wrap inside this group"),
+      nodeIds: z.array(z.string().min(1)).optional(),
       x: z.number().optional(),
       y: z.number().optional(),
       width: z.number().optional(),
       height: z.number().optional(),
       collapsed: z.boolean().optional().default(false),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async (args) => {
-      const group = store.addGroup({
-        ...args,
-        createdBy: "agent",
-      });
-      store.emitAgentActivity("group:added", `Agent created group "${group.title}"`, { groupId: group.id });
-      return {
-        content: [{ type: "text", text: JSON.stringify(group, null, 2) }],
-      };
+    async ({ focusSession, agentName, ...args }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const group = store.addGroup(
+          { ...args, createdBy: "agent", createdByName: actor.agentName },
+          actor,
+        );
+        emitScopedActivity("group:added", `created group "${group.title}"`, actor, { groupId: group.id });
+        return {
+          content: [{ type: "text", text: JSON.stringify(group, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 
   server.tool(
     "update_group",
-    "Update a group's title, shared context description, color, collapsed state, bounds, or member nodes (addNodeIds / removeNodeIds / fitToMembers).",
+    "Update a group's title, shared context description, color, collapsed state, bounds, or member nodes.",
     {
       groupId: z.string().min(1),
       title: z.string().optional(),
@@ -902,16 +1216,23 @@ export function createCanvasMcpServer(
       addNodeIds: z.array(z.string().min(1)).optional(),
       removeNodeIds: z.array(z.string().min(1)).optional(),
       fitToMembers: z.boolean().optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ groupId, ...patch }) => {
-      const updated = store.updateGroup(groupId, patch);
-      if (!updated) {
-        return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+    async ({ groupId, focusSession, agentName, ...patch }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const updated = store.updateGroup(groupId, patch, actor);
+        if (!updated) {
+          return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+        }
+        emitScopedActivity("group:updated", `updated group "${updated.title}"`, actor, { groupId: updated.id });
+        return {
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
       }
-      store.emitAgentActivity("group:updated", `Agent updated group "${updated.title}"`, { groupId: updated.id });
-      return {
-        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
-      };
     },
   );
 
@@ -921,87 +1242,316 @@ export function createCanvasMcpServer(
     {
       groupId: z.string().min(1),
       deleteMembers: z.boolean().optional().default(false),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ groupId, deleteMembers }) => {
-      const existing = store.getGroup(groupId);
-      if (!existing) {
-        return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+    async ({ groupId, deleteMembers, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const existing = store.getGroup(groupId, actor);
+        if (!existing) {
+          return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+        }
+        const memberIds = deleteMembers ? store.getNodesInGroup(groupId, actor).map((n) => n.id) : [];
+        store.deleteGroup(groupId, { deleteMembers }, actor);
+        for (const id of memberIds) snapshotCache.invalidateNode(id);
+        emitScopedActivity(
+          "group:deleted",
+          `${deleteMembers ? "deleted" : "ungrouped"} "${existing.title}"`,
+          actor,
+        );
+        return {
+          content: [{ type: "text", text: JSON.stringify({ deleted: true, groupId, deleteMembers }) }],
+        };
+      } catch (err) {
+        return mcpError(err);
       }
-      const memberIds = deleteMembers ? store.getNodesInGroup(groupId).map((n) => n.id) : [];
-      store.deleteGroup(groupId, { deleteMembers });
-      for (const id of memberIds) snapshotCache.invalidateNode(id);
-      store.emitAgentActivity(
-        "group:deleted",
-        `Agent ${deleteMembers ? "deleted" : "ungrouped"} "${existing.title}"`,
-      );
-      return {
-        content: [{ type: "text", text: JSON.stringify({ deleted: true, groupId, deleteMembers }) }],
-      };
     },
   );
 
   server.tool(
     "inspect_group",
-    "Inspect a group in detail: returns its shared context, every member node's metadata and comment pins, and optional pin-annotated visuals (up to 4 visual members).",
+    "Inspect a group in detail: shared context, member nodes, comment pins, and optional pin-annotated visuals.",
     {
       groupId: z.string().min(1),
       includeVisuals: z.boolean().optional().default(true),
       includePins: z.boolean().optional().default(true),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
     },
-    async ({ groupId, includeVisuals, includePins }) => {
-      const group = store.getGroup(groupId);
-      if (!group) {
-        return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
-      }
-      const members = store.getNodesInGroup(groupId);
-      store.emitAgentActivity("group:inspected", `Agent inspected group "${group.title}"`, { groupId: group.id });
-
-      const lines: string[] = [];
-      lines.push(`Group: ${group.title} (id: ${group.id}, ${members.length} members, ${group.collapsed ? "collapsed" : "expanded"})`);
-      lines.push(`Bounds: (${Math.round(group.x)}, ${Math.round(group.y)}), Size: ${Math.round(group.width)}x${Math.round(group.height)}, Color: ${group.color}`);
-      if (group.description.trim()) {
-        lines.push(`Shared Group Context: ${group.description.trim()}`);
-      }
-      lines.push("");
-      if (members.length === 0) {
-        lines.push("Members: none");
-      } else {
-        for (const member of members) {
-          lines.push(formatNodeDetails(store, member, store.getThreadsForNode(member.id)));
-          lines.push("");
+    async ({ groupId, includeVisuals, includePins, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const group = store.getGroup(groupId, actor);
+        if (!group) {
+          return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
         }
-      }
+        const members = store.getNodesInGroup(groupId, actor);
+        emitScopedActivity("group:inspected", `inspected group "${group.title}"`, actor, { groupId: group.id });
 
-      const content: Array<
-        { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
-      > = [{ type: "text", text: lines.join("\n").trim() }];
-
-      if (includeVisuals) {
-        let attached = 0;
-        for (const member of members) {
-          if (attached >= 4) break;
-          if (member.type !== "image" && member.type !== "video" && member.type !== "web-preview") continue;
-          try {
-            const visual = await renderVisualForNode(member, includePins);
-            if (visual) {
-              content.push({
-                type: "text",
-                text: `Visual for group member "${member.title}" (id: ${member.id}):`,
-              });
-              content.push({
-                type: "image",
-                data: visual.data,
-                mimeType: visual.mimeType,
-              });
-              attached++;
-            }
-          } catch {
-            // Skip unavailable screenshot
+        const lines: string[] = [];
+        lines.push(
+          `Group: ${group.title} (id: ${group.id}, ${members.length} members, ${group.collapsed ? "collapsed" : "expanded"})`,
+        );
+        lines.push(
+          `Bounds: (${Math.round(group.x)}, ${Math.round(group.y)}), Size: ${Math.round(group.width)}x${Math.round(group.height)}, Color: ${group.color}`,
+        );
+        if (group.description.trim()) {
+          lines.push(`Shared Group Context: ${group.description.trim()}`);
+        }
+        lines.push("");
+        if (members.length === 0) {
+          lines.push("Members: none");
+        } else {
+          for (const member of members) {
+            lines.push(formatNodeDetails(store, member, store.getThreadsForNode(member.id, actor)));
+            lines.push("");
           }
         }
-      }
 
-      return { content };
+        const content: Array<
+          { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+        > = [{ type: "text", text: lines.join("\n").trim() }];
+
+        if (includeVisuals) {
+          let attached = 0;
+          for (const member of members) {
+            if (attached >= 4) break;
+            if (member.type !== "image" && member.type !== "video" && member.type !== "web-preview") continue;
+            try {
+              const visual = await renderVisualForNode(member, includePins, actor);
+              if (visual) {
+                content.push({
+                  type: "text",
+                  text: `Visual for group member "${member.title}" (id: ${member.id}):`,
+                });
+                content.push({
+                  type: "image",
+                  data: visual.data,
+                  mimeType: visual.mimeType,
+                });
+                attached++;
+              }
+            } catch {
+              // Skip unavailable screenshot
+            }
+          }
+        }
+
+        return { content };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  // ==================== Version History & Revert Tools ====================
+
+  server.tool(
+    "list_history",
+    "List recent canvas version history entries with exact change summaries, actors, focus sessions, checkpoints, and detected multi-agent edit conflicts.",
+    {
+      limit: z.number().int().min(1).max(200).optional().default(30),
+      offset: z.number().int().min(0).optional().default(0),
+      actorNameFilter: z.string().optional().describe("Filter history to a specific actor name"),
+      role: z.enum(["human", "agent"]).optional().describe("Filter by human or agent mutations"),
+      filterFocusSession: z.string().optional().describe("Filter history to a specific focus session ID or name"),
+      entityId: z.string().optional().describe("Filter history to changes affecting a specific node, group, or thread ID"),
+      checkpointsOnly: z.boolean().optional().default(false),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({
+      limit,
+      offset,
+      actorNameFilter,
+      role,
+      filterFocusSession,
+      entityId,
+      checkpointsOnly,
+      focusSession,
+      agentName,
+    }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const result = store.listHistory(
+          {
+            limit,
+            offset,
+            actorName: actorNameFilter,
+            role,
+            focusSessionId: filterFocusSession,
+            entityId,
+            checkpointsOnly,
+          },
+          actor,
+        );
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "get_version",
+    "Inspect exact field-level and line-level diff documentation for a specific canvas version number (e.g. v12) to understand precisely what changed and deconflict concurrent edits.",
+    {
+      version: z.number().int().min(1).describe("Version number to inspect"),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ version, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const detail = store.getVersion(version, { includeSnapshot: false }, actor);
+        if (!detail) {
+          return { isError: true, content: [{ type: "text", text: `Version v${version} not found` }] };
+        }
+        const md = [
+          `# Version v${detail.version} — ${detail.summary}`,
+          `- **Timestamp:** ${detail.timestamp}`,
+          `- **Actor:** ${detail.actor.name} (${detail.actor.role})${
+            detail.actor.focusSessionName ? ` · Focus: ${detail.actor.focusSessionName}` : ""
+          }`,
+          `- **Action:** \`${detail.action}\``,
+          ...(detail.checkpointLabel ? [`- **Checkpoint:** ${detail.checkpointLabel}`] : []),
+          ...(detail.revertedFromVersion
+            ? [`- **Reverted From:** v${detail.revertedFromVersion} (${detail.revertScope})`]
+            : []),
+          "",
+          formatChangesMarkdown(detail.changes),
+          "",
+          "---",
+          JSON.stringify(detail, null, 2),
+        ].join("\n");
+        return {
+          content: [{ type: "text", text: md }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "compare_versions",
+    "Compare any two canvas versions (fromVersion → toVersion) to see every aggregated entity/field/HTML diff and all actors who contributed changes in between.",
+    {
+      fromVersion: z.number().int().min(1),
+      toVersion: z.number().int().min(1),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ fromVersion, toVersion, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const cmp = store.compareVersions(fromVersion, toVersion, actor);
+        const md = [
+          `# Diff: v${cmp.fromVersion} → v${cmp.toVersion}`,
+          `**Summary:** ${cmp.summary}`,
+          `**Actors involved:** ${cmp.actors.length > 0 ? cmp.actors.join(", ") : "none"}`,
+          `**Intervening versions:** ${cmp.interveningVersions.map((v) => `v${v.version}`).join(", ") || "none"}`,
+          "",
+          formatChangesMarkdown(cmp.changes),
+          "",
+          "---",
+          JSON.stringify(cmp, null, 2),
+        ].join("\n");
+        return {
+          content: [{ type: "text", text: md }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "create_checkpoint",
+    "Create a named Version History checkpoint (pinned snapshot) before or after a multi-step agent edit so you or the user can quickly revert to this milestone.",
+    {
+      label: z.string().min(1).max(120).describe("Short checkpoint name, e.g. 'Before Hero refactor'"),
+      note: z.string().max(1000).optional(),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ label, note, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const checkpoint = store.createCheckpoint({ label, note }, actor);
+        emitScopedActivity(
+          "checkpoint:created",
+          `saved checkpoint "${label}" (v${checkpoint.version})`,
+          actor,
+          { version: checkpoint.version },
+        );
+        return {
+          content: [{ type: "text", text: JSON.stringify(checkpoint, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "revert_version",
+    "Non-destructively revert canvas changes (creates a new version entry). Use mode='surgical' to undo a single version's change or restore a single entity without clobbering other agents' edits, or mode='full' for a full-board restore (sandboxed agents may only use surgical revert within their focus session).",
+    {
+      version: z.number().int().min(1).describe("Target version number to revert or restore from"),
+      mode: z.enum(["full", "surgical"]).default("surgical"),
+      entityKind: historyEntityKindSchema
+        .optional()
+        .describe("For surgical revert: optional entity kind ('node' | 'group' | 'thread' | 'focus' | 'canvas')"),
+      entityId: z.string().min(1).optional().describe("For surgical revert: optional specific entity ID"),
+      restoreMode: z
+        .enum(["undo-change", "restore-snapshot"])
+        .optional()
+        .default("undo-change")
+        .describe("'undo-change' inverts only the fields modified in that version; 'restore-snapshot' resets the entity to its exact state at that version"),
+      includeFocus: z.boolean().optional().default(false).describe("For full revert: also restore focus sessions"),
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ version, mode, entityKind, entityId, restoreMode, includeFocus, focusSession, agentName }) => {
+      try {
+        const actor = resolveCallActor({ focusSession, agentName });
+        const result = store.revertVersion(
+          version,
+          { mode, entityKind, entityId, restoreMode, includeFocus },
+          actor,
+        );
+        for (const id of result.affectedWebPreviewIds) {
+          snapshotCache.invalidateNode(id);
+        }
+        emitScopedActivity(
+          "version:reverted",
+          `reverted v${version} (${mode}) → v${result.version.version}`,
+          actor,
+          { version: result.version.version },
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  reverted: true,
+                  newVersion: result.version,
+                  affectedWebPreviewIds: result.affectedWebPreviewIds,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
     },
   );
 

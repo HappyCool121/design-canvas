@@ -4,6 +4,10 @@ export type NoteColor = "neutral" | "amber" | "indigo" | "emerald";
 
 export type GroupColor = "slate" | "indigo" | "emerald" | "amber" | "rose" | "violet";
 
+export type FocusColor = "amber" | "indigo" | "emerald" | "rose" | "violet" | "sky";
+
+export type FocusRestrictionMode = "unrestricted" | "write-scoped" | "isolated";
+
 export type CanvasNodeType = "image" | "video" | "note" | "web-preview";
 
 export type WebPreviewRenderMode = "auto" | "live" | "baked";
@@ -43,6 +47,7 @@ export interface BaseNode {
   /** Optional parent group ID if this node belongs to a CanvasGroup */
   groupId?: string | null;
   createdBy: AuthorRole;
+  createdByName?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -130,6 +135,8 @@ export interface CommentThread {
   anchor: CommentAnchor;
   status: CommentThreadStatus;
   messages: CommentMessage[];
+  /** Optional focus session that owns a freeform canvas-point thread */
+  focusSessionId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -147,6 +154,7 @@ export interface CanvasGroup {
   collapsed: boolean;
   zIndex: number;
   createdBy: AuthorRole;
+  createdByName?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -159,6 +167,26 @@ export interface CanvasFocus {
   updatedAt: string;
 }
 
+export interface FocusSession {
+  id: string;
+  name: string;
+  color: FocusColor;
+  nodeIds: string[];
+  groupIds: string[];
+  /** Optional short focus instruction for agents working in this session */
+  note: string;
+  /** Sandbox enforcement mode for agents bound to this focus session */
+  restrictionMode: FocusRestrictionMode;
+  /** Whether sandboxed agents in this session may create new items (auto-added to this session) */
+  allowCreate: boolean;
+  /** When true, nodes/groups in this session are write-locked exclusively to this session */
+  exclusiveWriteLock: boolean;
+  /** Optional assigned/claimed agent name for display & orchestration */
+  assignedAgent?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface CanvasDocument {
   id: string;
   name: string;
@@ -166,8 +194,119 @@ export interface CanvasDocument {
   nodes: CanvasNode[];
   groups: CanvasGroup[];
   threads: CommentThread[];
+  /** Legacy projection of the currently active focus session (kept in sync for compatibility) */
   focus: CanvasFocus;
+  /** Named focus collections for multi-agent workflows */
+  focusSessions: FocusSession[];
+  /** Currently selected / default focus session ID */
+  activeFocusSessionId: string | null;
+  /** Latest persisted version number in Version History */
+  currentVersion: number;
   updatedAt: string;
+}
+
+export type HistoryActionType =
+  | "canvas:init"
+  | "canvas:renamed"
+  | "node:created"
+  | "node:updated"
+  | "node:moved"
+  | "node:deleted"
+  | "group:created"
+  | "group:updated"
+  | "group:deleted"
+  | "thread:created"
+  | "thread:replied"
+  | "thread:updated"
+  | "thread:deleted"
+  | "focus:created"
+  | "focus:updated"
+  | "focus:deleted"
+  | "checkpoint:created"
+  | "version:reverted"
+  | "change:reverted";
+
+export type HistoryEntityKind = "canvas" | "node" | "group" | "thread" | "focus";
+
+export interface FieldChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+  /** Human-readable description of this field change */
+  summary: string;
+  /** Optional compact line diff for multiline fields (HTML/CSS, notes, context) */
+  diffText?: string;
+}
+
+export interface EntityChange {
+  entityKind: HistoryEntityKind;
+  entityId: string;
+  entityTitle: string;
+  operation: "created" | "updated" | "deleted";
+  fields: FieldChange[];
+  /** Full entity state prior to this version (null when created) */
+  before?: unknown | null;
+  /** Full entity state after this version (null when deleted) */
+  after?: unknown | null;
+}
+
+export interface VersionActor {
+  role: AuthorRole;
+  name: string;
+  focusSessionId?: string | null;
+  focusSessionName?: string | null;
+}
+
+export interface AffectedEntityRef {
+  kind: HistoryEntityKind;
+  id: string;
+  title: string;
+  operation: "created" | "updated" | "deleted";
+}
+
+export interface CanvasVersionSummary {
+  version: number;
+  id: string;
+  timestamp: string;
+  actor: VersionActor;
+  action: HistoryActionType;
+  /** Concise one-line documentation of what changed */
+  summary: string;
+  /** Detailed bulleted markdown breakdown of changes */
+  details: string;
+  checkpointLabel?: string;
+  isCheckpoint: boolean;
+  revertedFromVersion?: number;
+  revertScope?: "full" | "surgical";
+  affectedEntities: AffectedEntityRef[];
+  changeCount: number;
+}
+
+export interface CanvasVersionDetail extends CanvasVersionSummary {
+  changes: EntityChange[];
+  snapshot?: CanvasDocument;
+}
+
+export interface EntityConflictSummary {
+  entityKind: HistoryEntityKind;
+  entityId: string;
+  entityTitle: string;
+  actors: string[];
+  focusSessions: string[];
+  versions: number[];
+  lastUpdatedAt: string;
+}
+
+export interface VersionCompareResult {
+  fromVersion: number;
+  toVersion: number;
+  fromTimestamp: string;
+  toTimestamp: string;
+  interveningVersions: CanvasVersionSummary[];
+  actors: string[];
+  changes: EntityChange[];
+  summary: string;
+  details: string;
 }
 
 export interface AgentActivityEvent {
@@ -177,9 +316,14 @@ export interface AgentActivityEvent {
   nodeId?: string;
   groupId?: string;
   threadId?: string;
+  agentName?: string;
+  focusSessionId?: string;
+  focusSessionName?: string;
+  version?: number;
   timestamp: string;
 }
 
 export type ServerWsMessage =
   | { type: "canvas:sync"; document: CanvasDocument }
-  | { type: "agent:activity"; activity: AgentActivityEvent };
+  | { type: "agent:activity"; activity: AgentActivityEvent }
+  | { type: "history:updated"; latestVersion: CanvasVersionSummary; totalVersions: number };

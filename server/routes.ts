@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
-import express, { type Router } from "express";
+import express, { type Request, type Response, type Router } from "express";
 import multer from "multer";
 import {
   batchMoveNodesSchema,
+  createCheckpointSchema,
+  createFocusSessionSchema,
   createGroupSchema,
   createImageFromPathSchema,
   createMessageSchema,
@@ -12,8 +14,11 @@ import {
   createVideoFromPathSchema,
   createWebPreviewNodeSchema,
   renameCanvasSchema,
+  revertVersionSchema,
   setFocusSchema,
   toggleFocusSchema,
+  toggleFocusSessionSchema,
+  updateFocusSessionSchema,
   updateGroupSchema,
   updateNodeSchema,
   updateThreadSchema,
@@ -22,6 +27,7 @@ import type { CanvasStore } from "./store.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
 import { extractVideoFrameBuffer, isVideoMimeOrExt } from "./video-meta.js";
+import { SandboxError, type ActorContext } from "./sandbox.js";
 
 const upload = multer({
   dest: os.tmpdir(),
@@ -32,6 +38,41 @@ function parseOptionalNumber(value: unknown): number | undefined {
   if (value === undefined || value === null || value === "") return undefined;
   const num = Number(value);
   return Number.isFinite(num) ? num : undefined;
+}
+
+function extractActor(req: Request, bodyHint?: { role?: "human" | "agent"; agentName?: string }): ActorContext {
+  const actorHeader = req.header("x-canvas-actor")?.trim().toLowerCase();
+  const focusHeader = req.header("x-canvas-focus")?.trim() || undefined;
+  const softFocusHeader = req.header("x-canvas-focus-requested")?.trim() || undefined;
+  const agentHeader = req.header("x-canvas-agent")?.trim() || undefined;
+
+  const isAgent =
+    actorHeader === "agent" ||
+    Boolean(focusHeader) ||
+    Boolean(agentHeader) ||
+    bodyHint?.role === "agent";
+
+  return {
+    role: isAgent ? "agent" : "human",
+    agentName: agentHeader || bodyHint?.agentName || (isAgent ? "Design Agent" : "You"),
+    boundFocusSession: focusHeader,
+    requestedFocusSession: softFocusHeader,
+    isHardBound: Boolean(focusHeader),
+  };
+}
+
+function handleRouteError(res: Response, err: unknown, fallbackStatus = 400): void {
+  if (err instanceof SandboxError) {
+    res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+      ...(err.conflictSession ? { conflictSession: err.conflictSession } : {}),
+    });
+    return;
+  }
+  res.status(fallbackStatus).json({
+    error: err instanceof Error ? err.message : "Request failed",
+  });
 }
 
 export function createApiRouter(
@@ -46,8 +87,13 @@ export function createApiRouter(
     res.json({ ok: true, dataDir: store.dataDir });
   });
 
-  router.get("/canvas", (_req, res) => {
-    res.json(store.getCanvas());
+  router.get("/canvas", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      res.json(store.getCanvas(actor));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.patch("/canvas", (req, res) => {
@@ -56,8 +102,13 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const updated = store.renameCanvas(parsed.data.name);
-    res.json(updated);
+    try {
+      const actor = extractActor(req);
+      const updated = store.renameCanvas(parsed.data.name, actor);
+      res.json(updated);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.post("/assets/upload", upload.single("file"), async (req, res) => {
@@ -69,6 +120,8 @@ export function createApiRouter(
       }
 
       const isVideo = isVideoMimeOrExt(req.file.mimetype, req.file.originalname);
+      const createdBy = (req.body?.createdBy === "agent" ? "agent" : "human") as "agent" | "human";
+      const actor = extractActor(req, { role: createdBy });
       const commonParams = {
         filename: req.file.originalname || (isVideo ? "uploaded-video.mp4" : "pasted-image.png"),
         mimeType: req.file.mimetype,
@@ -78,29 +131,36 @@ export function createApiRouter(
         y: parseOptionalNumber(req.body?.y),
         width: parseOptionalNumber(req.body?.width),
         height: parseOptionalNumber(req.body?.height),
-        createdBy: (req.body?.createdBy === "agent" ? "agent" : "human") as "agent" | "human",
+        createdBy: actor.role,
+        createdByName: actor.agentName,
       };
 
       if (isVideo) {
-        const node = await store.addVideoNodeFromFile({
-          sourceFilePath: tempPath,
-          ...commonParams,
-          naturalWidth: parseOptionalNumber(req.body?.naturalWidth),
-          naturalHeight: parseOptionalNumber(req.body?.naturalHeight),
-          duration: parseOptionalNumber(req.body?.duration),
-        });
+        const node = await store.addVideoNodeFromFile(
+          {
+            sourceFilePath: tempPath,
+            ...commonParams,
+            naturalWidth: parseOptionalNumber(req.body?.naturalWidth),
+            naturalHeight: parseOptionalNumber(req.body?.naturalHeight),
+            duration: parseOptionalNumber(req.body?.duration),
+          },
+          actor,
+        );
         res.status(201).json(node);
         return;
       }
 
       const buffer = fs.readFileSync(tempPath);
-      const node = await store.addImageNodeFromBuffer({
-        buffer,
-        ...commonParams,
-      });
+      const node = await store.addImageNodeFromBuffer(
+        {
+          buffer,
+          ...commonParams,
+        },
+        actor,
+      );
       res.status(201).json(node);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Upload failed" });
+      handleRouteError(res, err, 500);
     } finally {
       if (tempPath && fs.existsSync(tempPath)) {
         try {
@@ -120,9 +180,13 @@ export function createApiRouter(
           res.status(400).json({ error: parsed.error.flatten() });
           return;
         }
-        const node = await store.addImageNodeFromPath(parsed.data);
-        if (parsed.data.createdBy === "agent") {
-          store.emitAgentActivity("node:added", `Added image "${node.title}"`, { nodeId: node.id });
+        const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+        const node = await store.addImageNodeFromPath(parsed.data, actor);
+        if (actor.role === "agent") {
+          store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added image "${node.title}"`, {
+            nodeId: node.id,
+            agentName: actor.agentName,
+          });
         }
         res.status(201).json(node);
         return;
@@ -134,9 +198,13 @@ export function createApiRouter(
           res.status(400).json({ error: parsed.error.flatten() });
           return;
         }
-        const node = await store.addVideoNodeFromPath(parsed.data);
-        if (parsed.data.createdBy === "agent") {
-          store.emitAgentActivity("node:added", `Added video "${node.title}"`, { nodeId: node.id });
+        const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+        const node = await store.addVideoNodeFromPath(parsed.data, actor);
+        if (actor.role === "agent") {
+          store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added video "${node.title}"`, {
+            nodeId: node.id,
+            agentName: actor.agentName,
+          });
         }
         res.status(201).json(node);
         return;
@@ -148,11 +216,14 @@ export function createApiRouter(
           res.status(400).json({ error: parsed.error.flatten() });
           return;
         }
-        const node = store.addWebPreviewNode(parsed.data);
-        if (parsed.data.createdBy === "agent") {
-          store.emitAgentActivity("node:added", `Added website preview "${node.title}"`, {
-            nodeId: node.id,
-          });
+        const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+        const node = store.addWebPreviewNode(parsed.data, actor);
+        if (actor.role === "agent") {
+          store.emitAgentActivity(
+            "node:added",
+            `${actor.agentName || "Agent"} added website preview "${node.title}"`,
+            { nodeId: node.id, agentName: actor.agentName },
+          );
         }
         res.status(201).json(node);
         return;
@@ -163,13 +234,17 @@ export function createApiRouter(
         res.status(400).json({ error: parsed.error.flatten() });
         return;
       }
-      const node = store.addNoteNode(parsed.data);
-      if (parsed.data.createdBy === "agent") {
-        store.emitAgentActivity("node:added", `Added note "${node.title}"`, { nodeId: node.id });
+      const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+      const node = store.addNoteNode(parsed.data, actor);
+      if (actor.role === "agent") {
+        store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added note "${node.title}"`, {
+          nodeId: node.id,
+          agentName: actor.agentName,
+        });
       }
       res.status(201).json(node);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create node" });
+      handleRouteError(res, err, 400);
     }
   });
 
@@ -179,8 +254,13 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const updated = store.batchMoveNodes(parsed.data.moves);
-    res.json({ nodes: updated });
+    try {
+      const actor = extractActor(req);
+      const updated = store.batchMoveNodes(parsed.data.moves, actor);
+      res.json({ nodes: updated });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.patch("/nodes/:id", (req, res) => {
@@ -189,41 +269,52 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const updated = store.updateNode(req.params.id, parsed.data);
-    if (!updated) {
-      res.status(404).json({ error: "Node not found" });
-      return;
+    try {
+      const actor = extractActor(req);
+      const updated = store.updateNode(req.params.id, parsed.data, actor);
+      if (!updated) {
+        res.status(404).json({ error: "Node not found" });
+        return;
+      }
+      if (
+        updated.type === "web-preview" &&
+        (parsed.data.source !== undefined ||
+          parsed.data.viewportPreset !== undefined ||
+          parsed.data.viewportWidth !== undefined ||
+          parsed.data.viewportHeight !== undefined ||
+          parsed.data.bumpRevision)
+      ) {
+        snapshotCache.invalidateNode(updated.id);
+      }
+      res.json(updated);
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    if (
-      updated.type === "web-preview" &&
-      (parsed.data.source !== undefined ||
-        parsed.data.viewportPreset !== undefined ||
-        parsed.data.viewportWidth !== undefined ||
-        parsed.data.viewportHeight !== undefined ||
-        parsed.data.bumpRevision)
-    ) {
-      snapshotCache.invalidateNode(updated.id);
-    }
-    res.json(updated);
   });
 
   router.delete("/nodes/:id", (req, res) => {
-    const ok = store.deleteNode(req.params.id);
-    if (!ok) {
-      res.status(404).json({ error: "Node not found" });
-      return;
+    try {
+      const actor = extractActor(req);
+      const ok = store.deleteNode(req.params.id, actor);
+      if (!ok) {
+        res.status(404).json({ error: "Node not found" });
+        return;
+      }
+      snapshotCache.invalidateNode(req.params.id);
+      res.status(204).end();
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    snapshotCache.invalidateNode(req.params.id);
-    res.status(204).end();
   });
 
   router.get("/nodes/:id/snapshot", async (req, res) => {
-    const node = store.getNode(req.params.id);
-    if (!node || node.type !== "web-preview") {
-      res.status(404).json({ error: "Web-preview node not found" });
-      return;
-    }
     try {
+      const actor = extractActor(req);
+      const node = store.getNode(req.params.id, actor);
+      if (!node || node.type !== "web-preview") {
+        res.status(404).json({ error: "Web-preview node not found" });
+        return;
+      }
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
@@ -243,23 +334,24 @@ export function createApiRouter(
       }
       res.send(result.buffer);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to bake snapshot" });
+      handleRouteError(res, err, 500);
     }
   });
 
   router.get("/nodes/:id/annotated", async (req, res) => {
-    const node = store.getNode(req.params.id);
-    if (!node || (node.type !== "image" && node.type !== "video" && node.type !== "web-preview")) {
-      res.status(404).json({ error: "Image, video, or web-preview node not found" });
-      return;
-    }
     try {
+      const actor = extractActor(req);
+      const node = store.getNode(req.params.id, actor);
+      if (!node || (node.type !== "image" && node.type !== "video" && node.type !== "web-preview")) {
+        res.status(404).json({ error: "Image, video, or web-preview node not found" });
+        return;
+      }
       const includePins = req.query.pins !== "false";
       if (node.type === "image") {
         const result = await renderAnnotatedImage({
           diskPath: store.getAssetDiskPath(node),
           node,
-          threads: store.getThreadsForNode(node.id),
+          threads: store.getThreadsForNode(node.id, actor),
           includePins,
         });
         res.setHeader("Content-Type", result.mimeType);
@@ -292,7 +384,7 @@ export function createApiRouter(
           fallbackWidth: node.naturalWidth,
           fallbackHeight: node.naturalHeight,
           fallbackMimeType: "image/png",
-          threads: store.getThreadsForNode(node.id),
+          threads: store.getThreadsForNode(node.id, actor),
           includePins,
         });
         res.setHeader("Content-Type", result.mimeType);
@@ -301,7 +393,6 @@ export function createApiRouter(
         return;
       }
 
-      // Live headless Chrome screenshot (reuses cached snapshot unless ?fresh=true)
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
@@ -318,14 +409,14 @@ export function createApiRouter(
         fallbackWidth: shot.width,
         fallbackHeight: shot.height,
         fallbackMimeType: "image/png",
-        threads: store.getThreadsForNode(node.id),
+        threads: store.getThreadsForNode(node.id, actor),
         includePins,
       });
       res.setHeader("Content-Type", result.mimeType);
       res.setHeader("Cache-Control", "no-store");
       res.send(result.buffer);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to render image" });
+      handleRouteError(res, err, 500);
     }
   });
 
@@ -335,11 +426,19 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const group = store.addGroup(parsed.data);
-    if (parsed.data.createdBy === "agent") {
-      store.emitAgentActivity("group:added", `Added group "${group.title}"`, { groupId: group.id });
+    try {
+      const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+      const group = store.addGroup(parsed.data, actor);
+      if (actor.role === "agent") {
+        store.emitAgentActivity("group:added", `${actor.agentName || "Agent"} added group "${group.title}"`, {
+          groupId: group.id,
+          agentName: actor.agentName,
+        });
+      }
+      res.status(201).json(group);
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    res.status(201).json(group);
   });
 
   router.patch("/groups/:id", (req, res) => {
@@ -348,30 +447,148 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const updated = store.updateGroup(req.params.id, parsed.data);
-    if (!updated) {
-      res.status(404).json({ error: "Group not found" });
-      return;
+    try {
+      const actor = extractActor(req);
+      const updated = store.updateGroup(req.params.id, parsed.data, actor);
+      if (!updated) {
+        res.status(404).json({ error: "Group not found" });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    res.json(updated);
   });
 
   router.delete("/groups/:id", (req, res) => {
-    const deleteMembers = req.query.deleteMembers === "true" || req.query.deleteMembers === "1";
-    const memberIds = deleteMembers ? store.getNodesInGroup(req.params.id).map((n) => n.id) : [];
-    const ok = store.deleteGroup(req.params.id, { deleteMembers });
-    if (!ok) {
-      res.status(404).json({ error: "Group not found" });
-      return;
+    try {
+      const actor = extractActor(req);
+      const deleteMembers = req.query.deleteMembers === "true" || req.query.deleteMembers === "1";
+      const memberIds = deleteMembers ? store.getNodesInGroup(req.params.id, actor).map((n) => n.id) : [];
+      const ok = store.deleteGroup(req.params.id, { deleteMembers }, actor);
+      if (!ok) {
+        res.status(404).json({ error: "Group not found" });
+        return;
+      }
+      for (const id of memberIds) {
+        snapshotCache.invalidateNode(id);
+      }
+      res.status(204).end();
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    for (const id of memberIds) {
-      snapshotCache.invalidateNode(id);
-    }
-    res.status(204).end();
   });
 
-  router.get("/focus", (_req, res) => {
-    res.json(store.getFocus());
+  // ==================== Named Focus Sessions ====================
+
+  router.get("/focus-sessions", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      res.json(store.listFocusSessions(actor));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post("/focus-sessions", (req, res) => {
+    const parsed = createFocusSessionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const actor = extractActor(req);
+      const created = store.createFocusSession(parsed.data, actor);
+      res.status(201).json(created);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get("/focus-sessions/:ref", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      const session = store.getFocusSession(req.params.ref, actor);
+      if (!session) {
+        res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
+        return;
+      }
+      res.json(session);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.patch("/focus-sessions/:ref", (req, res) => {
+    const parsed = updateFocusSessionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const actor = extractActor(req);
+      const updated = store.updateFocusSession(req.params.ref, parsed.data, actor);
+      if (!updated) {
+        res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post("/focus-sessions/:ref/toggle", (req, res) => {
+    const parsed = toggleFocusSessionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const actor = extractActor(req);
+      const updated = store.toggleFocusSessionItems(req.params.ref, parsed.data, actor);
+      if (!updated) {
+        res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.delete("/focus-sessions/:ref", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      const ok = store.deleteFocusSession(req.params.ref, actor);
+      if (!ok) {
+        res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
+        return;
+      }
+      res.status(204).end();
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Legacy single-focus endpoints (operate on ?session=<ref> or active focus session)
+  router.get("/focus", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      const sessionRef = typeof req.query.session === "string" ? req.query.session : undefined;
+      if (sessionRef) {
+        const s = store.getFocusSession(sessionRef, actor);
+        if (!s) {
+          res.status(404).json({ error: `Focus session not found: ${sessionRef}` });
+          return;
+        }
+        res.json({ nodeIds: s.nodeIds, groupIds: s.groupIds, note: s.note, updatedAt: s.updatedAt });
+        return;
+      }
+      res.json(store.getFocus(actor));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.put("/focus", (req, res) => {
@@ -380,8 +597,13 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const focus = store.setFocus(parsed.data);
-    res.json(focus);
+    try {
+      const actor = extractActor(req);
+      const focus = store.setFocus(parsed.data, actor);
+      res.json(focus);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.post("/focus/toggle", (req, res) => {
@@ -390,14 +612,27 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const focus = store.toggleFocus(parsed.data);
-    res.json(focus);
+    try {
+      const actor = extractActor(req);
+      const focus = store.toggleFocus(parsed.data, actor);
+      res.json(focus);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
-  router.delete("/focus", (_req, res) => {
-    const focus = store.clearFocus();
-    res.json(focus);
+  router.delete("/focus", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      const sessionRef = typeof req.query.session === "string" ? req.query.session : undefined;
+      const focus = store.clearFocus(sessionRef, actor);
+      res.json(focus);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
+
+  // ==================== Comment Threads ====================
 
   router.post("/threads", (req, res) => {
     const parsed = createThreadSchema.safeParse(req.body);
@@ -406,16 +641,22 @@ export function createApiRouter(
       return;
     }
     try {
-      const thread = store.createThread(parsed.data);
-      if (parsed.data.author === "agent") {
-        store.emitAgentActivity("thread:created", `Dropped comment pin #${thread.pinNumber}`, {
-          threadId: thread.id,
-          nodeId: thread.anchor.kind === "node-point" ? thread.anchor.nodeId : undefined,
-        });
+      const actor = extractActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
+      const thread = store.createThread(parsed.data, actor);
+      if (actor.role === "agent") {
+        store.emitAgentActivity(
+          "thread:created",
+          `${actor.agentName || "Agent"} dropped comment pin #${thread.pinNumber}`,
+          {
+            threadId: thread.id,
+            nodeId: thread.anchor.kind === "node-point" ? thread.anchor.nodeId : undefined,
+            agentName: actor.agentName,
+          },
+        );
       }
       res.status(201).json(thread);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create thread" });
+      handleRouteError(res, err);
     }
   });
 
@@ -425,18 +666,28 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const updated = store.replyToThread(req.params.id, parsed.data);
-    if (!updated) {
-      res.status(404).json({ error: "Thread not found" });
-      return;
+    try {
+      const actor = extractActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
+      const updated = store.replyToThread(req.params.id, parsed.data, actor);
+      if (!updated) {
+        res.status(404).json({ error: "Thread not found" });
+        return;
+      }
+      if (actor.role === "agent") {
+        store.emitAgentActivity(
+          "thread:replied",
+          `${actor.agentName || "Agent"} replied to pin #${updated.pinNumber}`,
+          {
+            threadId: updated.id,
+            nodeId: updated.anchor.kind === "node-point" ? updated.anchor.nodeId : undefined,
+            agentName: actor.agentName,
+          },
+        );
+      }
+      res.status(201).json(updated);
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    if (parsed.data.author === "agent") {
-      store.emitAgentActivity("thread:replied", `Replied to pin #${updated.pinNumber}`, {
-        threadId: updated.id,
-        nodeId: updated.anchor.kind === "node-point" ? updated.anchor.nodeId : undefined,
-      });
-    }
-    res.status(201).json(updated);
   });
 
   router.patch("/threads/:id", (req, res) => {
@@ -446,34 +697,166 @@ export function createApiRouter(
       return;
     }
     try {
-      const updated = store.updateThread(req.params.id, parsed.data);
+      const actor = extractActor(req);
+      const updated = store.updateThread(req.params.id, parsed.data, actor);
       if (!updated) {
         res.status(404).json({ error: "Thread not found" });
         return;
       }
       res.json(updated);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to update thread" });
+      handleRouteError(res, err);
     }
   });
 
   router.delete("/threads/:id", (req, res) => {
-    const ok = store.deleteThread(req.params.id);
-    if (!ok) {
-      res.status(404).json({ error: "Thread not found" });
-      return;
+    try {
+      const actor = extractActor(req);
+      const ok = store.deleteThread(req.params.id, actor);
+      if (!ok) {
+        res.status(404).json({ error: "Thread not found" });
+        return;
+      }
+      res.status(204).end();
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    res.status(204).end();
   });
 
-  router.get("/export/context", (_req, res) => {
-    const document = store.getCanvas();
-    const markdown = store.buildAgentMarkdownContext();
-    res.json({
-      markdown,
-      document,
-      dataDir: store.dataDir,
-    });
+  // ==================== Version History & Revert ====================
+
+  router.get("/history", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      const role = req.query.role === "human" || req.query.role === "agent" ? req.query.role : undefined;
+      const result = store.listHistory(
+        {
+          limit: parseOptionalNumber(req.query.limit),
+          offset: parseOptionalNumber(req.query.offset),
+          actorName: typeof req.query.actor === "string" && req.query.actor.trim() ? req.query.actor : undefined,
+          role,
+          focusSessionId:
+            typeof req.query.focusSessionId === "string" && req.query.focusSessionId.trim()
+              ? req.query.focusSessionId
+              : undefined,
+          entityId:
+            typeof req.query.entityId === "string" && req.query.entityId.trim() ? req.query.entityId : undefined,
+          checkpointsOnly: req.query.checkpointsOnly === "true" || req.query.checkpointsOnly === "1",
+        },
+        actor,
+      );
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get("/history/compare", (req, res) => {
+    try {
+      const from = parseOptionalNumber(req.query.from);
+      const to = parseOptionalNumber(req.query.to);
+      if (from === undefined || to === undefined) {
+        res.status(400).json({ error: "Query parameters 'from' and 'to' version numbers are required" });
+        return;
+      }
+      const actor = extractActor(req);
+      const result = store.compareVersions(from, to, actor);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get("/history/:version", (req, res) => {
+    try {
+      const version = Number(req.params.version);
+      if (!Number.isInteger(version) || version < 1) {
+        res.status(400).json({ error: "Invalid version number" });
+        return;
+      }
+      const includeSnapshot = req.query.includeSnapshot === "true" || req.query.includeSnapshot === "1";
+      const actor = extractActor(req);
+      const detail = store.getVersion(version, { includeSnapshot }, actor);
+      if (!detail) {
+        res.status(404).json({ error: `Version v${version} not found` });
+        return;
+      }
+      res.json(detail);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post("/history/checkpoints", (req, res) => {
+    const parsed = createCheckpointSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const actor = extractActor(req);
+      const checkpoint = store.createCheckpoint(parsed.data, actor);
+      if (actor.role === "agent") {
+        store.emitAgentActivity(
+          "checkpoint:created",
+          `${actor.agentName || "Agent"} saved checkpoint "${parsed.data.label}" (v${checkpoint.version})`,
+          { agentName: actor.agentName, version: checkpoint.version },
+        );
+      }
+      res.status(201).json(checkpoint);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post("/history/:version/revert", (req, res) => {
+    const version = Number(req.params.version);
+    if (!Number.isInteger(version) || version < 1) {
+      res.status(400).json({ error: "Invalid version number" });
+      return;
+    }
+    const parsed = revertVersionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const actor = extractActor(req);
+      const result = store.revertVersion(version, parsed.data, actor);
+      for (const id of result.affectedWebPreviewIds) {
+        snapshotCache.invalidateNode(id);
+      }
+      if (actor.role === "agent") {
+        store.emitAgentActivity(
+          "version:reverted",
+          `${actor.agentName || "Agent"} reverted v${version} (${parsed.data.mode}) → v${result.version.version}`,
+          { agentName: actor.agentName, version: result.version.version },
+        );
+      }
+      res.json({
+        version: result.version,
+        document: result.document,
+        affectedWebPreviewIds: result.affectedWebPreviewIds,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get("/export/context", (req, res) => {
+    try {
+      const actor = extractActor(req);
+      const focusRef = typeof req.query.focus === "string" && req.query.focus.trim() ? req.query.focus : undefined;
+      const document = store.getCanvas(actor);
+      const markdown = store.buildAgentMarkdownContext(actor, focusRef);
+      res.json({
+        markdown,
+        document,
+        dataDir: store.dataDir,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   return router;

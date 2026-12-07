@@ -23,6 +23,10 @@ export function attachWebSocketHub(httpServer: HttpServer, store: CanvasStore): 
     broadcast({ type: "agent:activity", activity });
   });
 
+  store.onHistory(({ latestVersion, totalVersions }) => {
+    broadcast({ type: "history:updated", latestVersion, totalVersions });
+  });
+
   wss.on("connection", (socket) => {
     const initial: ServerWsMessage = {
       type: "canvas:sync",

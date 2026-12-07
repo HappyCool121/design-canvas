@@ -36,11 +36,47 @@
   display: none;
 }
 
-.focus-spotlight-ring {
+.focus-spotlight-ring,
+.focus-spotlight-ring-amber {
   box-shadow:
     0 0 0 2.5px rgba(245, 158, 11, 0.92),
     0 0 0 7px rgba(245, 158, 11, 0.18),
     0 14px 32px -12px rgba(217, 119, 6, 0.28);
+}
+
+.focus-spotlight-ring-indigo {
+  box-shadow:
+    0 0 0 2.5px rgba(99, 102, 241, 0.92),
+    0 0 0 7px rgba(99, 102, 241, 0.18),
+    0 14px 32px -12px rgba(79, 70, 229, 0.28);
+}
+
+.focus-spotlight-ring-emerald {
+  box-shadow:
+    0 0 0 2.5px rgba(16, 185, 129, 0.92),
+    0 0 0 7px rgba(16, 185, 129, 0.18),
+    0 14px 32px -12px rgba(5, 150, 105, 0.28);
+}
+
+.focus-spotlight-ring-rose {
+  box-shadow:
+    0 0 0 2.5px rgba(244, 63, 94, 0.92),
+    0 0 0 7px rgba(244, 63, 94, 0.18),
+    0 14px 32px -12px rgba(225, 29, 72, 0.28);
+}
+
+.focus-spotlight-ring-violet {
+  box-shadow:
+    0 0 0 2.5px rgba(139, 92, 246, 0.92),
+    0 0 0 7px rgba(139, 92, 246, 0.18),
+    0 14px 32px -12px rgba(124, 58, 237, 0.28);
+}
+
+.focus-spotlight-ring-sky {
+  box-shadow:
+    0 0 0 2.5px rgba(14, 165, 233, 0.92),
+    0 0 0 7px rgba(14, 165, 233, 0.18),
+    0 14px 32px -12px rgba(2, 132, 199, 0.28);
 }
 
 @keyframes pinPop {

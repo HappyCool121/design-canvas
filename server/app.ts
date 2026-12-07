@@ -10,6 +10,7 @@ import { createApiRouter } from "./routes.js";
 import { attachWebSocketHub } from "./ws.js";
 import { createCanvasMcpServer } from "./mcp.js";
 import { SnapshotCache } from "./snapshot-cache.js";
+import type { ActorContext } from "./sandbox.js";
 
 export interface CanvasAppInstance {
   app: Express;
@@ -57,9 +58,25 @@ export function createCanvasApp(options?: {
   // REST API
   app.use("/api", createApiRouter(store, { getBaseUrl, snapshotCache }));
 
-  // MCP Streamable HTTP endpoint (stateless per request for zero stale-session friction)
-  app.post("/mcp", async (req, res) => {
-    const mcpServer = createCanvasMcpServer(store, { getBaseUrl, snapshotCache });
+  // MCP Streamable HTTP endpoint (stateless per request; supports optional scoped focus/agent binding)
+  const handleMcpPost: express.RequestHandler = async (req, res) => {
+    const paramFocus = typeof req.params?.sessionRef === "string" ? req.params.sessionRef : undefined;
+    const queryFocus = typeof req.query.focus === "string" ? req.query.focus : undefined;
+    const headerFocus = req.header("x-canvas-focus") ?? undefined;
+    const boundFocusSession = (paramFocus || queryFocus || headerFocus)?.trim() || undefined;
+
+    const queryAgent = typeof req.query.agent === "string" ? req.query.agent : undefined;
+    const headerAgent = req.header("x-canvas-agent") ?? undefined;
+    const agentName = (queryAgent || headerAgent)?.trim() || undefined;
+
+    const actor: ActorContext = {
+      role: "agent",
+      agentName,
+      boundFocusSession,
+      isHardBound: Boolean(boundFocusSession),
+    };
+
+    const mcpServer = createCanvasMcpServer(store, { getBaseUrl, snapshotCache, actor });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -82,7 +99,10 @@ export function createCanvasApp(options?: {
         });
       }
     }
-  });
+  };
+
+  app.post("/mcp", handleMcpPost);
+  app.post("/mcp/:sessionRef", handleMcpPost);
 
   app.get("/mcp", (_req, res) => {
     res.status(405).json({

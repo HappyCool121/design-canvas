@@ -1,0 +1,746 @@
+import { useEffect, useState } from "react";
+import {
+  Bot,
+  Check,
+  Copy,
+  Crosshair,
+  Eye,
+  EyeOff,
+  Film,
+  FolderOpen,
+  Globe,
+  Image as ImageIcon,
+  Link2,
+  Lock,
+  Plus,
+  Shield,
+  ShieldCheck,
+  StickyNote,
+  Trash2,
+  Unlock,
+  X,
+} from "lucide-react";
+import type { FocusColor, FocusRestrictionMode } from "../../shared/types";
+import { FOCUS_COLOR_LIST, FOCUS_COLOR_THEMES } from "../canvas/focusColors";
+import { useCanvasStore } from "../store/useCanvasStore";
+
+interface FocusPanelProps {
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}
+
+const RESTRICTION_OPTIONS: {
+  id: FocusRestrictionMode;
+  label: string;
+  desc: string;
+  icon: typeof Unlock;
+}[] = [
+  {
+    id: "unrestricted",
+    label: "Open",
+    desc: "Named spotlight only; agent can read & edit anywhere (except locked items)",
+    icon: Unlock,
+  },
+  {
+    id: "write-scoped",
+    label: "Write-Scoped",
+    desc: "Read whole canvas for context; edits restricted to this session",
+    icon: Shield,
+  },
+  {
+    id: "isolated",
+    label: "Isolated",
+    desc: "Strict sandbox: agent can only read and edit items in this session",
+    icon: EyeOff,
+  },
+];
+
+export function FocusPanel({ containerRef }: FocusPanelProps) {
+  const {
+    document,
+    selectedNodeId,
+    selectedNodeIds,
+    selectedGroupId,
+    focusSpotlightDim,
+    focusDimMode,
+    autoFollowFocus,
+    panToNode,
+    panToGroup,
+    selectActiveFocusSession,
+    createFocusSession,
+    updateFocusSession,
+    toggleFocusSessionItems,
+    deleteFocusSession,
+    focusCurrentSelection,
+    clearFocus,
+    toggleFocusSpotlightDim,
+    setFocusDimMode,
+    toggleAutoFollowFocus,
+  } = useCanvasStore();
+
+  const sessions = document?.focusSessions ?? [];
+  const activeSession =
+    sessions.find((s) => s.id === document?.activeFocusSessionId) ?? sessions[0] ?? null;
+
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newColor, setNewColor] = useState<FocusColor>("indigo");
+  const [newRestriction, setNewRestriction] = useState<FocusRestrictionMode>("write-scoped");
+  const [newLock, setNewLock] = useState(false);
+  const [newAgent, setNewAgent] = useState("");
+
+  const [nameDraft, setNameDraft] = useState("");
+  const [noteDraft, setNoteDraft] = useState("");
+  const [agentDraft, setAgentDraft] = useState("");
+  const [copiedMcp, setCopiedMcp] = useState(false);
+
+  useEffect(() => {
+    setNameDraft(activeSession?.name ?? "");
+    setNoteDraft(activeSession?.note ?? "");
+    setAgentDraft(activeSession?.assignedAgent ?? "");
+  }, [activeSession?.id, activeSession?.name, activeSession?.note, activeSession?.assignedAgent]);
+
+  const focusedGroups = (activeSession?.groupIds ?? [])
+    .map((id) => document?.groups.find((g) => g.id === id))
+    .filter((g): g is NonNullable<typeof g> => Boolean(g));
+  const focusedNodes = (activeSession?.nodeIds ?? [])
+    .map((id) => document?.nodes.find((n) => n.id === id))
+    .filter((n): n is NonNullable<typeof n> => Boolean(n));
+  const focusedCount = focusedGroups.length + focusedNodes.length;
+  const hasSelection = Boolean(selectedNodeId || selectedGroupId || selectedNodeIds.length > 0);
+  const theme = FOCUS_COLOR_THEMES[activeSession?.color ?? "amber"];
+
+  const handleCreateSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    const created = await createFocusSession({
+      name: trimmed,
+      color: newColor,
+      restrictionMode: newRestriction,
+      exclusiveWriteLock: newLock,
+      assignedAgent: newAgent.trim() || null,
+      nodeIds: selectedNodeIds,
+      groupIds: selectedGroupId ? [selectedGroupId] : [],
+      setActive: true,
+    });
+    if (created) {
+      setCreating(false);
+      setNewName("");
+      setNewAgent("");
+      setNewLock(false);
+    }
+  };
+
+  const commitSessionName = () => {
+    if (!activeSession) return;
+    const trimmed = nameDraft.trim();
+    if (trimmed && trimmed !== activeSession.name) {
+      void updateFocusSession(activeSession.id, { name: trimmed });
+    } else {
+      setNameDraft(activeSession.name);
+    }
+  };
+
+  const commitSessionNote = () => {
+    if (!activeSession) return;
+    if (noteDraft !== activeSession.note) {
+      void updateFocusSession(activeSession.id, { note: noteDraft });
+    }
+  };
+
+  const commitAssignedAgent = () => {
+    if (!activeSession) return;
+    const trimmed = agentDraft.trim() || null;
+    if (trimmed !== (activeSession.assignedAgent ?? null)) {
+      void updateFocusSession(activeSession.id, { assignedAgent: trimmed });
+    }
+  };
+
+  const copyScopedMcp = async () => {
+    if (!activeSession) return;
+    const params = new URLSearchParams({ focus: activeSession.name });
+    if (activeSession.assignedAgent) {
+      params.set("agent", activeSession.assignedAgent);
+    }
+    const url = `${window.location.protocol}//${window.location.hostname}:4310/mcp?${params.toString()}`;
+    const snippet = JSON.stringify(
+      {
+        mcpServers: {
+          [`design-canvas-${activeSession.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`]: {
+            url,
+          },
+        },
+      },
+      null,
+      2,
+    );
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setCopiedMcp(true);
+      setTimeout(() => setCopiedMcp(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  return (
+    <div data-testid="focus-panel-content" className="flex flex-1 flex-col overflow-y-auto p-3.5 space-y-3.5">
+      {/* Header + New Session Button */}
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h3 className="text-xs font-semibold text-slate-900">Focus Sessions</h3>
+          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+            Create named collections &amp; sandboxes so multiple agents work cleanly in parallel.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setCreating((v) => !v);
+            const used = new Set(sessions.map((s) => s.color));
+            const nextColor = FOCUS_COLOR_LIST.find((c) => !used.has(c)) ?? "indigo";
+            setNewColor(nextColor);
+          }}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+        >
+          <Plus className="h-3 w-3" />
+          <span>New</span>
+        </button>
+      </div>
+
+      {/* Inline Create Focus Session Form */}
+      {creating && (
+        <form
+          onSubmit={(e) => void handleCreateSession(e)}
+          className="space-y-2.5 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-3"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-indigo-900">New Focus Session</span>
+            <button
+              type="button"
+              onClick={() => setCreating(false)}
+              className="rounded p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <input
+            autoFocus
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="Session name (e.g. Hero Redesign, Auth Flow)"
+            className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-400 focus:outline-none"
+          />
+          <input
+            value={newAgent}
+            onChange={(e) => setNewAgent(e.target.value)}
+            placeholder="Optional agent name (e.g. claude-hero)"
+            className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-400 focus:outline-none"
+          />
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Color</span>
+            <div className="flex items-center gap-1.5">
+              {FOCUS_COLOR_LIST.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setNewColor(c)}
+                  className={`h-4 w-4 rounded-full ${FOCUS_COLOR_THEMES[c].dot} cursor-pointer ${
+                    newColor === c ? "ring-2 ring-slate-800 ring-offset-1" : ""
+                  }`}
+                />
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-1">
+            {RESTRICTION_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setNewRestriction(opt.id)}
+                className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
+                  newRestriction === opt.id
+                    ? "bg-slate-900 text-white"
+                    : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={newLock}
+              onChange={(e) => setNewLock(e.target.checked)}
+              className="rounded border-slate-300 accent-indigo-600"
+            />
+            <span>Exclusive write-lock (block other agents)</span>
+          </label>
+          <button
+            type="submit"
+            disabled={!newName.trim()}
+            className="w-full rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-45 cursor-pointer"
+          >
+            Create Session{hasSelection ? " with Selection" : ""}
+          </button>
+        </form>
+      )}
+
+      {/* Session Switcher Pills */}
+      <div className="space-y-1.5">
+        <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          Sessions ({sessions.length})
+        </div>
+        <div className="space-y-1">
+          {sessions.map((session) => {
+            const isActive = session.id === activeSession?.id;
+            const sTheme = FOCUS_COLOR_THEMES[session.color];
+            const itemCount = session.nodeIds.length + session.groupIds.length;
+            return (
+              <button
+                key={session.id}
+                type="button"
+                data-focus-session-id={session.id}
+                onClick={() => void selectActiveFocusSession(session.id)}
+                className={`flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition-all cursor-pointer ${
+                  isActive
+                    ? `${sTheme.cardBorder} ${sTheme.cardBg} shadow-2xs`
+                    : "border-slate-200/80 bg-white hover:border-slate-300 hover:bg-slate-50/60"
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${sTheme.dot}`} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-xs font-semibold text-slate-900">
+                        {session.name}
+                      </span>
+                      {session.exclusiveWriteLock && (
+                        <Lock className="h-3 w-3 shrink-0 text-amber-600" />
+                      )}
+                      {session.restrictionMode !== "unrestricted" && (
+                        <span className="rounded bg-slate-900/8 px-1 py-0.2 text-[9px] font-semibold uppercase text-slate-600">
+                          {session.restrictionMode === "isolated" ? "Iso" : "Write"}
+                        </span>
+                      )}
+                    </div>
+                    {session.assignedAgent && (
+                      <div className="mt-0.5 flex items-center gap-1 text-[10px] text-slate-500">
+                        <Bot className="h-2.5 w-2.5 text-emerald-600" />
+                        <span className="truncate">{session.assignedAgent}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-full bg-white/90 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 ring-1 ring-slate-200/80">
+                  {itemCount}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Active Session Configuration */}
+      {activeSession && (
+        <div className="space-y-3 border-t border-slate-100 pt-3">
+          {/* Name + Color + Delete */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Active Session Settings
+              </span>
+              <div className="flex items-center gap-1">
+                {focusedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void clearFocus()}
+                    className="rounded-md px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                  >
+                    Clear items
+                  </button>
+                )}
+                {sessions.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => void deleteFocusSession(activeSession.id)}
+                    title="Delete this focus session"
+                    className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <input
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              onBlur={commitSessionName}
+              onKeyDown={(e) => e.key === "Enter" && commitSessionName()}
+              placeholder="Focus session name"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
+            />
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {FOCUS_COLOR_LIST.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => void updateFocusSession(activeSession.id, { color: c })}
+                    title={`Color: ${c}`}
+                    className={`h-3.5 w-3.5 rounded-full ${FOCUS_COLOR_THEMES[c].dot} cursor-pointer ${
+                      activeSession.color === c ? "ring-2 ring-slate-700 ring-offset-1" : ""
+                    }`}
+                  />
+                ))}
+              </div>
+              <div className="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
+                <Bot className="h-3 w-3 shrink-0 text-emerald-600" />
+                <input
+                  value={agentDraft}
+                  onChange={(e) => setAgentDraft(e.target.value)}
+                  onBlur={commitAssignedAgent}
+                  onKeyDown={(e) => e.key === "Enter" && commitAssignedAgent()}
+                  placeholder="Assign agent…"
+                  className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder:text-slate-400 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Sandbox & Restrictions Card */}
+          <div className="space-y-2.5 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-2.5">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                <ShieldCheck className="h-3 w-3 text-indigo-600" />
+                Agent Sandbox
+              </span>
+              <button
+                type="button"
+                onClick={() => void copyScopedMcp()}
+                title="Copy scoped MCP config bound to this focus session"
+                className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100 cursor-pointer"
+              >
+                {copiedMcp ? (
+                  <>
+                    <Check className="h-2.5 w-2.5 text-emerald-600" />
+                    <span>Copied MCP</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-2.5 w-2.5" />
+                    <span>Copy Scoped MCP</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1">
+              {RESTRICTION_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const active = activeSession.restrictionMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.desc}
+                    onClick={() =>
+                      void updateFocusSession(activeSession.id, { restrictionMode: opt.id })
+                    }
+                    className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                      active
+                        ? "bg-slate-900 text-white shadow-2xs"
+                        : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                    }`}
+                  >
+                    <Icon className="h-3 w-3 shrink-0" />
+                    <span className="truncate">{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="text-[10px] leading-relaxed text-slate-500">
+              {RESTRICTION_OPTIONS.find((o) => o.id === activeSession.restrictionMode)?.desc}
+            </p>
+
+            <div className="space-y-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void updateFocusSession(activeSession.id, {
+                    exclusiveWriteLock: !activeSession.exclusiveWriteLock,
+                  })
+                }
+                className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition-colors cursor-pointer ${
+                  activeSession.exclusiveWriteLock
+                    ? "border-amber-300 bg-amber-50 text-amber-900"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  {activeSession.exclusiveWriteLock ? (
+                    <Lock className="h-3.5 w-3.5 text-amber-600" />
+                  ) : (
+                    <Unlock className="h-3.5 w-3.5 text-slate-400" />
+                  )}
+                  Exclusive Write-Lock
+                </span>
+                <span
+                  className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold ${
+                    activeSession.exclusiveWriteLock
+                      ? "bg-amber-500 text-white"
+                      : "bg-slate-100 text-slate-500"
+                  }`}
+                >
+                  {activeSession.exclusiveWriteLock ? "LOCKED" : "OFF"}
+                </span>
+              </button>
+
+              {activeSession.restrictionMode !== "unrestricted" && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateFocusSession(activeSession.id, {
+                      allowCreate: !activeSession.allowCreate,
+                    })
+                  }
+                  className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-left text-[11px] text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <span className="font-medium">Allow creating items (auto-join)</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold ${
+                      activeSession.allowCreate
+                        ? "bg-emerald-600 text-white"
+                        : "bg-slate-100 text-slate-500"
+                    }`}
+                  >
+                    {activeSession.allowCreate ? "ON" : "OFF"}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Quick Action to Add Current Selection */}
+          {hasSelection && (
+            <button
+              type="button"
+              onClick={() => void focusCurrentSelection(true)}
+              className={`flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold shadow-xs transition-colors cursor-pointer ${theme.activeButton}`}
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              <span>Toggle Selection in &ldquo;{activeSession.name}&rdquo; (F)</span>
+            </button>
+          )}
+
+          {/* Focused Targets List */}
+          <div>
+            <div className="mb-1.5 flex items-center justify-between text-[10px]">
+              <span className="font-semibold uppercase tracking-wider text-slate-400">
+                Targets in &ldquo;{activeSession.name}&rdquo; ({focusedCount})
+              </span>
+            </div>
+
+            {focusedCount === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-200 p-4 text-center">
+                <Crosshair className="mx-auto h-4 w-4 text-slate-300" />
+                <p className="mt-1.5 text-xs font-medium text-slate-600">No items in this session</p>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                  Select cards or groups and press{" "}
+                  <kbd className="rounded bg-slate-100 px-1 py-0.5 font-semibold text-slate-600">F</kbd>{" "}
+                  or click their crosshair icon.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {focusedGroups.map((group) => (
+                  <div
+                    key={group.id}
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 ${theme.cardBorder} ${theme.cardBg}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const el = containerRef.current;
+                        panToGroup(group.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                    >
+                      <FolderOpen className={`h-3.5 w-3.5 shrink-0 ${theme.textAccent}`} />
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-slate-800">{group.title}</div>
+                        <div className="text-[10px] text-slate-500">Group</div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void toggleFocusSessionItems(activeSession.id, {
+                          groupIds: [group.id],
+                          mode: "remove",
+                        })
+                      }
+                      title="Remove from session"
+                      className="rounded-lg p-1 text-slate-400 hover:bg-white/70 hover:text-slate-800 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+
+                {focusedNodes.map((node) => (
+                  <div
+                    key={node.id}
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 ${theme.cardBorder} ${theme.cardBg}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const el = containerRef.current;
+                        panToNode(node.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                    >
+                      {node.type === "image" ? (
+                        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                      ) : node.type === "video" ? (
+                        <Film className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+                      ) : node.type === "web-preview" ? (
+                        <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      ) : (
+                        <StickyNote className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-slate-800">{node.title}</div>
+                        <div className="text-[10px] capitalize text-slate-500">
+                          {node.type.replace("-", " ")}
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void toggleFocusSessionItems(activeSession.id, {
+                          nodeIds: [node.id],
+                          mode: "remove",
+                        })
+                      }
+                      title="Remove from session"
+                      className="rounded-lg p-1 text-slate-400 hover:bg-white/70 hover:text-slate-800 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Focus Cue Note */}
+          <div>
+            <label className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Focus Cue for Agent
+            </label>
+            <textarea
+              rows={3}
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              onBlur={commitSessionNote}
+              placeholder="Optional instructions for agents working in this focus session…"
+              className="mt-1 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
+            />
+          </div>
+
+          {/* Spotlight & Auto-Follow Controls */}
+          <div className="space-y-2 border-t border-slate-100 pt-2.5">
+            <div className="rounded-xl border border-slate-200 bg-white p-2 space-y-2">
+              <button
+                type="button"
+                onClick={toggleFocusSpotlightDim}
+                className="flex w-full items-center justify-between text-left cursor-pointer"
+              >
+                <div className="flex items-center gap-2">
+                  <Eye className="h-4 w-4 text-amber-600" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800">Spotlight Dim</div>
+                    <div className="text-[10px] text-slate-500">
+                      Dim unfocused cards on the canvas
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                    focusSpotlightDim ? "bg-amber-500 text-white" : "bg-slate-100 text-slate-500"
+                  }`}
+                >
+                  {focusSpotlightDim ? "ON" : "OFF"}
+                </span>
+              </button>
+              {focusSpotlightDim && (
+                <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-0.5 text-[10px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setFocusDimMode("active-session")}
+                    className={`rounded-md py-1 cursor-pointer ${
+                      focusDimMode === "active-session"
+                        ? "bg-white text-slate-900 shadow-2xs"
+                        : "text-slate-500"
+                    }`}
+                  >
+                    Active Session Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFocusDimMode("all-sessions")}
+                    className={`rounded-md py-1 cursor-pointer ${
+                      focusDimMode === "all-sessions"
+                        ? "bg-white text-slate-900 shadow-2xs"
+                        : "text-slate-500"
+                    }`}
+                  >
+                    All Sessions
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={toggleAutoFollowFocus}
+              className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                autoFollowFocus
+                  ? "border-slate-900 bg-slate-900 text-white"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Link2 className="h-4 w-4" />
+                <div>
+                  <div className="text-xs font-semibold">Auto-Follow Selection</div>
+                  <div
+                    className={`text-[10px] ${
+                      autoFollowFocus ? "text-slate-300" : "text-slate-500"
+                    }`}
+                  >
+                    Sync selections into &ldquo;{activeSession.name}&rdquo;
+                  </div>
+                </div>
+              </div>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                  autoFollowFocus ? "bg-white text-slate-900" : "bg-slate-100 text-slate-500"
+                }`}
+              >
+                {autoFollowFocus ? "ON" : "OFF"}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -30,6 +30,7 @@ import {
   type NoteColor,
   type ViewportPreset,
 } from "../../shared/types";
+import { FOCUS_COLOR_THEMES, type FocusBadgeInfo } from "../canvas/focusColors";
 import { formatMediaTime } from "../canvas/media";
 import type { CanvasTool } from "../store/useCanvasStore";
 import { CommentPin } from "./CommentPin";
@@ -43,6 +44,9 @@ interface CanvasNodeCardProps {
   tool: CanvasTool;
   selected: boolean;
   isFocused: boolean;
+  focusBadges?: FocusBadgeInfo[];
+  isActiveSessionFocused?: boolean;
+  activeFocusSessionName?: string;
   isDimmed: boolean;
   showPins: boolean;
   activeThreadId: string | null;
@@ -114,6 +118,9 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   tool,
   selected,
   isFocused,
+  focusBadges = [],
+  isActiveSessionFocused,
+  activeFocusSessionName = "Default",
   isDimmed,
   showPins,
   activeThreadId,
@@ -596,12 +603,31 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             </span>
           )}
 
-          {isFocused && (
+          {isFocused && focusBadges.length > 0 ? (
+            <span className="inline-flex shrink-0 items-center gap-1">
+              {focusBadges.slice(0, 2).map((badge) => (
+                <span
+                  key={badge.id}
+                  title={`Focus session: ${badge.name} (${badge.restrictionMode}${badge.locked ? ", exclusively write-locked" : ""})`}
+                  className={`inline-flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${FOCUS_COLOR_THEMES[badge.color].pill}`}
+                >
+                  <Crosshair className="h-2.5 w-2.5" />
+                  <span className="max-w-20 truncate">{badge.name}</span>
+                  {badge.locked && <Lock className="h-2.5 w-2.5" />}
+                </span>
+              ))}
+              {focusBadges.length > 2 && (
+                <span className="rounded-full bg-slate-200 px-1.5 py-0.5 text-[9px] font-bold text-slate-700">
+                  +{focusBadges.length - 2}
+                </span>
+              )}
+            </span>
+          ) : isFocused ? (
             <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
               <Crosshair className="h-2.5 w-2.5" />
               Focused
             </span>
-          )}
+          ) : null}
         </div>
 
         <div
@@ -637,10 +663,14 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
               e.stopPropagation();
               onToggleFocus();
             }}
-            title={isFocused ? "Remove from Agent Focus (F)" : "Highlight for Agent Focus (F)"}
+            title={
+              (isActiveSessionFocused ?? isFocused)
+                ? `Remove from "${activeFocusSessionName}" focus session (F)`
+                : `Add to "${activeFocusSessionName}" focus session (F)`
+            }
             className={`rounded-md p-1 shadow-xs ring-1 transition-colors cursor-pointer ${
-              isFocused
-                ? "bg-amber-500 text-white ring-amber-500"
+              (isActiveSessionFocused ?? isFocused)
+                ? FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].activeButton
                 : "bg-white/90 text-slate-500 ring-slate-200/80 hover:text-amber-600"
             }`}
           >
@@ -918,7 +948,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
           effectiveInteractive
             ? "border-emerald-500 ring-2 ring-emerald-500/30 shadow-xl shadow-emerald-950/10"
             : isFocused
-              ? "border-amber-500 focus-spotlight-ring"
+              ? `${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].borderClass} ${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].ringClass}`
               : selected
                 ? "border-indigo-500 ring-2 ring-indigo-500/25 shadow-xl shadow-indigo-950/8"
                 : noteTheme

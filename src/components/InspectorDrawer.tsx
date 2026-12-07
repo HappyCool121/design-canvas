@@ -6,13 +6,12 @@ import {
   Code2,
   Crosshair,
   ExternalLink,
-  Eye,
   Film,
   FolderOpen,
   FolderPlus,
   Globe,
+  History,
   Image as ImageIcon,
-  Link2,
   Lock,
   Maximize2,
   MessageSquare,
@@ -38,8 +37,11 @@ import {
   type ViewportPreset,
   type WebPreviewRenderMode,
 } from "../../shared/types";
+import { FOCUS_COLOR_THEMES } from "../canvas/focusColors";
 import { formatMediaTime } from "../canvas/media";
 import { useCanvasStore, type RightPanelTab } from "../store/useCanvasStore";
+import { FocusPanel } from "./FocusPanel";
+import { HistoryPanel } from "./HistoryPanel";
 
 interface InspectorDrawerProps {
   containerRef: React.RefObject<HTMLDivElement | null>;
@@ -78,16 +80,14 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     selectedNodeIds,
     selectedGroupId,
     activeThreadId,
-    focusSpotlightDim,
-    autoFollowFocus,
+    historyConflicts,
     setTool,
     toggleInspector,
     setActivePanelTab,
     openPanelTab,
+    openEntityHistory,
     setContextEditorTarget,
     focusThread,
-    panToNode,
-    panToGroup,
     updateNodeLocal,
     persistNodePatch,
     updateGroupLocal,
@@ -98,10 +98,6 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     deleteSelectedNodes,
     toggleFocusItems,
     focusCurrentSelection,
-    updateFocusNote,
-    clearFocus,
-    toggleFocusSpotlightDim,
-    toggleAutoFollowFocus,
   } = useCanvasStore();
 
   const [filter, setFilter] = useState<"open" | "all" | "resolved">("open");
@@ -112,20 +108,29 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     ? (document?.nodes ?? []).filter((n) => n.groupId === selectedGroup.id)
     : [];
 
-  const focus = document?.focus;
-  const focusedGroups = (focus?.groupIds ?? [])
-    .map((id) => document?.groups.find((g) => g.id === id))
-    .filter((g): g is NonNullable<typeof g> => Boolean(g));
-  const focusedNodes = (focus?.nodeIds ?? [])
-    .map((id) => document?.nodes.find((n) => n.id === id))
-    .filter((n): n is NonNullable<typeof n> => Boolean(n));
-  const focusedCount = focusedGroups.length + focusedNodes.length;
+  const focusSessions = document?.focusSessions ?? [];
+  const activeFocusSession =
+    focusSessions.find((s) => s.id === document?.activeFocusSessionId) ?? focusSessions[0] ?? null;
+  const totalFocusedCount = focusSessions.reduce(
+    (sum, s) => sum + s.nodeIds.length + s.groupIds.length,
+    0,
+  );
+
+  const selectedNodeSessions = selectedNode
+    ? focusSessions.filter(
+        (s) =>
+          s.nodeIds.includes(selectedNode.id) ||
+          Boolean(selectedNode.groupId && s.groupIds.includes(selectedNode.groupId)),
+      )
+    : [];
+  const selectedGroupSessions = selectedGroup
+    ? focusSessions.filter((s) => s.groupIds.includes(selectedGroup.id))
+    : [];
 
   const [titleDraft, setTitleDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [groupTitleDraft, setGroupTitleDraft] = useState("");
   const [groupDescDraft, setGroupDescDraft] = useState("");
-  const [focusNoteDraft, setFocusNoteDraft] = useState("");
   const [urlDraft, setUrlDraft] = useState("");
   const [htmlDraft, setHtmlDraft] = useState("");
   const [vpWDraft, setVpWDraft] = useState(1440);
@@ -147,18 +152,15 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     setGroupDescDraft(selectedGroup?.description ?? "");
   }, [selectedGroup]);
 
-  useEffect(() => {
-    setFocusNoteDraft(focus?.note ?? "");
-  }, [focus?.note]);
-
   const isSelectedNodeFocused = Boolean(
     selectedNode &&
-      (document?.focus?.nodeIds.includes(selectedNode.id) ||
-        (selectedNode.groupId && document?.focus?.groupIds.includes(selectedNode.groupId))),
+      activeFocusSession &&
+      (activeFocusSession.nodeIds.includes(selectedNode.id) ||
+        (selectedNode.groupId && activeFocusSession.groupIds.includes(selectedNode.groupId))),
   );
 
   const isSelectedGroupFocused = Boolean(
-    selectedGroup && document?.focus?.groupIds.includes(selectedGroup.id),
+    selectedGroup && activeFocusSession && activeFocusSession.groupIds.includes(selectedGroup.id),
   );
 
   const threads = (document?.threads ?? [])
@@ -193,12 +195,6 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     if (Object.keys(patch).length > 0) {
       updateGroupLocal(selectedGroup.id, patch);
       void persistGroupPatch(selectedGroup.id, patch);
-    }
-  };
-
-  const commitFocusNote = () => {
-    if (focusNoteDraft !== (focus?.note ?? "")) {
-      void updateFocusNote(focusNoteDraft);
     }
   };
 
@@ -303,14 +299,16 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
   const panelTabs: {
     id: RightPanelTab;
     label: string;
+    shortLabel: string;
     icon: typeof SlidersHorizontal;
-    badge?: number;
-    badgeTone?: "indigo" | "amber";
+    badge?: number | string;
+    badgeTone?: "indigo" | "amber" | "rose";
   }[] = [
-    { id: "inspector", label: "Inspector", icon: SlidersHorizontal },
+    { id: "inspector", label: "Inspector", shortLabel: "Edit", icon: SlidersHorizontal },
     {
       id: "comments",
       label: "Comments",
+      shortLabel: "Pins",
       icon: MessageSquare,
       badge: openThreadCount > 0 ? openThreadCount : undefined,
       badgeTone: "indigo",
@@ -318,17 +316,24 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     {
       id: "focus",
       label: "Focus",
+      shortLabel: "Focus",
       icon: Crosshair,
-      badge: focusedCount > 0 ? focusedCount : undefined,
+      badge: totalFocusedCount > 0 ? totalFocusedCount : undefined,
       badgeTone: "amber",
+    },
+    {
+      id: "history",
+      label: "History",
+      shortLabel: "History",
+      icon: History,
+      badge: historyConflicts.length > 0 ? `!${historyConflicts.length}` : undefined,
+      badgeTone: historyConflicts.length > 0 ? "rose" : "indigo",
     },
   ];
 
-  const hasSelection = Boolean(selectedNode || selectedGroup || selectedNodeIds.length > 0);
-
   return (
     <>
-      {/* Collapsed Right-Edge Icon Rail: 1-click access to Inspector, Comments, or Focus */}
+      {/* Collapsed Right-Edge Icon Rail: 1-click access to Inspector, Comments, Focus, or History */}
       {!inspectorOpen && (
         <div
           data-testid="collapsed-panel-rail"
@@ -354,7 +359,11 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                 {tab.badge !== undefined && (
                   <span
                     className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white shadow-xs ${
-                      tab.badgeTone === "amber" ? "bg-amber-500" : "bg-indigo-600"
+                      tab.badgeTone === "amber"
+                        ? "bg-amber-500"
+                        : tab.badgeTone === "rose"
+                          ? "bg-rose-600"
+                          : "bg-indigo-600"
                     }`}
                   >
                     {tab.badge}
@@ -366,20 +375,20 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
         </div>
       )}
 
-      {/* Unified 3-Tab Collapsible Right Side Panel */}
+      {/* Unified 4-Tab Collapsible Right Side Panel */}
       <aside
         aria-hidden={!inspectorOpen}
         data-testid="right-side-panel"
         data-active-tab={activePanelTab}
-        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[340px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out ${
+        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[376px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out ${
           inspectorOpen
             ? "translate-x-0 opacity-100 pointer-events-auto"
             : "translate-x-[calc(100%+24px)] opacity-0 pointer-events-none"
         }`}
       >
         {/* Top Segmented Tab Bar + Collapse Button */}
-        <div className="flex items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2.5 py-2">
-          <div className="grid flex-1 grid-cols-3 gap-0.5 rounded-xl bg-slate-200/60 p-0.5">
+        <div className="flex items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2 py-2">
+          <div className="grid flex-1 grid-cols-4 gap-0.5 rounded-xl bg-slate-200/60 p-0.5">
             {panelTabs.map((tab) => {
               const Icon = tab.icon;
               const active = activePanelTab === tab.id;
@@ -389,7 +398,8 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                   type="button"
                   data-panel-tab={tab.id}
                   onClick={() => setActivePanelTab(tab.id)}
-                  className={`flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition-all cursor-pointer ${
+                  title={tab.label}
+                  className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[10px] font-semibold transition-all cursor-pointer ${
                     active
                       ? "bg-white text-slate-900 shadow-2xs"
                       : "text-slate-500 hover:text-slate-800"
@@ -404,11 +414,15 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                         : ""
                     }`}
                   />
-                  <span className="truncate">{tab.label}</span>
+                  <span className="truncate">{tab.shortLabel}</span>
                   {tab.badge !== undefined && (
                     <span
-                      className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold text-white ${
-                        tab.badgeTone === "amber" ? "bg-amber-500" : "bg-indigo-600"
+                      className={`rounded-full px-1 py-0.2 text-[9px] font-bold text-white ${
+                        tab.badgeTone === "amber"
+                          ? "bg-amber-500"
+                          : tab.badgeTone === "rose"
+                            ? "bg-rose-600"
+                            : "bg-indigo-600"
                       }`}
                     >
                       {tab.badge}
@@ -603,14 +617,39 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void deleteGroup(selectedGroup.id, false)}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer"
-                >
-                  <Ungroup className="h-3.5 w-3.5" />
-                  <span>Ungroup Items</span>
-                </button>
+                {selectedGroupSessions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {selectedGroupSessions.map((s) => (
+                      <span
+                        key={s.id}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${FOCUS_COLOR_THEMES[s.color].pill}`}
+                      >
+                        <Crosshair className="h-2.5 w-2.5" />
+                        <span>{s.name}</span>
+                        {s.exclusiveWriteLock && <Lock className="h-2.5 w-2.5" />}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openEntityHistory(selectedGroup.id)}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span>Group History</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void deleteGroup(selectedGroup.id, false)}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer"
+                  >
+                    <Ungroup className="h-3.5 w-3.5" />
+                    <span>Ungroup</span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1010,14 +1049,39 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                   />
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setTool("comment")}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100/70 transition-colors cursor-pointer"
-                >
-                  <MessageSquarePlus className="h-3.5 w-3.5" />
-                  <span>Drop Pin Comment on Item</span>
-                </button>
+                {selectedNodeSessions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {selectedNodeSessions.map((s) => (
+                      <span
+                        key={s.id}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${FOCUS_COLOR_THEMES[s.color].pill}`}
+                      >
+                        <Crosshair className="h-2.5 w-2.5" />
+                        <span>{s.name}</span>
+                        {s.exclusiveWriteLock && <Lock className="h-2.5 w-2.5" />}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTool("comment")}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100/70 transition-colors cursor-pointer"
+                  >
+                    <MessageSquarePlus className="h-3.5 w-3.5" />
+                    <span>Pin Comment</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEntityHistory(selectedNode.id)}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span>Item History</span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1155,226 +1219,11 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
           </div>
         )}
 
-        {/* TAB 3: CURRENT FOCUS (Moved from floating top bar into collapsible right panel) */}
-        {activePanelTab === "focus" && (
-          <div data-testid="focus-panel-content" className="flex flex-1 flex-col overflow-y-auto p-4 space-y-4">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h3 className="text-xs font-semibold text-slate-900">Agent Focus</h3>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-                  Highlight specific cards or groups so the AI agent knows what &ldquo;this&rdquo; or &ldquo;these&rdquo; refers to.
-                </p>
-              </div>
-              {focusedCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void clearFocus()}
-                  className="shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 transition-colors cursor-pointer"
-                >
-                  Clear all
-                </button>
-              )}
-            </div>
+        {/* TAB 3: NAMED FOCUS SESSIONS & SANDBOXING */}
+        {activePanelTab === "focus" && <FocusPanel containerRef={containerRef} />}
 
-            {/* Quick Action to Focus Current Selection */}
-            {hasSelection && (
-              <button
-                type="button"
-                onClick={() => void focusCurrentSelection(false)}
-                className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-amber-600 transition-colors cursor-pointer"
-              >
-                <Crosshair className="h-3.5 w-3.5" />
-                <span>Focus Current Selection (F)</span>
-              </button>
-            )}
-
-            {/* Focused Targets List */}
-            <div>
-              <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                <span className="font-semibold uppercase tracking-wider text-slate-400">
-                  Highlighted Targets ({focusedCount})
-                </span>
-              </div>
-
-              {focusedCount === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-200 p-5 text-center">
-                  <Crosshair className="mx-auto h-5 w-5 text-slate-300" />
-                  <p className="mt-2 text-xs font-medium text-slate-600">Nothing focused yet</p>
-                  <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                    Select any item(s) or group and press{" "}
-                    <kbd className="rounded bg-slate-100 px-1 py-0.5 font-semibold text-slate-600">
-                      F
-                    </kbd>{" "}
-                    or click its crosshair icon to spotlight it for the agent.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {focusedGroups.map((group) => (
-                    <div
-                      key={group.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-amber-200/90 bg-amber-50/70 px-3 py-2"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const el = containerRef.current;
-                          panToGroup(group.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
-                        }}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
-                        title="Jump to focused group"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-                        <div className="min-w-0">
-                          <div className="truncate text-xs font-semibold text-slate-800 hover:text-amber-800">
-                            {group.title}
-                          </div>
-                          <div className="text-[10px] text-amber-700/80">Group</div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void toggleFocusItems({ groupIds: [group.id], mode: "remove" })
-                        }
-                        title="Remove from focus"
-                        className="rounded-lg p-1 text-slate-400 hover:bg-amber-200/60 hover:text-amber-900 cursor-pointer"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-
-                  {focusedNodes.map((node) => (
-                    <div
-                      key={node.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-amber-200/90 bg-amber-50/70 px-3 py-2"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const el = containerRef.current;
-                          panToNode(node.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
-                        }}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
-                        title="Jump to focused item"
-                      >
-                        {node.type === "image" ? (
-                          <ImageIcon className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
-                        ) : node.type === "video" ? (
-                          <Film className="h-3.5 w-3.5 shrink-0 text-rose-600" />
-                        ) : node.type === "web-preview" ? (
-                          <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                        ) : (
-                          <StickyNote className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-                        )}
-                        <div className="min-w-0">
-                          <div className="truncate text-xs font-semibold text-slate-800 hover:text-amber-800">
-                            {node.title}
-                          </div>
-                          <div className="text-[10px] capitalize text-slate-500">
-                            {node.type.replace("-", " ")}
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void toggleFocusItems({ nodeIds: [node.id], mode: "remove" })
-                        }
-                        title="Remove from focus"
-                        className="rounded-lg p-1 text-slate-400 hover:bg-amber-200/60 hover:text-amber-900 cursor-pointer"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Focus Cue Note */}
-            {focusedCount > 0 && (
-              <div>
-                <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  Focus Cue for Agent
-                </label>
-                <textarea
-                  rows={3}
-                  value={focusNoteDraft}
-                  onChange={(e) => setFocusNoteDraft(e.target.value)}
-                  onBlur={commitFocusNote}
-                  placeholder="Optional instruction — e.g. 'Match the spacing and palette of these two screens'"
-                  className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-amber-400 focus:bg-white focus:outline-none"
-                />
-              </div>
-            )}
-
-            {/* Spotlight & Auto-Follow Controls */}
-            <div className="space-y-2 border-t border-slate-100 pt-3">
-              <button
-                type="button"
-                onClick={toggleFocusSpotlightDim}
-                disabled={focusedCount === 0}
-                className={`flex w-full items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                  focusSpotlightDim && focusedCount > 0
-                    ? "border-amber-400 bg-amber-50 text-amber-900"
-                    : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <Eye className="h-4 w-4 text-amber-600" />
-                  <div>
-                    <div className="text-xs font-semibold">Spotlight Dim</div>
-                    <div className="text-[10px] text-slate-500">
-                      Softly dim unfocused cards on the canvas
-                    </div>
-                  </div>
-                </div>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                    focusSpotlightDim && focusedCount > 0
-                      ? "bg-amber-500 text-white"
-                      : "bg-slate-100 text-slate-500"
-                  }`}
-                >
-                  {focusSpotlightDim && focusedCount > 0 ? "ON" : "OFF"}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleAutoFollowFocus}
-                className={`flex w-full items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer ${
-                  autoFollowFocus
-                    ? "border-slate-900 bg-slate-900 text-white"
-                    : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <Link2 className="h-4 w-4" />
-                  <div>
-                    <div className="text-xs font-semibold">Auto-Follow Selection</div>
-                    <div
-                      className={`text-[10px] ${
-                        autoFollowFocus ? "text-slate-300" : "text-slate-500"
-                      }`}
-                    >
-                      Sync clicks &amp; marquee selections to Focus
-                    </div>
-                  </div>
-                </div>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                    autoFollowFocus ? "bg-white text-slate-900" : "bg-slate-100 text-slate-500"
-                  }`}
-                >
-                  {autoFollowFocus ? "ON" : "OFF"}
-                </span>
-              </button>
-            </div>
-          </div>
-        )}
+        {/* TAB 4: VERSION HISTORY & DECONFLICTION */}
+        {activePanelTab === "history" && <HistoryPanel />}
       </aside>
     </>
   );

@@ -1,20 +1,27 @@
 import { useEffect, useState } from "react";
-import { Bot, Check, Copy, FileText, Plug, X } from "lucide-react";
+import { Bot, Check, Copy, FileText, Lock, Plug, Shield, X } from "lucide-react";
+import { FOCUS_COLOR_THEMES } from "../canvas/focusColors";
 import { useCanvasStore } from "../store/useCanvasStore";
 import { fetchExportContext } from "../api/client";
 
 export function AgentConnectModal() {
-  const { agentModalOpen, setAgentModalOpen } = useCanvasStore();
+  const { document, agentModalOpen, setAgentModalOpen } = useCanvasStore();
   const [tab, setTab] = useState<"mcp" | "context">("mcp");
+  const [selectedSessionRef, setSelectedSessionRef] = useState<string>("");
+  const [agentNameDraft, setAgentNameDraft] = useState<string>("");
   const [markdown, setMarkdown] = useState<string>("");
   const [dataDir, setDataDir] = useState<string>("");
   const [loadingContext, setLoadingContext] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const sessions = document?.focusSessions ?? [];
+  const chosenSession =
+    sessions.find((s) => s.id === selectedSessionRef || s.name === selectedSessionRef) ?? null;
+
   useEffect(() => {
     if (!agentModalOpen) return;
     setLoadingContext(true);
-    fetchExportContext()
+    fetchExportContext(chosenSession?.name)
       .then((res) => {
         setMarkdown(res.markdown);
         setDataDir(res.dataDir);
@@ -23,17 +30,31 @@ export function AgentConnectModal() {
         setMarkdown("Failed to load canvas context.");
       })
       .finally(() => setLoadingContext(false));
-  }, [agentModalOpen]);
+  }, [agentModalOpen, chosenSession?.name]);
+
+  useEffect(() => {
+    if (chosenSession?.assignedAgent) {
+      setAgentNameDraft(chosenSession.assignedAgent);
+    }
+  }, [chosenSession?.id, chosenSession?.assignedAgent]);
 
   if (!agentModalOpen) return null;
 
   const projectRoot = dataDir ? dataDir.replace(/\/data$/, "") : "<path-to-canvas-repo>";
-  const httpEndpoint = `${window.location.protocol}//${window.location.hostname}:4310/mcp`;
+  const query = new URLSearchParams();
+  if (chosenSession) query.set("focus", chosenSession.name);
+  if (agentNameDraft.trim()) query.set("agent", agentNameDraft.trim());
+  const qs = query.toString();
+  const httpEndpoint = `${window.location.protocol}//${window.location.hostname}:4310/mcp${qs ? `?${qs}` : ""}`;
+
+  const serverKey = chosenSession
+    ? `design-canvas-${chosenSession.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
+    : "design-canvas";
 
   const httpConfigSnippet = JSON.stringify(
     {
       mcpServers: {
-        "design-canvas": {
+        [serverKey]: {
           url: httpEndpoint,
         },
       },
@@ -42,12 +63,17 @@ export function AgentConnectModal() {
     2,
   );
 
+  const stdioEnv: Record<string, string> = {};
+  if (chosenSession) stdioEnv.CANVAS_FOCUS = chosenSession.name;
+  if (agentNameDraft.trim()) stdioEnv.CANVAS_AGENT = agentNameDraft.trim();
+
   const stdioConfigSnippet = JSON.stringify(
     {
       mcpServers: {
-        "design-canvas": {
+        [serverKey]: {
           command: "pnpm",
           args: ["--dir", projectRoot, "mcp"],
+          ...(Object.keys(stdioEnv).length > 0 ? { env: stdioEnv } : {}),
         },
       },
     },
@@ -72,7 +98,7 @@ export function AgentConnectModal() {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl"
+        className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl"
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
@@ -81,9 +107,9 @@ export function AgentConnectModal() {
               <Bot className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Connect an AI Agent</h2>
+              <h2 className="text-base font-semibold text-slate-900">Connect AI Agents</h2>
               <p className="text-xs text-slate-500">
-                Let your agent inspect pin-annotated images, reply to threads, and edit live
+                Connect shared or focus-sandboxed agents with live sync &amp; full version history
               </p>
             </div>
           </div>
@@ -122,6 +148,64 @@ export function AgentConnectModal() {
             <FileText className="h-3.5 w-3.5 text-indigo-600" />
             Copy Markdown Context
           </button>
+        </div>
+
+        {/* Scope Selector (shared across both tabs) */}
+        <div className="border-b border-slate-100 bg-white px-6 py-3">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div>
+              <label className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Focus Session Scope
+              </label>
+              <select
+                value={selectedSessionRef}
+                onChange={(e) => setSelectedSessionRef(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-1.5 text-xs font-medium text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
+              >
+                <option value="">Unscoped (Shared Canvas Access)</option>
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.restrictionMode}
+                    {s.exclusiveWriteLock ? " · 🔒 locked" : ""})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Agent Name (Attribution)
+              </label>
+              <input
+                value={agentNameDraft}
+                onChange={(e) => setAgentNameDraft(e.target.value)}
+                placeholder="e.g. claude-hero, codex-pricing"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {chosenSession && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px] text-slate-700">
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${FOCUS_COLOR_THEMES[chosenSession.color].pill}`}
+              >
+                {chosenSession.name}
+              </span>
+              <span className="inline-flex items-center gap-1 font-medium text-slate-600">
+                <Shield className="h-3 w-3 text-indigo-600" />
+                Sandbox: <strong className="text-slate-900">{chosenSession.restrictionMode}</strong>
+              </span>
+              {chosenSession.exclusiveWriteLock && (
+                <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                  <Lock className="h-3 w-3" />
+                  Exclusive Write-Lock
+                </span>
+              )}
+              <span className="text-slate-500">
+                ({chosenSession.groupIds.length + chosenSession.nodeIds.length} targets)
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Body */}
@@ -180,13 +264,24 @@ export function AgentConnectModal() {
                 </pre>
               </div>
 
-              <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-4 text-xs leading-relaxed text-emerald-900">
+              <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-4 text-xs leading-relaxed text-emerald-900 space-y-1.5">
                 <p className="font-semibold">Available MCP Tools</p>
-                <p className="mt-1 text-emerald-800">
-                  <code>get_canvas</code>, <code>inspect_node</code> (returns pin-annotated images &amp; live Chrome screenshots of web previews),{" "}
-                  <code>list_comments</code>, <code>create_comment</code>, <code>reply_to_comment</code>,{" "}
-                  <code>set_comment_status</code>, <code>add_note</code>, <code>add_image_from_path</code>,{" "}
-                  <code>add_web_preview</code>, <code>update_web_preview</code>, and <code>update_node</code>.
+                <p className="text-emerald-800">
+                  <strong>Canvas &amp; Visuals:</strong> <code>get_canvas</code>, <code>inspect_node</code>,{" "}
+                  <code>inspect_group</code>, <code>add_note</code>, <code>add_image_from_path</code>,{" "}
+                  <code>add_video_from_path</code>, <code>add_web_preview</code>, <code>update_web_preview</code>,{" "}
+                  <code>update_node</code>, <code>delete_node</code>, <code>create_group</code>,{" "}
+                  <code>update_group</code>, <code>delete_group</code>, <code>list_comments</code>,{" "}
+                  <code>create_comment</code>, <code>reply_to_comment</code>, <code>set_comment_status</code>.
+                </p>
+                <p className="text-emerald-800">
+                  <strong>Multi-Agent Focus:</strong> <code>list_focus_sessions</code>, <code>get_focus</code>,{" "}
+                  <code>create_focus_session</code>, <code>set_focus</code>, <code>claim_focus_session</code>,{" "}
+                  <code>delete_focus_session</code>.
+                </p>
+                <p className="text-emerald-800">
+                  <strong>Version History:</strong> <code>list_history</code>, <code>get_version</code>,{" "}
+                  <code>compare_versions</code>, <code>create_checkpoint</code>, <code>revert_version</code> (full or surgical).
                 </p>
               </div>
             </>
@@ -194,7 +289,9 @@ export function AgentConnectModal() {
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <p className="text-xs text-slate-500">
-                  Paste this structured design brief into any AI chat if MCP isn&apos;t connected yet.
+                  {chosenSession
+                    ? `Structured brief focused on "${chosenSession.name}".`
+                    : "Paste this structured design brief into any AI chat if MCP isn't connected yet."}
                 </p>
                 <button
                   type="button"
@@ -204,7 +301,7 @@ export function AgentConnectModal() {
                 >
                   {copiedKey === "md" ? (
                     <>
-                      <Check className="h-3.5 w-3.5" /> Copied!
+                      <Check className="h-3.5 w-3.5 text-emerald-300" /> Copied!
                     </>
                   ) : (
                     <>

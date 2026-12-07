@@ -3,21 +3,31 @@ import type {
   CanvasFocus,
   CanvasGroup,
   CanvasNode,
+  CanvasVersionDetail,
+  CanvasVersionSummary,
   CommentAnchor,
   CommentThread,
   CommentThreadStatus,
+  EntityConflictSummary,
+  FocusSession,
   GroupColor,
   ImageNode,
   NoteColor,
   NoteNode,
+  VersionCompareResult,
   VideoNode,
   ViewportPreset,
   WebPreviewNode,
   WebPreviewSource,
 } from "../../shared/types";
 import type {
+  CreateCheckpointInput,
+  CreateFocusSessionInput,
+  RevertVersionInput,
   SetFocusInput,
   ToggleFocusInput,
+  ToggleFocusSessionInput,
+  UpdateFocusSessionInput,
   UpdateGroupInput,
   UpdateNodeInput,
 } from "../../shared/schemas";
@@ -33,6 +43,20 @@ async function safeFetch(url: string, init?: RequestInit): Promise<Response> {
   }
 }
 
+async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
+  const text = await res.text();
+  if (!text) return fallback;
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown };
+    if (typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error;
+    }
+  } catch {
+    // Plain text response
+  }
+  return text;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await safeFetch(url, {
     ...init,
@@ -42,8 +66,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    throw new Error(await parseErrorMessage(res, `HTTP ${res.status}`));
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -79,8 +102,7 @@ export async function uploadMediaFile(params: {
     body: formData,
   });
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `Upload failed (${res.status})`);
+    throw new Error(await parseErrorMessage(res, `Upload failed (${res.status})`));
   }
   return (await res.json()) as ImageNode | VideoNode;
 }
@@ -203,6 +225,45 @@ export function removeGroup(groupId: string, deleteMembers = false): Promise<voi
   );
 }
 
+// ==================== Named Focus Sessions ====================
+
+export function fetchFocusSessions(): Promise<{
+  focusSessions: FocusSession[];
+  activeFocusSessionId: string | null;
+}> {
+  return requestJson("/api/focus-sessions");
+}
+
+export function createFocusSession(input: CreateFocusSessionInput): Promise<FocusSession> {
+  return requestJson<FocusSession>("/api/focus-sessions", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateFocusSession(ref: string, patch: UpdateFocusSessionInput): Promise<FocusSession> {
+  return requestJson<FocusSession>(`/api/focus-sessions/${encodeURIComponent(ref)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function toggleFocusSessionItems(
+  ref: string,
+  input: ToggleFocusSessionInput,
+): Promise<FocusSession> {
+  return requestJson<FocusSession>(`/api/focus-sessions/${encodeURIComponent(ref)}/toggle`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteFocusSession(ref: string): Promise<void> {
+  return requestJson<void>(`/api/focus-sessions/${encodeURIComponent(ref)}`, {
+    method: "DELETE",
+  });
+}
+
 export function setFocus(input: SetFocusInput): Promise<CanvasFocus> {
   return requestJson<CanvasFocus>("/api/focus", {
     method: "PUT",
@@ -217,11 +278,14 @@ export function toggleFocus(input: ToggleFocusInput): Promise<CanvasFocus> {
   });
 }
 
-export function clearFocus(): Promise<CanvasFocus> {
-  return requestJson<CanvasFocus>("/api/focus", {
+export function clearFocus(sessionRef?: string): Promise<CanvasFocus> {
+  const qs = sessionRef ? `?session=${encodeURIComponent(sessionRef)}` : "";
+  return requestJson<CanvasFocus>(`/api/focus${qs}`, {
     method: "DELETE",
   });
 }
+
+// ==================== Comment Threads ====================
 
 export function createThread(params: {
   anchor: CommentAnchor;
@@ -262,10 +326,74 @@ export function removeThread(threadId: string): Promise<void> {
   });
 }
 
-export function fetchExportContext(): Promise<{
+// ==================== Version History ====================
+
+export function fetchHistory(params?: {
+  limit?: number;
+  offset?: number;
+  actor?: string;
+  role?: "human" | "agent";
+  focusSessionId?: string;
+  entityId?: string;
+  checkpointsOnly?: boolean;
+}): Promise<{
+  entries: CanvasVersionSummary[];
+  total: number;
+  conflicts: EntityConflictSummary[];
+  currentVersion: number;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  if (params?.actor) qs.set("actor", params.actor);
+  if (params?.role) qs.set("role", params.role);
+  if (params?.focusSessionId) qs.set("focusSessionId", params.focusSessionId);
+  if (params?.entityId) qs.set("entityId", params.entityId);
+  if (params?.checkpointsOnly) qs.set("checkpointsOnly", "true");
+  const query = qs.toString();
+  return requestJson(`/api/history${query ? `?${query}` : ""}`);
+}
+
+export function fetchVersionDetail(
+  version: number,
+  includeSnapshot = false,
+): Promise<CanvasVersionDetail> {
+  const qs = includeSnapshot ? "?includeSnapshot=true" : "";
+  return requestJson<CanvasVersionDetail>(`/api/history/${version}${qs}`);
+}
+
+export function compareVersions(fromVersion: number, toVersion: number): Promise<VersionCompareResult> {
+  return requestJson<VersionCompareResult>(
+    `/api/history/compare?from=${encodeURIComponent(String(fromVersion))}&to=${encodeURIComponent(String(toVersion))}`,
+  );
+}
+
+export function createCheckpoint(input: CreateCheckpointInput): Promise<CanvasVersionSummary> {
+  return requestJson<CanvasVersionSummary>("/api/history/checkpoints", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function revertVersion(
+  version: number,
+  input: RevertVersionInput,
+): Promise<{
+  version: CanvasVersionSummary;
+  document: CanvasDocument;
+  affectedWebPreviewIds: string[];
+}> {
+  return requestJson(`/api/history/${version}/revert`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function fetchExportContext(focusSession?: string): Promise<{
   markdown: string;
   document: CanvasDocument;
   dataDir: string;
 }> {
-  return requestJson("/api/export/context");
+  const qs = focusSession ? `?focus=${encodeURIComponent(focusSession)}` : "";
+  return requestJson(`/api/export/context${qs}`);
 }
