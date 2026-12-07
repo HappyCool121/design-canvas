@@ -10,6 +10,7 @@ import type {
   ImageNode,
   NoteColor,
   NoteNode,
+  VideoNode,
   ViewportPreset,
   WebPreviewNode,
   WebPreviewSource,
@@ -59,13 +60,13 @@ export function renameCanvas(name: string): Promise<CanvasDocument> {
   });
 }
 
-export async function uploadImageFile(params: {
+export async function uploadMediaFile(params: {
   file: File;
   x?: number;
   y?: number;
   title?: string;
   description?: string;
-}): Promise<ImageNode> {
+}): Promise<ImageNode | VideoNode> {
   const formData = new FormData();
   formData.append("file", params.file);
   if (params.x !== undefined) formData.append("x", String(Math.round(params.x)));
@@ -81,8 +82,10 @@ export async function uploadImageFile(params: {
     const text = await res.text();
     throw new Error(text || `Upload failed (${res.status})`);
   }
-  return (await res.json()) as ImageNode;
+  return (await res.json()) as ImageNode | VideoNode;
 }
+
+export const uploadImageFile = uploadMediaFile;
 
 export function createNoteNode(params: {
   title?: string;

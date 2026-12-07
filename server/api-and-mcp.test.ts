@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -316,5 +317,117 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
     };
     expect(updatedFocus.nodeIds).toEqual([imageNode.id]);
     expect(updatedFocus.note).toBe("Check spacing here");
+
+    // 10. Native Video Upload, HTTP Range streaming, timestamped pin, annotated frame, and MCP inspect/add_video_from_path
+    const sampleMp4Path = path.join(dataDir, "sample-motion.mp4");
+    let hasFfmpeg = false;
+    try {
+      execFileSync(
+        "ffmpeg",
+        [
+          "-y",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=0x4f46e5:s=320x180:d=1.2",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          sampleMp4Path,
+        ],
+        { timeout: 10000 },
+      );
+      hasFfmpeg = true;
+    } catch {
+      fs.writeFileSync(sampleMp4Path, Buffer.from("fake-mp4-video-content"));
+    }
+
+    const videoForm = new FormData();
+    videoForm.append(
+      "file",
+      new Blob([new Uint8Array(fs.readFileSync(sampleMp4Path))], { type: "video/mp4" }),
+      "motion-ref.mp4",
+    );
+    videoForm.append("title", "Motion Ref Clip");
+    videoForm.append("description", "Copy the easing curve from this clip");
+
+    const videoUploadRes = await fetch(`${baseUrl}/api/assets/upload`, {
+      method: "POST",
+      body: videoForm,
+    });
+    expect(videoUploadRes.status).toBe(201);
+    const videoNode = (await videoUploadRes.json()) as {
+      id: string;
+      type: string;
+      assetUrl: string;
+      posterUrl: string | null;
+      naturalWidth: number;
+      naturalHeight: number;
+    };
+    expect(videoNode.type).toBe("video");
+    expect(videoNode.assetUrl).toMatch(/^\/assets\/.*\.mp4$/);
+
+    // Verify HTTP Range requests work for native HTML5 <video> seeking
+    const rangeRes = await fetch(`${baseUrl}${videoNode.assetUrl}`, {
+      headers: { Range: "bytes=0-15" },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("accept-ranges")).toBe("bytes");
+
+    // Drop a timestamped pin on the video
+    const videoPinRes = await fetch(`${baseUrl}/api/threads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        anchor: { kind: "node-point", nodeId: videoNode.id, nx: 0.6, ny: 0.4, timestamp: 0.5 },
+        body: "Match this button glow timing",
+        author: "human",
+      }),
+    });
+    expect(videoPinRes.status).toBe(201);
+
+    // MCP inspect_node on video returns text + annotated PNG frame (when ffmpeg available)
+    const inspectVideoResp = await callMcp(
+      baseUrl,
+      "tools/call",
+      { name: "inspect_node", arguments: { nodeId: videoNode.id, includePins: true, timestamp: 0.5 } },
+      13,
+    );
+    const videoParts = inspectVideoResp.result.content as {
+      type: string;
+      text?: string;
+      mimeType?: string;
+    }[];
+    expect(videoParts[0].text).toContain("Match this button glow timing");
+    expect(videoParts[0].text).toContain("@ 0:00 (0.50s)");
+    if (hasFfmpeg) {
+      expect(videoParts.some((p) => p.type === "image" && p.mimeType === "image/png")).toBe(true);
+      const annotatedVideoRes = await fetch(`${baseUrl}/api/nodes/${videoNode.id}/annotated?t=0.5`);
+      expect(annotatedVideoRes.status).toBe(200);
+      expect(annotatedVideoRes.headers.get("content-type")).toBe("image/png");
+    }
+
+    // MCP add_video_from_path works cleanly
+    const addVideoMcpResp = await callMcp(
+      baseUrl,
+      "tools/call",
+      {
+        name: "add_video_from_path",
+        arguments: { filePath: sampleMp4Path, title: "Agent Placed Video", loop: false },
+      },
+      14,
+    );
+    const agentVideo = JSON.parse(addVideoMcpResp.result.content[0].text) as {
+      id: string;
+      type: string;
+      title: string;
+      loop: boolean;
+    };
+    expect(agentVideo.type).toBe("video");
+    expect(agentVideo.title).toBe("Agent Placed Video");
+    expect(agentVideo.loop).toBe(false);
   }, 35_000);
 });

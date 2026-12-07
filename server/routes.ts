@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import express, { type Router } from "express";
 import multer from "multer";
 import {
@@ -7,6 +9,7 @@ import {
   createMessageSchema,
   createNoteNodeSchema,
   createThreadSchema,
+  createVideoFromPathSchema,
   createWebPreviewNodeSchema,
   renameCanvasSchema,
   setFocusSchema,
@@ -18,10 +21,11 @@ import {
 import type { CanvasStore } from "./store.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
+import { extractVideoFrameBuffer, isVideoMimeOrExt } from "./video-meta.js";
 
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  dest: os.tmpdir(),
+  limits: { fileSize: 250 * 1024 * 1024 },
 });
 
 function parseOptionalNumber(value: unknown): number | undefined {
@@ -57,14 +61,16 @@ export function createApiRouter(
   });
 
   router.post("/assets/upload", upload.single("file"), async (req, res) => {
+    const tempPath = req.file?.path;
     try {
-      if (!req.file) {
+      if (!req.file || !tempPath) {
         res.status(400).json({ error: "Missing uploaded file under field 'file'" });
         return;
       }
-      const node = await store.addImageNodeFromBuffer({
-        buffer: req.file.buffer,
-        filename: req.file.originalname || "pasted-image.png",
+
+      const isVideo = isVideoMimeOrExt(req.file.mimetype, req.file.originalname);
+      const commonParams = {
+        filename: req.file.originalname || (isVideo ? "uploaded-video.mp4" : "pasted-image.png"),
         mimeType: req.file.mimetype,
         title: typeof req.body?.title === "string" && req.body.title.trim() ? req.body.title : undefined,
         description: typeof req.body?.description === "string" ? req.body.description : "",
@@ -72,11 +78,37 @@ export function createApiRouter(
         y: parseOptionalNumber(req.body?.y),
         width: parseOptionalNumber(req.body?.width),
         height: parseOptionalNumber(req.body?.height),
-        createdBy: req.body?.createdBy === "agent" ? "agent" : "human",
+        createdBy: (req.body?.createdBy === "agent" ? "agent" : "human") as "agent" | "human",
+      };
+
+      if (isVideo) {
+        const node = await store.addVideoNodeFromFile({
+          sourceFilePath: tempPath,
+          ...commonParams,
+          naturalWidth: parseOptionalNumber(req.body?.naturalWidth),
+          naturalHeight: parseOptionalNumber(req.body?.naturalHeight),
+          duration: parseOptionalNumber(req.body?.duration),
+        });
+        res.status(201).json(node);
+        return;
+      }
+
+      const buffer = fs.readFileSync(tempPath);
+      const node = await store.addImageNodeFromBuffer({
+        buffer,
+        ...commonParams,
       });
       res.status(201).json(node);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "Upload failed" });
+    } finally {
+      if (tempPath && fs.existsSync(tempPath)) {
+        try {
+          fs.unlinkSync(tempPath);
+        } catch {
+          // Ignore temp cleanup error
+        }
+      }
     }
   });
 
@@ -91,6 +123,20 @@ export function createApiRouter(
         const node = await store.addImageNodeFromPath(parsed.data);
         if (parsed.data.createdBy === "agent") {
           store.emitAgentActivity("node:added", `Added image "${node.title}"`, { nodeId: node.id });
+        }
+        res.status(201).json(node);
+        return;
+      }
+
+      if (req.body?.type === "video-from-path") {
+        const parsed = createVideoFromPathSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.flatten() });
+          return;
+        }
+        const node = await store.addVideoNodeFromPath(parsed.data);
+        if (parsed.data.createdBy === "agent") {
+          store.emitAgentActivity("node:added", `Added video "${node.title}"`, { nodeId: node.id });
         }
         res.status(201).json(node);
         return;
@@ -203,8 +249,8 @@ export function createApiRouter(
 
   router.get("/nodes/:id/annotated", async (req, res) => {
     const node = store.getNode(req.params.id);
-    if (!node || (node.type !== "image" && node.type !== "web-preview")) {
-      res.status(404).json({ error: "Image or web-preview node not found" });
+    if (!node || (node.type !== "image" && node.type !== "video" && node.type !== "web-preview")) {
+      res.status(404).json({ error: "Image, video, or web-preview node not found" });
       return;
     }
     try {
@@ -213,6 +259,39 @@ export function createApiRouter(
         const result = await renderAnnotatedImage({
           diskPath: store.getAssetDiskPath(node),
           node,
+          threads: store.getThreadsForNode(node.id),
+          includePins,
+        });
+        res.setHeader("Content-Type", result.mimeType);
+        res.setHeader("Cache-Control", "no-store");
+        res.send(result.buffer);
+        return;
+      }
+
+      if (node.type === "video") {
+        const requestedTs = parseOptionalNumber(req.query.t);
+        let frameBuffer: Buffer | null = null;
+        if (requestedTs !== undefined && requestedTs >= 0) {
+          frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), requestedTs);
+        }
+        if (!frameBuffer) {
+          const posterPath = store.getPosterDiskPath(node);
+          if (posterPath && fs.existsSync(posterPath)) {
+            frameBuffer = fs.readFileSync(posterPath);
+          } else {
+            frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), 0);
+          }
+        }
+        if (!frameBuffer) {
+          res.status(404).json({ error: "Video frame preview unavailable (ffmpeg not found or unreadable video)" });
+          return;
+        }
+        const result = await renderAnnotatedBuffer({
+          rawBuffer: frameBuffer,
+          nodeId: node.id,
+          fallbackWidth: node.naturalWidth,
+          fallbackHeight: node.naturalHeight,
+          fallbackMimeType: "image/png",
           threads: store.getThreadsForNode(node.id),
           includePins,
         });

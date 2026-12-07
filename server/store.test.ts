@@ -1,9 +1,37 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import { CanvasStore } from "./store.js";
+
+function createTinyMp4Buffer(dir: string): { buffer: Buffer; hasFfmpeg: boolean } {
+  const outPath = path.join(dir, "sample.mp4");
+  try {
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=indigo:s=320x180:d=1.5",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        outPath,
+      ],
+      { timeout: 10000 },
+    );
+    return { buffer: fs.readFileSync(outPath), hasFfmpeg: true };
+  } catch {
+    return { buffer: Buffer.from("fake-mp4-bytes"), hasFfmpeg: false };
+  }
+}
 
 const tempDirs: string[] = [];
 
@@ -203,5 +231,57 @@ describe("CanvasStore", () => {
     // Deleting a focused node prunes it from focus
     expect(store.deleteNode(n1.id)).toBe(true);
     expect(store.getFocus().nodeIds).toEqual([]);
+  });
+
+  it("persists video nodes with probed metadata, poster frames, timestamped pins, and cleans up assets on delete", async () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+    const { buffer, hasFfmpeg } = createTinyMp4Buffer(dir);
+
+    const video = await store.addVideoNodeFromBuffer({
+      buffer,
+      filename: "spring-demo.mp4",
+      mimeType: "video/mp4",
+      title: "Spring Animation Ref",
+      description: "Match this card entrance easing",
+    });
+
+    expect(video.type).toBe("video");
+    expect(video.mimeType).toBe("video/mp4");
+    expect(video.loop).toBe(true);
+    expect(video.muted).toBe(true);
+    const videoDiskPath = store.getAssetDiskPath(video);
+    expect(fs.existsSync(videoDiskPath)).toBe(true);
+
+    if (hasFfmpeg) {
+      expect(video.naturalWidth).toBe(320);
+      expect(video.naturalHeight).toBe(180);
+      expect(video.duration).toBeGreaterThan(1);
+      expect(video.posterUrl).toMatch(/^\/assets\/.*-poster\.png$/);
+      const posterPath = store.getPosterDiskPath(video);
+      expect(posterPath && fs.existsSync(posterPath)).toBe(true);
+    }
+
+    store.createThread({
+      anchor: { kind: "node-point", nodeId: video.id, nx: 0.5, ny: 0.5, timestamp: 1.25 },
+      body: "Pause right when the badge bounces",
+      author: "human",
+    });
+
+    const updated = store.updateNode(video.id, { loop: false, muted: false });
+    expect(updated?.type === "video" && updated.loop).toBe(false);
+    expect(updated?.type === "video" && updated.muted).toBe(false);
+
+    const md = store.buildAgentMarkdownContext();
+    expect(md).toContain("[VIDEO] Spring Animation Ref");
+    expect(md).toContain("Match this card entrance easing");
+    expect(md).toContain("@ 0:01 (1.25s)");
+
+    const posterPath = store.getPosterDiskPath(video);
+    expect(store.deleteNode(video.id)).toBe(true);
+    expect(fs.existsSync(videoDiskPath)).toBe(false);
+    if (posterPath) {
+      expect(fs.existsSync(posterPath)).toBe(false);
+    }
   });
 });

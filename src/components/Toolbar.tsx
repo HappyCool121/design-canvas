@@ -1,4 +1,5 @@
 import {
+  Film,
   FolderPlus,
   Globe,
   Hand,
@@ -12,6 +13,7 @@ import { useCanvasStore, type CanvasTool } from "../store/useCanvasStore";
 
 interface ToolbarProps {
   onRequestFileUpload: () => void;
+  onRequestVideoUpload: () => void;
   containerRef: React.RefObject<HTMLDivElement | null>;
 }
 
@@ -22,7 +24,11 @@ const TOOL_ITEMS: { id: CanvasTool; label: string; shortcut: string; icon: typeo
   { id: "note", label: "Add Note", shortcut: "N", icon: StickyNote },
 ];
 
-export function Toolbar({ onRequestFileUpload, containerRef }: ToolbarProps) {
+export function Toolbar({
+  onRequestFileUpload,
+  onRequestVideoUpload,
+  containerRef,
+}: ToolbarProps) {
   const {
     tool,
     selectedNodeIds,
@@ -104,6 +110,16 @@ export function Toolbar({ onRequestFileUpload, containerRef }: ToolbarProps) {
         >
           <ImagePlus className="h-4 w-4 text-indigo-600" />
           <span>Image</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onRequestVideoUpload}
+          title="Upload Video — MP4, WebM, MOV (or drag & drop anywhere)"
+          className="flex items-center gap-1.5 rounded-xl bg-slate-100 px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors cursor-pointer"
+        >
+          <Film className="h-4 w-4 text-rose-600" />
+          <span>Video</span>
         </button>
 
         <button

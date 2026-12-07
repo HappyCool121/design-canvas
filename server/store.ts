@@ -19,6 +19,7 @@ import {
   type ImageNode,
   type NoteColor,
   type NoteNode,
+  type VideoNode,
   type ViewportPreset,
   type WebPreviewNode,
   type WebPreviewRenderMode,
@@ -31,6 +32,12 @@ import type {
   UpdateGroupInput,
   UpdateNodeInput,
 } from "../shared/schemas.js";
+import {
+  extractVideoPoster,
+  formatVideoTimestamp,
+  probeVideoMetadata,
+  resolveVideoMimeAndExt,
+} from "./video-meta.js";
 
 const MIME_TO_EXT: Record<string, string> = {
   "image/png": ".png",
@@ -222,9 +229,38 @@ export class CanvasStore {
     return found ? structuredClone(found) : undefined;
   }
 
-  public getAssetDiskPath(node: ImageNode): string {
+  public getAssetDiskPath(node: ImageNode | VideoNode): string {
     const fileName = path.basename(node.assetUrl);
     return path.join(this.assetsDir, fileName);
+  }
+
+  public getPosterDiskPath(node: VideoNode): string | null {
+    if (!node.posterUrl) return null;
+    const fileName = path.basename(node.posterUrl);
+    return path.join(this.assetsDir, fileName);
+  }
+
+  private cleanupNodeAssets(node: CanvasNode): void {
+    if (node.type === "image" || node.type === "video") {
+      const diskPath = this.getAssetDiskPath(node);
+      if (fs.existsSync(diskPath)) {
+        try {
+          fs.unlinkSync(diskPath);
+        } catch {
+          // Ignore best-effort asset cleanup error
+        }
+      }
+    }
+    if (node.type === "video") {
+      const posterPath = this.getPosterDiskPath(node);
+      if (posterPath && fs.existsSync(posterPath)) {
+        try {
+          fs.unlinkSync(posterPath);
+        } catch {
+          // Ignore best-effort poster cleanup error
+        }
+      }
+    }
   }
 
   private nextGroupZIndex(): number {
@@ -247,7 +283,7 @@ export class CanvasStore {
     let maxY = -Infinity;
 
     for (const n of members) {
-      const headerAllowance = n.type === "web-preview" ? 72 : 34;
+      const headerAllowance = n.type === "web-preview" ? 72 : n.type === "video" ? 76 : 34;
       const footerAllowance = 36;
       minX = Math.min(minX, n.x);
       minY = Math.min(minY, n.y);
@@ -382,6 +418,203 @@ export class CanvasStore {
       y: params.y,
       width: params.width,
       height: params.height,
+      groupId: params.groupId,
+      createdBy: params.createdBy ?? "agent",
+    });
+  }
+
+  public async addVideoNodeFromFile(params: {
+    sourceFilePath: string;
+    filename: string;
+    mimeType?: string;
+    title?: string;
+    description?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    duration?: number;
+    loop?: boolean;
+    muted?: boolean;
+    groupId?: string | null;
+    createdBy?: AuthorRole;
+  }): Promise<VideoNode> {
+    const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename);
+    const assetId = nanoid(12);
+    const storedFileName = `${assetId}${ext}`;
+    const fullPath = path.join(this.assetsDir, storedFileName);
+
+    fs.copyFileSync(params.sourceFilePath, fullPath);
+    return this.finalizeVideoNode({
+      assetId,
+      storedFileName,
+      fullPath,
+      filename: params.filename,
+      mimeType,
+      title: params.title,
+      description: params.description,
+      x: params.x,
+      y: params.y,
+      width: params.width,
+      height: params.height,
+      naturalWidth: params.naturalWidth,
+      naturalHeight: params.naturalHeight,
+      duration: params.duration,
+      loop: params.loop,
+      muted: params.muted,
+      groupId: params.groupId,
+      createdBy: params.createdBy,
+    });
+  }
+
+  public async addVideoNodeFromBuffer(params: {
+    buffer: Buffer;
+    filename: string;
+    mimeType?: string;
+    title?: string;
+    description?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    duration?: number;
+    loop?: boolean;
+    muted?: boolean;
+    groupId?: string | null;
+    createdBy?: AuthorRole;
+  }): Promise<VideoNode> {
+    const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename);
+    const assetId = nanoid(12);
+    const storedFileName = `${assetId}${ext}`;
+    const fullPath = path.join(this.assetsDir, storedFileName);
+
+    fs.writeFileSync(fullPath, params.buffer);
+    return this.finalizeVideoNode({
+      assetId,
+      storedFileName,
+      fullPath,
+      filename: params.filename,
+      mimeType,
+      title: params.title,
+      description: params.description,
+      x: params.x,
+      y: params.y,
+      width: params.width,
+      height: params.height,
+      naturalWidth: params.naturalWidth,
+      naturalHeight: params.naturalHeight,
+      duration: params.duration,
+      loop: params.loop,
+      muted: params.muted,
+      groupId: params.groupId,
+      createdBy: params.createdBy,
+    });
+  }
+
+  private async finalizeVideoNode(params: {
+    assetId: string;
+    storedFileName: string;
+    fullPath: string;
+    filename: string;
+    mimeType: string;
+    title?: string;
+    description?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    duration?: number;
+    loop?: boolean;
+    muted?: boolean;
+    groupId?: string | null;
+    createdBy?: AuthorRole;
+  }): Promise<VideoNode> {
+    const probed = await probeVideoMetadata(params.fullPath);
+    const naturalWidth = probed.width ?? params.naturalWidth ?? 1280;
+    const naturalHeight = probed.height ?? params.naturalHeight ?? 720;
+    const duration = probed.duration ?? params.duration ?? 0;
+
+    const posterFileName = `${params.assetId}-poster.png`;
+    const posterPath = path.join(this.assetsDir, posterFileName);
+    const hasPoster = await extractVideoPoster(
+      params.fullPath,
+      posterPath,
+      duration > 1 ? Math.min(1, duration * 0.15) : 0,
+    );
+
+    const fitted = fitInitialCanvasSize(naturalWidth, naturalHeight);
+    const width = params.width ?? fitted.width;
+    const height = params.height ?? fitted.height;
+    const suggested = this.suggestPlacement(width);
+    const now = new Date().toISOString();
+    const baseName = path.basename(params.filename, path.extname(params.filename)) || "Video";
+
+    const node: VideoNode = {
+      id: nanoid(10),
+      type: "video",
+      title: params.title?.trim() || baseName,
+      description: params.description ?? "",
+      x: params.x ?? suggested.x,
+      y: params.y ?? suggested.y,
+      width,
+      height,
+      zIndex: this.nextZIndex(),
+      ...(params.groupId ? { groupId: params.groupId } : {}),
+      createdBy: params.createdBy ?? "human",
+      createdAt: now,
+      updatedAt: now,
+      assetId: params.assetId,
+      assetUrl: `/assets/${params.storedFileName}`,
+      filename: params.filename,
+      mimeType: params.mimeType,
+      naturalWidth,
+      naturalHeight,
+      duration,
+      posterUrl: hasPoster ? `/assets/${posterFileName}` : null,
+      loop: params.loop ?? true,
+      muted: params.muted ?? true,
+    };
+
+    this.doc.nodes.push(node);
+    this.commit();
+    return structuredClone(node);
+  }
+
+  public async addVideoNodeFromPath(params: {
+    filePath: string;
+    title?: string;
+    description?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    loop?: boolean;
+    muted?: boolean;
+    groupId?: string | null;
+    createdBy?: AuthorRole;
+  }): Promise<VideoNode> {
+    const resolved = path.resolve(params.filePath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Video file not found: ${resolved}`);
+    }
+    const filename = path.basename(resolved);
+    return this.addVideoNodeFromFile({
+      sourceFilePath: resolved,
+      filename,
+      title: params.title,
+      description: params.description,
+      x: params.x,
+      y: params.y,
+      width: params.width,
+      height: params.height,
+      loop: params.loop,
+      muted: params.muted,
       groupId: params.groupId,
       createdBy: params.createdBy ?? "agent",
     });
@@ -577,6 +810,14 @@ export class CanvasStore {
       if (patch.color !== undefined) node.color = patch.color;
     }
 
+    if (node.type === "video") {
+      if (patch.loop !== undefined) node.loop = patch.loop;
+      if (patch.muted !== undefined) node.muted = patch.muted;
+      if (patch.naturalWidth !== undefined) node.naturalWidth = patch.naturalWidth;
+      if (patch.naturalHeight !== undefined) node.naturalHeight = patch.naturalHeight;
+      if (patch.duration !== undefined) node.duration = patch.duration;
+    }
+
     if (node.type === "web-preview") {
       let shouldBump = Boolean(patch.bumpRevision);
       if (patch.source !== undefined) {
@@ -646,17 +887,8 @@ export class CanvasStore {
       this.doc.focus.updatedAt = new Date().toISOString();
     }
 
-    // Remove stored asset file if image node
-    if (removed.type === "image") {
-      const diskPath = this.getAssetDiskPath(removed);
-      if (fs.existsSync(diskPath)) {
-        try {
-          fs.unlinkSync(diskPath);
-        } catch {
-          // Ignore best-effort asset cleanup error
-        }
-      }
-    }
+    // Remove stored asset files if image or video node
+    this.cleanupNodeAssets(removed);
 
     this.commit();
     return true;
@@ -792,16 +1024,7 @@ export class CanvasStore {
           this.doc.threads = this.doc.threads.filter(
             (t) => !(t.anchor.kind === "node-point" && t.anchor.nodeId === memberId),
           );
-          if (removed.type === "image") {
-            const diskPath = this.getAssetDiskPath(removed);
-            if (fs.existsSync(diskPath)) {
-              try {
-                fs.unlinkSync(diskPath);
-              } catch {
-                // Ignore best-effort cleanup
-              }
-            }
-          }
+          this.cleanupNodeAssets(removed);
         }
       }
       this.doc.focus.nodeIds = this.doc.focus.nodeIds.filter((id) => !memberIds.includes(id));
@@ -994,6 +1217,13 @@ export class CanvasStore {
       lines.push(
         `- **Image File:** \`${diskPath}\` (${node.naturalWidth}x${node.naturalHeight}px, ${node.mimeType})`,
       );
+    } else if (node.type === "video") {
+      const diskPath = this.getAssetDiskPath(node);
+      const durationStr = node.duration > 0 ? `, ${formatVideoTimestamp(node.duration)}` : "";
+      lines.push(
+        `- **Video File:** \`${diskPath}\` (${node.naturalWidth}x${node.naturalHeight}px${durationStr}, ${node.mimeType})`,
+      );
+      lines.push(`- **Asset URL:** \`${node.assetUrl}\`${node.posterUrl ? ` | Poster: \`${node.posterUrl}\`` : ""}`);
     } else if (node.type === "note") {
       lines.push(`- **Note Content:**`);
       for (const contentLine of node.content.split("\n")) {
@@ -1017,10 +1247,13 @@ export class CanvasStore {
         const pctX = (thread.anchor.nx * 100).toFixed(1);
         const pctY = (thread.anchor.ny * 100).toFixed(1);
         let coordDetail = `at (${pctX}%, ${pctY}%)`;
-        if (node.type === "image") {
+        if (node.type === "image" || node.type === "video") {
           const pxX = Math.round(thread.anchor.nx * node.naturalWidth);
           const pxY = Math.round(thread.anchor.ny * node.naturalHeight);
           coordDetail += ` / pixel (${pxX}, ${pxY})`;
+          if (node.type === "video" && thread.anchor.timestamp !== undefined) {
+            coordDetail += ` @ ${formatVideoTimestamp(thread.anchor.timestamp)} (${thread.anchor.timestamp.toFixed(2)}s)`;
+          }
         } else if (node.type === "web-preview") {
           const pxX = Math.round(thread.anchor.nx * node.viewportWidth);
           const pxY = Math.round(thread.anchor.ny * node.viewportHeight);

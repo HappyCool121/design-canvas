@@ -7,6 +7,7 @@ import {
   Crosshair,
   ExternalLink,
   Eye,
+  Film,
   FolderOpen,
   FolderPlus,
   Globe,
@@ -19,12 +20,15 @@ import {
   MousePointerClick,
   PanelRightClose,
   RefreshCw,
+  Repeat,
   SlidersHorizontal,
   Snowflake,
   StickyNote,
   Trash2,
   Ungroup,
   Unlock,
+  Volume2,
+  VolumeX,
   X,
   Zap,
 } from "lucide-react";
@@ -34,6 +38,7 @@ import {
   type ViewportPreset,
   type WebPreviewRenderMode,
 } from "../../shared/types";
+import { formatMediaTime } from "../canvas/media";
 import { useCanvasStore, type RightPanelTab } from "../store/useCanvasStore";
 
 interface InspectorDrawerProps {
@@ -616,6 +621,8 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                     {selectedNode.type === "image" ? (
                       <ImageIcon className="h-3.5 w-3.5 text-indigo-600" />
+                    ) : selectedNode.type === "video" ? (
+                      <Film className="h-3.5 w-3.5 text-rose-600" />
                     ) : selectedNode.type === "web-preview" ? (
                       selectedNode.source.kind === "url" ? (
                         <Globe className="h-3.5 w-3.5 text-indigo-600" />
@@ -628,9 +635,11 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                     <span>
                       {selectedNode.type === "image"
                         ? "Image"
-                        : selectedNode.type === "web-preview"
-                          ? "Web Preview"
-                          : "Note"}
+                        : selectedNode.type === "video"
+                          ? "Video"
+                          : selectedNode.type === "web-preview"
+                            ? "Web Preview"
+                            : "Note"}
                     </span>
                   </div>
 
@@ -651,12 +660,14 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                       <span>{isSelectedNodeFocused ? "Focused" : "Focus"}</span>
                     </button>
 
-                    {(selectedNode.type === "image" || selectedNode.type === "web-preview") && (
+                    {(selectedNode.type === "image" ||
+                      selectedNode.type === "video" ||
+                      selectedNode.type === "web-preview") && (
                       <a
                         href={`/api/nodes/${selectedNode.id}/annotated`}
                         target="_blank"
                         rel="noreferrer"
-                        title="Preview the pin-annotated screenshot that the agent receives"
+                        title="Preview the pin-annotated frame that the agent receives"
                         className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 transition-colors"
                       >
                         <span>Agent View</span>
@@ -697,6 +708,88 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                         </option>
                       ))}
                     </select>
+                  </div>
+                )}
+
+                {/* Video Metadata & Playback Preferences */}
+                {selectedNode.type === "video" && (
+                  <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold uppercase tracking-wider text-slate-500">
+                        Video Info
+                      </span>
+                      <a
+                        href={selectedNode.assetUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline"
+                      >
+                        <span>Open file</span>
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </a>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                      <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                        <div className="text-[10px] text-slate-400">Resolution</div>
+                        <div className="font-semibold text-slate-700">
+                          {selectedNode.naturalWidth}×{selectedNode.naturalHeight}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                        <div className="text-[10px] text-slate-400">Duration</div>
+                        <div className="font-semibold text-slate-700">
+                          {selectedNode.duration > 0
+                            ? formatMediaTime(selectedNode.duration)
+                            : "—"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextMuted = !(selectedNode.muted ?? true);
+                          updateNodeLocal(selectedNode.id, { muted: nextMuted });
+                          void persistNodePatch(selectedNode.id, { muted: nextMuted });
+                        }}
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                          (selectedNode.muted ?? true)
+                            ? "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                            : "bg-indigo-600 text-white shadow-2xs"
+                        }`}
+                      >
+                        {(selectedNode.muted ?? true) ? (
+                          <>
+                            <VolumeX className="h-3.5 w-3.5" />
+                            <span>Muted</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="h-3.5 w-3.5" />
+                            <span>Sound On</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextLoop = !(selectedNode.loop ?? true);
+                          updateNodeLocal(selectedNode.id, { loop: nextLoop });
+                          void persistNodePatch(selectedNode.id, { loop: nextLoop });
+                        }}
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                          (selectedNode.loop ?? true)
+                            ? "bg-indigo-600 text-white shadow-2xs"
+                            : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                        }`}
+                      >
+                        <Repeat className="h-3 w-3" />
+                        <span>{(selectedNode.loop ?? true) ? "Loop On" : "Loop Off"}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -936,7 +1029,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                 </div>
                 <p className="mt-3 text-xs font-semibold text-slate-700">No item selected</p>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                  Click any image, note, website preview, or group on the canvas to edit its viewport, performance mode, and shared context.
+                  Click any image, video, note, website preview, or group on the canvas to edit its properties, playback, and shared context.
                 </p>
               </div>
             )}
@@ -979,7 +1072,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                     <kbd className="rounded bg-slate-100 px-1 py-0.5 font-semibold text-slate-600">
                       C
                     </kbd>{" "}
-                    and click any spot on an image or website preview to explain your design intent.
+                    and click any spot on an image, video, or website preview to explain your design intent.
                   </p>
                 </div>
               ) : (
@@ -1048,6 +1141,9 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                         {thread.anchor.kind === "node-point" && (
                           <span>
                             {Math.round(thread.anchor.nx * 100)}%, {Math.round(thread.anchor.ny * 100)}%
+                            {thread.anchor.timestamp !== undefined
+                              ? ` · @ ${formatMediaTime(thread.anchor.timestamp)}`
+                              : ""}
                           </span>
                         )}
                       </div>
@@ -1165,6 +1261,8 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                       >
                         {node.type === "image" ? (
                           <ImageIcon className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                        ) : node.type === "video" ? (
+                          <Film className="h-3.5 w-3.5 shrink-0 text-rose-600" />
                         ) : node.type === "web-preview" ? (
                           <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
                         ) : (

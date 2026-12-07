@@ -5,7 +5,7 @@ A local-first infinite canvas webapp where a human and an AI coding agent collab
 ## Features
 
 - **Infinite DOM-Based Canvas**: Smooth pan (`Space`+drag, wheel, or `H`), cursor-centered zoom (`Cmd/Ctrl`+scroll or pinch), top-right zoom controls & fit-to-content (`Shift+1`), collapsible right inspector drawer, and clean bottom interactive toolbar.
-- **Images, Notes & Expandable Context**: Drag-and-drop, upload (`I`), or clipboard paste (`Cmd/Ctrl+V`) reference images, or drop color-coded sticky notes (`N`). Attach an expandable **Context** brief (inline expand + pop-out modal editor) and drop numbered Figma-style spatial comment pins (`C`) directly on exact spots.
+- **Images, Videos, Notes & Expandable Context**: Drag-and-drop, upload (`I` / Video button), or clipboard paste (`Cmd/Ctrl+V`) reference images and videos (MP4, WebM, MOV, etc.), or drop color-coded sticky notes (`N`). Videos feature native playback, timeline scrubbing, loop/mute toggles, automatic poster frame extraction, and timestamped spatial comment pins (`C`) that seek directly to the commented frame.
 - **Live Website Previews (`W`)**:
   - Embed **live URLs** (e.g., `http://localhost:3000`) or **inline HTML/CSS/JS prototypes** served from `/previews/:id` (same-origin so prototypes can reference uploaded canvas images via `/assets/<filename>`).
   - Quick device presets (`Desktop 1440×900`, `Laptop 1280×800`, `Tablet 768×1024`, `Mobile 390×844`, `1:1 Responsive`, `Custom W×H`).

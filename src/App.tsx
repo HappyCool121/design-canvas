@@ -11,9 +11,10 @@ import { AddWebPreviewModal } from "./components/AddWebPreviewModal";
 import { ContextEditorModal } from "./components/ContextEditorModal";
 
 export function App() {
-  const { connect, uploadImage, errorMessage, clearError } = useCanvasStore();
+  const { connect, uploadMedia, errorMessage, clearError } = useCanvasStore();
   const canvasContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const videoInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     return connect();
@@ -21,6 +22,10 @@ export function App() {
 
   const handleRequestFileUpload = () => {
     fileInputRef.current?.click();
+  };
+
+  const handleRequestVideoUpload = () => {
+    videoInputRef.current?.click();
   };
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -36,7 +41,7 @@ export function App() {
     );
 
     for (let i = 0; i < files.length; i++) {
-      await uploadImage(files[i], {
+      await uploadMedia(files[i], {
         x: Math.round(center.x - 240 + i * 48),
         y: Math.round(center.y - 160 + i * 48),
       });
@@ -48,7 +53,16 @@ export function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,video/*,.mp4,.webm,.mov,.m4v,.ogv,.mkv"
+        multiple
+        onChange={handleFilesSelected}
+        className="hidden"
+      />
+
+      <input
+        ref={videoInputRef}
+        type="file"
+        accept="video/*,.mp4,.webm,.mov,.m4v,.ogv,.mkv"
         multiple
         onChange={handleFilesSelected}
         className="hidden"
@@ -59,11 +73,13 @@ export function App() {
       <InfiniteCanvas
         containerRef={canvasContainerRef}
         onRequestFileUpload={handleRequestFileUpload}
+        onRequestVideoUpload={handleRequestVideoUpload}
       />
 
       <Toolbar
         containerRef={canvasContainerRef}
         onRequestFileUpload={handleRequestFileUpload}
+        onRequestVideoUpload={handleRequestVideoUpload}
       />
 
       <InspectorDrawer containerRef={canvasContainerRef} />

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Bot, CheckCircle2, RotateCcw, Send, Trash2, User, X } from "lucide-react";
 import type { CanvasNode, CommentAnchor, CommentThread } from "../../shared/types";
+import { formatMediaTime } from "../canvas/media";
 
 interface CommentPopoverProps {
   screenX: number;
@@ -69,7 +70,8 @@ export function CommentPopover({
       return `Canvas (${Math.round(anchor.x)}, ${Math.round(anchor.y)})`;
     }
     const pct = `${Math.round(anchor.nx * 100)}%, ${Math.round(anchor.ny * 100)}%`;
-    return targetNode ? `${targetNode.title} · ${pct}` : pct;
+    const tsSuffix = anchor.timestamp !== undefined ? ` · @ ${formatMediaTime(anchor.timestamp)}` : "";
+    return targetNode ? `${targetNode.title} · ${pct}${tsSuffix}` : `${pct}${tsSuffix}`;
   })();
 
   const handleSubmit = async (e?: React.FormEvent) => {

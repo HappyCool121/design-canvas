@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { CanvasGroup, CanvasNode, CommentThread } from "../shared/types.js";
@@ -5,6 +6,7 @@ import { groupColorSchema, httpUrlSchema, viewportPresetSchema } from "../shared
 import type { CanvasStore } from "./store.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
+import { extractVideoFrameBuffer, formatVideoTimestamp } from "./video-meta.js";
 
 function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: CommentThread[]): string {
   const lines: string[] = [];
@@ -29,6 +31,14 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
     lines.push(`Image path: ${store.getAssetDiskPath(node)}`);
     lines.push(`Natural size: ${node.naturalWidth}x${node.naturalHeight}px (${node.mimeType})`);
     lines.push(`Canvas asset URL (usable in HTML prototypes): ${node.assetUrl}`);
+  } else if (node.type === "video") {
+    lines.push(`Video path: ${store.getAssetDiskPath(node)}`);
+    const durationPart = node.duration > 0 ? `, duration ${formatVideoTimestamp(node.duration)} (${node.duration}s)` : "";
+    lines.push(`Natural size: ${node.naturalWidth}x${node.naturalHeight}px${durationPart} (${node.mimeType})`);
+    lines.push(`Canvas asset URL (usable in HTML prototypes): ${node.assetUrl}`);
+    if (node.posterUrl) {
+      lines.push(`Poster frame URL: ${node.posterUrl}`);
+    }
   } else if (node.type === "note") {
     lines.push(`Note content:\n${node.content}`);
   } else if (node.type === "web-preview") {
@@ -54,10 +64,13 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
       const pctX = (thread.anchor.nx * 100).toFixed(1);
       const pctY = (thread.anchor.ny * 100).toFixed(1);
       let coord = `(${pctX}%, ${pctY}%)`;
-      if (node.type === "image") {
+      if (node.type === "image" || node.type === "video") {
         const pxX = Math.round(thread.anchor.nx * node.naturalWidth);
         const pxY = Math.round(thread.anchor.ny * node.naturalHeight);
         coord += ` / pixel (${pxX}, ${pxY})`;
+        if (node.type === "video" && thread.anchor.timestamp !== undefined) {
+          coord += ` @ ${formatVideoTimestamp(thread.anchor.timestamp)} (${thread.anchor.timestamp.toFixed(2)}s)`;
+        }
       } else if (node.type === "web-preview") {
         const pxX = Math.round(thread.anchor.nx * node.viewportWidth);
         const pxY = Math.round(thread.anchor.ny * node.viewportHeight);
@@ -86,12 +99,42 @@ export function createCanvasMcpServer(
   async function renderVisualForNode(
     node: CanvasNode,
     includePins: boolean,
+    timestampSec?: number,
   ): Promise<{ data: string; mimeType: string; annotated: boolean } | null> {
     const threads = store.getThreadsForNode(node.id);
     if (node.type === "image") {
       const rendered = await renderAnnotatedImage({
         diskPath: store.getAssetDiskPath(node),
         node,
+        threads,
+        includePins,
+      });
+      return {
+        data: rendered.buffer.toString("base64"),
+        mimeType: rendered.mimeType,
+        annotated: rendered.annotated,
+      };
+    }
+    if (node.type === "video") {
+      let frameBuffer: Buffer | null = null;
+      if (timestampSec !== undefined && Number.isFinite(timestampSec) && timestampSec >= 0) {
+        frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), timestampSec);
+      }
+      if (!frameBuffer) {
+        const posterPath = store.getPosterDiskPath(node);
+        if (posterPath && fs.existsSync(posterPath)) {
+          frameBuffer = fs.readFileSync(posterPath);
+        } else {
+          frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), 0);
+        }
+      }
+      if (!frameBuffer) return null;
+      const rendered = await renderAnnotatedBuffer({
+        rawBuffer: frameBuffer,
+        nodeId: node.id,
+        fallbackWidth: node.naturalWidth,
+        fallbackHeight: node.naturalHeight,
+        fallbackMimeType: "image/png",
         threads,
         includePins,
       });
@@ -130,7 +173,7 @@ export function createCanvasMcpServer(
 
   server.tool(
     "get_canvas",
-    "Read the entire design canvas: current user focus, groups (with shared context), all images/notes/web previews, and all pinned comment threads with coordinates.",
+    "Read the entire design canvas: current user focus, groups (with shared context), all images/videos/notes/web previews, and all pinned comment threads with coordinates.",
     {},
     async () => {
       store.emitAgentActivity("canvas:read", "Agent read the canvas overview");
@@ -166,17 +209,29 @@ export function createCanvasMcpServer(
                         naturalWidth: n.naturalWidth,
                         naturalHeight: n.naturalHeight,
                       }
-                    : n.type === "note"
-                      ? { content: n.content, color: n.color }
-                      : {
-                          sourceKind: n.source.kind,
-                          url: n.source.kind === "url" ? n.source.url : `/previews/${n.id}`,
-                          viewportPreset: n.viewportPreset,
-                          viewportWidth: n.viewportWidth,
-                          viewportHeight: n.viewportHeight,
-                          renderMode: n.renderMode ?? "auto",
-                          revision: n.revision,
-                        }),
+                    : n.type === "video"
+                      ? {
+                          diskPath: store.getAssetDiskPath(n),
+                          assetUrl: n.assetUrl,
+                          posterUrl: n.posterUrl ?? null,
+                          mimeType: n.mimeType,
+                          naturalWidth: n.naturalWidth,
+                          naturalHeight: n.naturalHeight,
+                          duration: n.duration,
+                          loop: n.loop ?? true,
+                          muted: n.muted ?? true,
+                        }
+                      : n.type === "note"
+                        ? { content: n.content, color: n.color }
+                        : {
+                            sourceKind: n.source.kind,
+                            url: n.source.kind === "url" ? n.source.url : `/previews/${n.id}`,
+                            viewportPreset: n.viewportPreset,
+                            viewportWidth: n.viewportWidth,
+                            viewportHeight: n.viewportHeight,
+                            renderMode: n.renderMode ?? "auto",
+                            revision: n.revision,
+                          }),
                 })),
                 threads: doc.threads,
               },
@@ -191,7 +246,7 @@ export function createCanvasMcpServer(
 
   server.tool(
     "inspect_node",
-    "Inspect a specific canvas node in detail. For image nodes, returns the image with numbered comment pins (#1, #2, ...) composited directly onto the visual spots so you can see exactly what each comment refers to.",
+    "Inspect a specific canvas node in detail. For image, video, and web-preview nodes, returns a frame/screenshot with numbered comment pins (#1, #2, ...) composited directly onto the visual spots so you can see exactly what each comment refers to.",
     {
       nodeId: z.string().min(1).describe("The ID of the node to inspect"),
       includePins: z
@@ -199,8 +254,13 @@ export function createCanvasMcpServer(
         .optional()
         .default(true)
         .describe("Whether to overlay numbered comment pin badges onto the returned image (default: true)"),
+      timestamp: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("Optional timestamp in seconds to extract a specific frame when inspecting a video node"),
     },
-    async ({ nodeId, includePins }) => {
+    async ({ nodeId, includePins, timestamp }) => {
       const node = store.getNode(nodeId);
       if (!node) {
         return {
@@ -234,6 +294,39 @@ export function createCanvasMcpServer(
               type: "image",
               data: rendered.buffer.toString("base64"),
               mimeType: rendered.mimeType,
+            },
+          ],
+        };
+      }
+
+      if (node.type === "video") {
+        const visual = await renderVisualForNode(node, includePins, timestamp);
+        if (visual) {
+          const tsLabel =
+            timestamp !== undefined ? ` at ${formatVideoTimestamp(timestamp)}` : " (poster frame)";
+          return {
+            content: [
+              {
+                type: "text",
+                text: `${textSummary}\n\n${
+                  visual.annotated
+                    ? `Video frame${tsLabel} below with numbered pin markers (#1, #2, ...) composited over each commented spot.`
+                    : `Video frame${tsLabel} attached below.`
+                }`,
+              },
+              {
+                type: "image",
+                data: visual.data,
+                mimeType: visual.mimeType,
+              },
+            ],
+          };
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${textSummary}\n\nVideo frame extraction unavailable; returning video metadata and file path.`,
             },
           ],
         };
@@ -320,20 +413,27 @@ export function createCanvasMcpServer(
 
   server.tool(
     "create_comment",
-    "Drop a new numbered comment pin on a specific spot of an image/node (using normalized nx, ny in 0..1) or on the freeform canvas (using x, y). Appears live in the user's browser.",
+    "Drop a new numbered comment pin on a specific spot of an image/video/node (using normalized nx, ny in 0..1) or on the freeform canvas (using x, y). Appears live in the user's browser.",
     {
       nodeId: z.string().optional().describe("Node ID to attach the pin to (provide nx & ny when set)"),
       nx: z.number().min(0).max(1).optional().describe("Normalized horizontal position 0..1 on the node"),
       ny: z.number().min(0).max(1).optional().describe("Normalized vertical position 0..1 on the node"),
+      timestamp: z.number().min(0).optional().describe("Optional video timestamp in seconds when commenting on a video node"),
       x: z.number().optional().describe("Canvas world X coordinate (when not attached to a node)"),
       y: z.number().optional().describe("Canvas world Y coordinate (when not attached to a node)"),
       body: z.string().min(1).describe("The comment text"),
       authorName: z.string().optional().default("Design Agent"),
     },
-    async ({ nodeId, nx, ny, x, y, body, authorName }) => {
+    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName }) => {
       try {
         const anchor = nodeId
-          ? { kind: "node-point" as const, nodeId, nx: nx ?? 0.5, ny: ny ?? 0.5 }
+          ? {
+              kind: "node-point" as const,
+              nodeId,
+              nx: nx ?? 0.5,
+              ny: ny ?? 0.5,
+              ...(timestamp !== undefined ? { timestamp } : {}),
+            }
           : { kind: "canvas-point" as const, x: x ?? 160, y: y ?? 160 };
         const thread = store.createThread({
           anchor,
@@ -464,6 +564,39 @@ export function createCanvasMcpServer(
         return {
           isError: true,
           content: [{ type: "text", text: err instanceof Error ? err.message : "Failed to add image" }],
+        };
+      }
+    },
+  );
+
+  server.tool(
+    "add_video_from_path",
+    "Place a local video file (MP4, WebM, MOV, etc.) onto the canvas with native playback controls and poster frame extraction. Appears live in the user's browser.",
+    {
+      filePath: z.string().min(1).describe("Absolute or relative local path to the video file"),
+      title: z.string().optional(),
+      description: z.string().optional().default(""),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      width: z.number().optional(),
+      height: z.number().optional(),
+      loop: z.boolean().optional(),
+      muted: z.boolean().optional(),
+    },
+    async (args) => {
+      try {
+        const node = await store.addVideoNodeFromPath({
+          ...args,
+          createdBy: "agent",
+        });
+        store.emitAgentActivity("node:added", `Agent placed video "${node.title}"`, { nodeId: node.id });
+        return {
+          content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: err instanceof Error ? err.message : "Failed to add video" }],
         };
       }
     },
@@ -681,7 +814,7 @@ export function createCanvasMcpServer(
         let attached = 0;
         for (const candidate of visualCandidates) {
           if (attached >= 4) break;
-          if (candidate.type !== "image" && candidate.type !== "web-preview") continue;
+          if (candidate.type !== "image" && candidate.type !== "video" && candidate.type !== "web-preview") continue;
           try {
             const visual = await renderVisualForNode(candidate, includePins);
             if (visual) {
@@ -847,7 +980,7 @@ export function createCanvasMcpServer(
         let attached = 0;
         for (const member of members) {
           if (attached >= 4) break;
-          if (member.type !== "image" && member.type !== "web-preview") continue;
+          if (member.type !== "image" && member.type !== "video" && member.type !== "web-preview") continue;
           try {
             const visual = await renderVisualForNode(member, includePins);
             if (visual) {

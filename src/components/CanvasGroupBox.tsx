@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Code2,
   Crosshair,
+  Film,
   FolderOpen,
   Globe,
   Image as ImageIcon,
@@ -264,9 +265,19 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
   };
 
   const imageCount = members.filter((m) => m.type === "image").length;
+  const videoCount = members.filter((m) => m.type === "video").length;
   const previewCount = members.filter((m) => m.type === "web-preview").length;
   const noteCount = members.filter((m) => m.type === "note").length;
-  const previewImages = members.filter((m) => m.type === "image").slice(0, 3);
+  const previewThumbnails = members
+    .map((m) =>
+      m.type === "image"
+        ? { id: m.id, src: m.assetUrl, title: m.title }
+        : m.type === "video" && m.posterUrl
+          ? { id: m.id, src: m.posterUrl, title: m.title }
+          : null,
+    )
+    .filter((t): t is { id: string; src: string; title: string } => Boolean(t))
+    .slice(0, 3);
 
   // Collapsed Compact Card View (unmounts all heavy child nodes & iframes!)
   if (group.collapsed) {
@@ -402,6 +413,12 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                       {imageCount}
                     </span>
                   )}
+                  {videoCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
+                      <Film className="h-3 w-3 text-rose-600" />
+                      {videoCount}
+                    </span>
+                  )}
                   {noteCount > 0 && (
                     <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
                       <StickyNote className="h-3 w-3 text-amber-500" />
@@ -410,18 +427,16 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                   )}
                 </div>
 
-                {previewImages.length > 0 && (
+                {previewThumbnails.length > 0 && (
                   <div className="flex -space-x-1.5">
-                    {previewImages.map((img) =>
-                      img.type === "image" ? (
-                        <img
-                          key={img.id}
-                          src={img.assetUrl}
-                          alt={img.title}
-                          className="h-6 w-6 rounded-md object-cover ring-2 ring-white"
-                        />
-                      ) : null,
-                    )}
+                    {previewThumbnails.map((thumb) => (
+                      <img
+                        key={thumb.id}
+                        src={thumb.src}
+                        alt={thumb.title}
+                        className="h-6 w-6 rounded-md object-cover ring-2 ring-white"
+                      />
+                    ))}
                   </div>
                 )}
               </div>

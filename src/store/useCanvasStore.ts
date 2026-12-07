@@ -62,6 +62,7 @@ interface CanvasStoreState {
   agentModalOpen: boolean;
   webPreviewModalOpen: boolean;
   contextEditorTarget: ContextEditorTarget | null;
+  videoSeekRequest: { nodeId: string; timestamp: number; nonce: number } | null;
   focusSpotlightDim: boolean;
   autoFollowFocus: boolean;
   recentActivity: AgentActivityEvent | null;
@@ -95,10 +96,12 @@ interface CanvasStoreState {
   setWebPreviewModalOpen: (open: boolean) => void;
   setContextEditorNodeId: (nodeId: string | null) => void;
   setContextEditorTarget: (target: ContextEditorTarget | null) => void;
+  requestVideoSeek: (nodeId: string, timestamp: number) => void;
   clearError: () => void;
 
   // Mutations — Nodes
   renameBoard: (name: string) => Promise<void>;
+  uploadMedia: (file: File, worldPos?: { x: number; y: number }) => Promise<CanvasNode | null>;
   uploadImage: (file: File, worldPos?: { x: number; y: number }) => Promise<CanvasNode | null>;
   addNote: (worldPos: { x: number; y: number }, color?: NoteColor) => Promise<CanvasNode | null>;
   addWebPreview: (params: {
@@ -175,6 +178,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   agentModalOpen: false,
   webPreviewModalOpen: false,
   contextEditorTarget: null,
+  videoSeekRequest: null,
   focusSpotlightDim: false,
   autoFollowFocus: false,
   recentActivity: null,
@@ -323,7 +327,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     }
 
     const targetZoom = Math.max(get().viewport.zoom, 0.9);
-    set({
+    const seekTimestamp =
+      thread.anchor.kind === "node-point" && thread.anchor.timestamp !== undefined
+        ? thread.anchor.timestamp
+        : undefined;
+    set((state) => ({
       viewport: centerOnWorldPoint(worldX, worldY, containerWidth, containerHeight, targetZoom),
       activeThreadId: threadId,
       selectedNodeId: nodeId,
@@ -331,7 +339,16 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       selectedGroupId: null,
       draftPin: null,
       showPins: true,
-    });
+      ...(nodeId && seekTimestamp !== undefined
+        ? {
+            videoSeekRequest: {
+              nodeId,
+              timestamp: seekTimestamp,
+              nonce: (state.videoSeekRequest?.nonce ?? 0) + 1,
+            },
+          }
+        : {}),
+    }));
   },
 
   panToNode: (nodeId, containerWidth, containerHeight) => {
@@ -448,6 +465,14 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   setContextEditorNodeId: (nodeId) =>
     set({ contextEditorTarget: nodeId ? { kind: "node", id: nodeId } : null }),
   setContextEditorTarget: (target) => set({ contextEditorTarget: target }),
+  requestVideoSeek: (nodeId, timestamp) =>
+    set((state) => ({
+      videoSeekRequest: {
+        nodeId,
+        timestamp,
+        nonce: (state.videoSeekRequest?.nonce ?? 0) + 1,
+      },
+    })),
   clearError: () => set({ errorMessage: null }),
 
   renameBoard: async (name) => {
@@ -461,9 +486,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     }
   },
 
-  uploadImage: async (file, worldPos) => {
+  uploadMedia: async (file, worldPos) => {
     try {
-      const node = await api.uploadImageFile({
+      const node = await api.uploadMediaFile({
         file,
         x: worldPos?.x,
         y: worldPos?.y,
@@ -485,10 +510,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       });
       return node;
     } catch (err) {
-      set({ errorMessage: err instanceof Error ? err.message : "Failed to upload image" });
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to upload media" });
       return null;
     }
   },
+
+  uploadImage: async (file, worldPos) => get().uploadMedia(file, worldPos),
 
   addNote: async (worldPos, color = "amber") => {
     try {

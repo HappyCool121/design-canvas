@@ -35,12 +35,12 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 function createProxiedMcpServer(): McpServer {
   const server = new McpServer({
     name: "design-canvas",
-    version: "0.1.0",
+    version: "0.3.0",
   });
 
   server.tool(
     "get_canvas",
-    "Read the entire design canvas: board name, all images and notes with their descriptions and file paths, and all pinned comment threads with coordinates.",
+    "Read the entire design canvas: board name, current user focus, groups, all images, videos, notes, and web previews with their descriptions and file paths, and all pinned comment threads with coordinates.",
     {},
     async () => {
       const data = await apiJson<{ markdown: string; document: CanvasDocument }>("/api/export/context");
@@ -57,12 +57,13 @@ function createProxiedMcpServer(): McpServer {
 
   server.tool(
     "inspect_node",
-    "Inspect a specific canvas node in detail. For image nodes, returns the image with numbered comment pins (#1, #2, ...) composited onto the visual spots.",
+    "Inspect a specific canvas node in detail. For image, video, and web-preview nodes, returns a frame/screenshot with numbered comment pins (#1, #2, ...) composited onto the visual spots.",
     {
       nodeId: z.string().min(1),
       includePins: z.boolean().optional().default(true),
+      timestamp: z.number().min(0).optional(),
     },
-    async ({ nodeId, includePins }) => {
+    async ({ nodeId, includePins, timestamp }) => {
       const doc = await apiJson<CanvasDocument>("/api/canvas");
       const node = doc.nodes.find((n) => n.id === nodeId);
       if (!node) {
@@ -73,9 +74,13 @@ function createProxiedMcpServer(): McpServer {
         .sort((a, b) => a.pinNumber - b.pinNumber);
 
       const summary = JSON.stringify({ node, threads }, null, 2);
-      if (node.type === "image" || node.type === "web-preview") {
+      if (node.type === "image" || node.type === "video" || node.type === "web-preview") {
+        const params = new URLSearchParams({ pins: includePins ? "true" : "false" });
+        if (node.type === "video" && timestamp !== undefined && Number.isFinite(timestamp)) {
+          params.set("t", String(timestamp));
+        }
         const imgRes = await fetch(
-          `${SERVER_URL}/api/nodes/${encodeURIComponent(nodeId)}/annotated?pins=${includePins ? "true" : "false"}`,
+          `${SERVER_URL}/api/nodes/${encodeURIComponent(nodeId)}/annotated?${params.toString()}`,
         );
         if (imgRes.ok) {
           const buf = Buffer.from(await imgRes.arrayBuffer());
@@ -113,19 +118,26 @@ function createProxiedMcpServer(): McpServer {
 
   server.tool(
     "create_comment",
-    "Drop a new numbered comment pin on a node or the canvas.",
+    "Drop a new numbered comment pin on a node (optionally at a video timestamp in seconds) or the canvas.",
     {
       nodeId: z.string().optional(),
       nx: z.number().min(0).max(1).optional(),
       ny: z.number().min(0).max(1).optional(),
+      timestamp: z.number().min(0).optional(),
       x: z.number().optional(),
       y: z.number().optional(),
       body: z.string().min(1),
       authorName: z.string().optional().default("Design Agent"),
     },
-    async ({ nodeId, nx, ny, x, y, body, authorName }) => {
+    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName }) => {
       const anchor = nodeId
-        ? { kind: "node-point", nodeId, nx: nx ?? 0.5, ny: ny ?? 0.5 }
+        ? {
+            kind: "node-point",
+            nodeId,
+            nx: nx ?? 0.5,
+            ny: ny ?? 0.5,
+            ...(timestamp !== undefined ? { timestamp } : {}),
+          }
         : { kind: "canvas-point", x: x ?? 160, y: y ?? 160 };
       const thread = await apiJson<CommentThread>("/api/threads", {
         method: "POST",
@@ -206,6 +218,29 @@ function createProxiedMcpServer(): McpServer {
       const node = await apiJson<CanvasNode>("/api/nodes", {
         method: "POST",
         body: JSON.stringify({ type: "image-from-path", createdBy: "agent", ...args }),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(node, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "add_video_from_path",
+    "Place a local video file (MP4, WebM, MOV, etc.) onto the canvas with native playback controls and poster frame extraction.",
+    {
+      filePath: z.string().min(1),
+      title: z.string().optional(),
+      description: z.string().optional().default(""),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      width: z.number().optional(),
+      height: z.number().optional(),
+      loop: z.boolean().optional(),
+      muted: z.boolean().optional(),
+    },
+    async (args) => {
+      const node = await apiJson<CanvasNode>("/api/nodes", {
+        method: "POST",
+        body: JSON.stringify({ type: "video-from-path", createdBy: "agent", ...args }),
       });
       return { content: [{ type: "text", text: JSON.stringify(node, null, 2) }] };
     },
@@ -341,7 +376,7 @@ function createProxiedMcpServer(): McpServer {
         let attached = 0;
         for (const node of allFocusedNodes) {
           if (attached >= 4) break;
-          if (node.type !== "image" && node.type !== "web-preview") continue;
+          if (node.type !== "image" && node.type !== "video" && node.type !== "web-preview") continue;
           const imgRes = await fetch(
             `${SERVER_URL}/api/nodes/${encodeURIComponent(node.id)}/annotated?pins=${includePins ? "true" : "false"}`,
           );
@@ -467,7 +502,7 @@ function createProxiedMcpServer(): McpServer {
         let attached = 0;
         for (const member of members) {
           if (attached >= 4) break;
-          if (member.type !== "image" && member.type !== "web-preview") continue;
+          if (member.type !== "image" && member.type !== "video" && member.type !== "web-preview") continue;
           const imgRes = await fetch(
             `${SERVER_URL}/api/nodes/${encodeURIComponent(member.id)}/annotated?pins=${includePins ? "true" : "false"}`,
           );

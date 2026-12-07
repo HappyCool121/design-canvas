@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Crosshair,
+  Film,
   FolderPlus,
   Globe,
   ImagePlus,
@@ -10,6 +11,7 @@ import {
   Upload,
 } from "lucide-react";
 import type { CanvasNode, CommentAnchor, CommentThread, WebPreviewNode } from "../../shared/types";
+import { isSupportedMediaFile } from "../canvas/media";
 import { useCanvasStore } from "../store/useCanvasStore";
 import {
   computePinInverseScale,
@@ -28,13 +30,18 @@ import { CommentPopover } from "./CommentPopover";
 
 interface InfiniteCanvasProps {
   onRequestFileUpload: () => void;
+  onRequestVideoUpload: () => void;
   containerRef: React.RefObject<HTMLDivElement | null>;
 }
 
 const MAX_AUTO_LIVE_PREVIEWS = 4;
 const LOD_MIN_SCREEN_WIDTH = 220;
 
-export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCanvasProps) {
+export function InfiniteCanvas({
+  onRequestFileUpload,
+  onRequestVideoUpload,
+  containerRef,
+}: InfiniteCanvasProps) {
   const {
     document,
     viewport,
@@ -45,6 +52,7 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
     activeThreadId,
     draftPin,
     showPins,
+    videoSeekRequest,
     focusSpotlightDim,
     setViewport,
     setLivePreviewCount,
@@ -57,7 +65,7 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
     setDraftPin,
     setWebPreviewModalOpen,
     setContextEditorTarget,
-    uploadImage,
+    uploadMedia,
     addNote,
     updateNodeLocal,
     moveNodesLocal,
@@ -272,13 +280,13 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
     setWebPreviewModalOpen,
   ]);
 
-  // Global Cmd/Ctrl+V image paste directly onto viewport center
+  // Global Cmd/Ctrl+V image or video paste directly onto viewport center
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of items) {
-        if (item.type.startsWith("image/")) {
+        if (item.type.startsWith("image/") || item.type.startsWith("video/")) {
           const file = item.getAsFile();
           if (!file) continue;
           e.preventDefault();
@@ -286,11 +294,15 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
           const centerScreenX = (el?.clientWidth ?? 1000) / 2;
           const centerScreenY = (el?.clientHeight ?? 700) / 2;
           const worldCenter = screenToWorld(centerScreenX, centerScreenY, liveViewportRef.current);
+          const isVideo = item.type.startsWith("video/");
+          const fallbackName = isVideo
+            ? `pasted-video-${Date.now()}.mp4`
+            : `pasted-screenshot-${Date.now()}.png`;
           const namedFile =
             file.name && file.name !== "image.png"
               ? file
-              : new File([file], `pasted-screenshot-${Date.now()}.png`, { type: file.type });
-          void uploadImage(namedFile, {
+              : new File([file], fallbackName, { type: file.type });
+          void uploadMedia(namedFile, {
             x: Math.round(worldCenter.x - 220),
             y: Math.round(worldCenter.y - 160),
           });
@@ -301,7 +313,7 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
 
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [containerRef, uploadImage]);
+  }, [containerRef, uploadMedia]);
 
   // Wheel pan & pinch/ctrl zoom driven via rAF + debounced React state commit for 60fps smoothness
   useEffect(() => {
@@ -468,14 +480,14 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragOver(false);
-    const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
+    const files = Array.from(e.dataTransfer.files).filter(isSupportedMediaFile);
     if (files.length === 0) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
     const worldPt = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, liveViewportRef.current);
 
     for (let i = 0; i < files.length; i++) {
-      await uploadImage(files[i], {
+      await uploadMedia(files[i], {
         x: Math.round(worldPt.x - 180 + i * 48),
         y: Math.round(worldPt.y - 120 + i * 48),
       });
@@ -805,7 +817,7 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
         <div className="pointer-events-none absolute inset-4 z-50 flex flex-col items-center justify-center rounded-3xl border-2 border-dashed border-indigo-500 bg-indigo-50/80 backdrop-blur-xs">
           <Upload className="h-10 w-10 text-indigo-600" />
           <p className="mt-2 text-base font-semibold text-indigo-900">
-            Drop images anywhere on the canvas
+            Drop images or videos anywhere on the canvas
           </p>
           <p className="text-xs text-indigo-600">
             Pin comments directly onto them so the agent understands your exact design intent
@@ -908,6 +920,11 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
               shouldMountLive={shouldMountLive}
               isNavigating={isNavigating}
               snapshotReason={snapshotReason}
+              videoSeekRequest={
+                node.type === "video" && videoSeekRequest?.nodeId === node.id
+                  ? videoSeekRequest
+                  : null
+              }
               onSelect={(additive) => selectNode(node.id, additive)}
               onBringToFront={() => {
                 const maxZ = Math.max(0, ...nodes.map((n) => n.zIndex));
@@ -927,10 +944,16 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
                 selectNode(node.id);
                 setActiveThread(threadId);
               }}
-              onDropPin={(nx, ny) => {
+              onDropPin={(nx, ny, timestamp) => {
                 selectNode(node.id);
                 setDraftPin({
-                  anchor: { kind: "node-point", nodeId: node.id, nx, ny },
+                  anchor: {
+                    kind: "node-point",
+                    nodeId: node.id,
+                    nx,
+                    ny,
+                    ...(timestamp !== undefined ? { timestamp } : {}),
+                  },
                 });
               }}
               onSwitchToComment={() => setTool("comment")}
@@ -1031,7 +1054,7 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
               <kbd className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-700">
                 ⌘V
               </kbd>
-              ) reference images onto the canvas, group related screens, or press{" "}
+              ) reference images or videos onto the canvas, group related screens, or press{" "}
               <kbd className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-700">
                 F
               </kbd>{" "}
@@ -1045,6 +1068,14 @@ export function InfiniteCanvas({ onRequestFileUpload, containerRef }: InfiniteCa
               >
                 <ImagePlus className="h-4 w-4" />
                 Add Image
+              </button>
+              <button
+                type="button"
+                onClick={onRequestVideoUpload}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                <Film className="h-4 w-4 text-rose-600" />
+                Add Video
               </button>
               <button
                 type="button"

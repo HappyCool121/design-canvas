@@ -4,7 +4,7 @@ export type NoteColor = "neutral" | "amber" | "indigo" | "emerald";
 
 export type GroupColor = "slate" | "indigo" | "emerald" | "amber" | "rose" | "violet";
 
-export type CanvasNodeType = "image" | "note" | "web-preview";
+export type CanvasNodeType = "image" | "video" | "note" | "web-preview";
 
 export type WebPreviewRenderMode = "auto" | "live" | "baked";
 
@@ -57,6 +57,24 @@ export interface ImageNode extends BaseNode {
   naturalHeight: number;
 }
 
+export interface VideoNode extends BaseNode {
+  type: "video";
+  assetId: string;
+  assetUrl: string;
+  filename: string;
+  mimeType: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  /** Duration in seconds (0 if unknown) */
+  duration: number;
+  /** Optional server-extracted poster frame URL (e.g. /assets/<assetId>-poster.png) */
+  posterUrl?: string | null;
+  /** Whether the video loops on the canvas (default: true) */
+  loop?: boolean;
+  /** Whether the video is muted by default (default: true) */
+  muted?: boolean;
+}
+
 export interface NoteNode extends BaseNode {
   type: "note";
   content: string;
@@ -77,7 +95,7 @@ export interface WebPreviewNode extends BaseNode {
   revision: number;
 }
 
-export type CanvasNode = ImageNode | NoteNode | WebPreviewNode;
+export type CanvasNode = ImageNode | VideoNode | NoteNode | WebPreviewNode;
 
 export type CommentAnchor =
   | {
@@ -87,6 +105,8 @@ export type CommentAnchor =
       nx: number;
       /** Normalized Y coordinate in [0, 1] relative to the node content box */
       ny: number;
+      /** Optional video playback timestamp in seconds when pinned on a video node */
+      timestamp?: number;
     }
   | {
       kind: "canvas-point";

@@ -45,6 +45,7 @@ export const commentAnchorSchema = z.discriminatedUnion("kind", [
     nodeId: z.string().min(1),
     nx: z.number().min(0).max(1),
     ny: z.number().min(0).max(1),
+    timestamp: z.number().min(0).max(86400).optional(),
   }),
   z.object({
     kind: z.literal("canvas-point"),
@@ -80,6 +81,21 @@ export const createImageFromPathSchema = z.object({
   y: z.number().finite().optional(),
   width: z.number().min(80).max(4000).optional(),
   height: z.number().min(80).max(4000).optional(),
+  groupId: z.string().nullable().optional(),
+  createdBy: authorRoleSchema.default("agent"),
+});
+
+export const createVideoFromPathSchema = z.object({
+  type: z.literal("video-from-path"),
+  filePath: z.string().min(1),
+  title: z.string().trim().min(1).max(160).optional(),
+  description: z.string().max(2000).default(""),
+  x: z.number().finite().optional(),
+  y: z.number().finite().optional(),
+  width: z.number().min(80).max(4000).optional(),
+  height: z.number().min(80).max(4000).optional(),
+  loop: z.boolean().optional(),
+  muted: z.boolean().optional(),
   groupId: z.string().nullable().optional(),
   createdBy: authorRoleSchema.default("agent"),
 });
@@ -121,6 +137,11 @@ export const updateNodeSchema = z.object({
   aspectLocked: z.boolean().optional(),
   renderMode: webPreviewRenderModeSchema.optional(),
   bumpRevision: z.boolean().optional(),
+  loop: z.boolean().optional(),
+  muted: z.boolean().optional(),
+  naturalWidth: z.number().int().positive().max(16384).optional(),
+  naturalHeight: z.number().int().positive().max(16384).optional(),
+  duration: z.number().min(0).max(86400).optional(),
 });
 
 export const batchMoveNodesSchema = z.object({
@@ -203,6 +224,7 @@ export const updateThreadSchema = z.object({
 
 export type CreateNoteNodeInput = z.infer<typeof createNoteNodeSchema>;
 export type CreateImageFromPathInput = z.infer<typeof createImageFromPathSchema>;
+export type CreateVideoFromPathInput = z.infer<typeof createVideoFromPathSchema>;
 export type CreateWebPreviewNodeInput = z.infer<typeof createWebPreviewNodeSchema>;
 export type UpdateNodeInput = z.infer<typeof updateNodeSchema>;
 export type BatchMoveNodesInput = z.infer<typeof batchMoveNodesSchema>;

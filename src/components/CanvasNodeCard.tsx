@@ -5,6 +5,7 @@ import {
   Code2,
   Crosshair,
   ExternalLink,
+  Film,
   Globe,
   Image as ImageIcon,
   Lock,
@@ -12,6 +13,7 @@ import {
   MessageSquarePlus,
   Monitor,
   MousePointerClick,
+  Play,
   RefreshCw,
   Smartphone,
   Snowflake,
@@ -28,8 +30,10 @@ import {
   type NoteColor,
   type ViewportPreset,
 } from "../../shared/types";
+import { formatMediaTime } from "../canvas/media";
 import type { CanvasTool } from "../store/useCanvasStore";
 import { CommentPin } from "./CommentPin";
+import { VideoTransportBar } from "./VideoTransportBar";
 import { WebPreviewNodeBody } from "./WebPreviewNodeBody";
 
 interface CanvasNodeCardProps {
@@ -46,6 +50,7 @@ interface CanvasNodeCardProps {
   shouldMountLive: boolean;
   isNavigating: boolean;
   snapshotReason: "frozen" | "eco" | "lod" | "budget" | "offscreen" | null;
+  videoSeekRequest?: { timestamp: number; nonce: number } | null;
   onSelect: (additive: boolean) => void;
   onBringToFront: () => void;
   onLocalPatch: (patch: Partial<CanvasNode>) => void;
@@ -57,7 +62,7 @@ interface CanvasNodeCardProps {
   onInteractiveChange?: (nodeId: string, active: boolean) => void;
   onHoverChange?: (nodeId: string, hovered: boolean) => void;
   onPinClick: (threadId: string) => void;
-  onDropPin: (nx: number, ny: number) => void;
+  onDropPin: (nx: number, ny: number, timestamp?: number) => void;
   onSwitchToComment: () => void;
   onSwitchToSelect: () => void;
   onOpenContextModal: () => void;
@@ -116,6 +121,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   shouldMountLive,
   isNavigating,
   snapshotReason,
+  videoSeekRequest,
   onSelect,
   onBringToFront,
   onLocalPatch,
@@ -134,6 +140,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   onInteractionChange,
 }: CanvasNodeCardProps) {
   const contentRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(node.title);
   const [descDraft, setDescDraft] = useState(node.description);
@@ -141,6 +148,46 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   const [interactive, setInteractive] = useState(false);
   const [contextExpanded, setContextExpanded] = useState(false);
   const [snapshotNonce, setSnapshotNonce] = useState(0);
+  const [videoPlaying, setVideoPlaying] = useState(false);
+  const [videoCurrentTime, setVideoCurrentTime] = useState(0);
+  const [videoDuration, setVideoDuration] = useState(node.type === "video" ? node.duration : 0);
+
+  useEffect(() => {
+    if (node.type === "video" && node.duration > 0 && videoDuration === 0) {
+      setVideoDuration(node.duration);
+    }
+  }, [node, videoDuration]);
+
+  useEffect(() => {
+    if (node.type !== "video" || !videoSeekRequest || !videoRef.current) return;
+    const vid = videoRef.current;
+    vid.pause();
+    const targetTime = Math.max(0, videoSeekRequest.timestamp);
+    try {
+      vid.currentTime = targetTime;
+      setVideoCurrentTime(targetTime);
+    } catch {
+      // Ignore seek error before metadata loads
+    }
+  }, [node.type, videoSeekRequest]);
+
+  const toggleVideoPlay = () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (vid.paused) {
+      void vid.play().catch(() => {});
+    } else {
+      vid.pause();
+    }
+  };
+
+  const seekVideo = (nextTime: number) => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    const clamped = Math.max(0, nextTime);
+    vid.currentTime = clamped;
+    setVideoCurrentTime(clamped);
+  };
 
   useEffect(() => {
     setTitleDraft(node.title);
@@ -171,7 +218,10 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
     }
   }, [node.id, node.type, effectiveInteractive, onInteractiveChange]);
 
-  const isAspectLocked = node.type === "web-preview" ? Boolean(node.aspectLocked) : node.type === "image";
+  const isAspectLocked =
+    node.type === "web-preview"
+      ? Boolean(node.aspectLocked)
+      : node.type === "image" || node.type === "video";
 
   const startDrag = (e: React.PointerEvent) => {
     if (e.button !== 0 || tool === "hand" || tool === "comment") return;
@@ -253,7 +303,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         : 1;
 
     const aspect =
-      node.type === "image" && node.naturalHeight > 0
+      (node.type === "image" || node.type === "video") && node.naturalHeight > 0
         ? node.naturalWidth / node.naturalHeight
         : node.type === "web-preview" && origVpH > 0
           ? origVpW / origVpH
@@ -285,7 +335,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
       nextH = Math.max(minH, nextH);
 
       const shouldLockAspect =
-        node.type === "image"
+        node.type === "image" || node.type === "video"
           ? !ev.shiftKey
           : node.type === "web-preview"
             ? Boolean(node.aspectLocked) !== ev.shiftKey
@@ -357,7 +407,14 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
     if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    onDropPin(Number(nx.toFixed(4)), Number(ny.toFixed(4)));
+    let timestamp: number | undefined;
+    if (node.type === "video" && videoRef.current) {
+      videoRef.current.pause();
+      if (Number.isFinite(videoRef.current.currentTime)) {
+        timestamp = Number(videoRef.current.currentTime.toFixed(2));
+      }
+    }
+    onDropPin(Number(nx.toFixed(4)), Number(ny.toFixed(4)), timestamp);
   };
 
   const commitTitle = () => {
@@ -491,6 +548,8 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
           <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-white/90 text-slate-500 shadow-xs ring-1 ring-slate-200/80">
             {node.type === "image" ? (
               <ImageIcon className="h-3 w-3" />
+            ) : node.type === "video" ? (
+              <Film className="h-3 w-3 text-rose-600" />
             ) : node.type === "web-preview" ? (
               node.source.kind === "url" ? (
                 <Globe className="h-3 w-3 text-indigo-600" />
@@ -847,7 +906,12 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 }
                 setInteractive(true);
               }
-            : undefined
+            : node.type === "video" && tool === "select"
+              ? (e) => {
+                  e.stopPropagation();
+                  toggleVideoPlay();
+                }
+              : undefined
         }
         onClick={handleContentClick}
         className={`relative rounded-xl border transition-shadow ${
@@ -878,6 +942,65 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             draggable={false}
             className="h-full w-full rounded-[11px] object-fill pointer-events-none select-none"
           />
+        ) : node.type === "video" ? (
+          <div className="relative h-full w-full overflow-hidden rounded-[11px] bg-slate-950">
+            <video
+              ref={videoRef}
+              src={node.assetUrl}
+              poster={node.posterUrl ?? undefined}
+              loop={node.loop ?? true}
+              muted={node.muted ?? true}
+              playsInline
+              preload="metadata"
+              onPlay={() => setVideoPlaying(true)}
+              onPause={() => setVideoPlaying(false)}
+              onEnded={() => setVideoPlaying(false)}
+              onTimeUpdate={(e) => setVideoCurrentTime(e.currentTarget.currentTime)}
+              onLoadedMetadata={(e) => {
+                const vid = e.currentTarget;
+                const dur = Number.isFinite(vid.duration) ? Number(vid.duration.toFixed(2)) : 0;
+                if (dur > 0) setVideoDuration(dur);
+                // Backfill metadata if server couldn't probe via ffprobe
+                const patch: Record<string, unknown> = {};
+                if (dur > 0 && node.duration === 0) patch.duration = dur;
+                if (
+                  vid.videoWidth > 0 &&
+                  vid.videoHeight > 0 &&
+                  (node.naturalWidth !== vid.videoWidth || node.naturalHeight !== vid.videoHeight)
+                ) {
+                  patch.naturalWidth = vid.videoWidth;
+                  patch.naturalHeight = vid.videoHeight;
+                  const expectedH = Math.max(
+                    100,
+                    Math.round(node.width * (vid.videoHeight / vid.videoWidth)),
+                  );
+                  if (Math.abs(expectedH - node.height) > 6) {
+                    patch.height = expectedH;
+                  }
+                }
+                if (Object.keys(patch).length > 0) {
+                  onLocalPatch(patch as Partial<CanvasNode>);
+                  onPersistPatch(patch);
+                }
+              }}
+              className="h-full w-full object-fill pointer-events-none select-none"
+            />
+            {!videoPlaying && tool === "select" && (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelect(false);
+                  toggleVideoPlay();
+                }}
+                title="Play video (or double-click frame)"
+                className="absolute left-1/2 top-1/2 flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-slate-950/70 text-white shadow-lg ring-2 ring-white/80 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-indigo-600/90 cursor-pointer"
+              >
+                <Play className="h-5 w-5 translate-x-[1px] fill-current" />
+              </button>
+            )}
+          </div>
         ) : node.type === "web-preview" ? (
           <WebPreviewNodeBody
             node={node}
@@ -930,6 +1053,14 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                     active={activeThreadId === thread.id}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (
+                        node.type === "video" &&
+                        thread.anchor.kind === "node-point" &&
+                        thread.anchor.timestamp !== undefined
+                      ) {
+                        videoRef.current?.pause();
+                        seekVideo(thread.anchor.timestamp);
+                      }
                       onPinClick(thread.id);
                     }}
                   />
@@ -1008,8 +1139,32 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         )}
       </div>
 
-      {/* Expandable "Context" Footer for Images & Website Previews */}
-      {(node.type === "image" || node.type === "web-preview") &&
+      {/* Native Video Playback Transport Bar (outside contentRef so 0..1 pins stay pixel-exact) */}
+      {node.type === "video" && (
+        <VideoTransportBar
+          node={node}
+          threads={threads}
+          isPlaying={videoPlaying}
+          currentTime={videoCurrentTime}
+          duration={videoDuration}
+          onTogglePlay={toggleVideoPlay}
+          onSeek={seekVideo}
+          onToggleMute={() => {
+            const nextMuted = !(node.muted ?? true);
+            onLocalPatch({ muted: nextMuted });
+            onPersistPatch({ muted: nextMuted });
+          }}
+          onToggleLoop={() => {
+            const nextLoop = !(node.loop ?? true);
+            onLocalPatch({ loop: nextLoop });
+            onPersistPatch({ loop: nextLoop });
+          }}
+          onPinClick={onPinClick}
+        />
+      )}
+
+      {/* Expandable "Context" Footer for Images, Videos & Website Previews */}
+      {(node.type === "image" || node.type === "video" || node.type === "web-preview") &&
         (selected || node.description.trim().length > 0) && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
@@ -1030,7 +1185,11 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 <span className="text-[10px] text-slate-400">
                   {node.type === "image"
                     ? `${node.naturalWidth}×${node.naturalHeight}`
-                    : `${node.viewportWidth}×${node.viewportHeight} (${previewScalePct}%)`}
+                    : node.type === "video"
+                      ? `${node.naturalWidth}×${node.naturalHeight}${
+                          videoDuration > 0 ? ` · ${formatMediaTime(videoDuration)}` : ""
+                        }`
+                      : `${node.viewportWidth}×${node.viewportHeight} (${previewScalePct}%)`}
                 </span>
               </div>
 
@@ -1072,7 +1231,9 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
               placeholder={
                 node.type === "image"
                   ? "Add context for this image… e.g. 'Use this icon style and spacing'"
-                  : "Add context for this preview… e.g. 'Make this scrollable desktop landing page'"
+                  : node.type === "video"
+                    ? "Add context for this video… e.g. 'Match this spring transition and easing curve'"
+                    : "Add context for this preview… e.g. 'Make this scrollable desktop landing page'"
               }
               className={`w-full bg-transparent leading-relaxed text-slate-700 placeholder:text-slate-400 focus:outline-none ${
                 contextExpanded
