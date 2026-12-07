@@ -1,9 +1,12 @@
 import type {
   CanvasDocument,
+  CanvasFocus,
+  CanvasGroup,
   CanvasNode,
   CommentAnchor,
   CommentThread,
   CommentThreadStatus,
+  GroupColor,
   ImageNode,
   NoteColor,
   NoteNode,
@@ -11,7 +14,12 @@ import type {
   WebPreviewNode,
   WebPreviewSource,
 } from "../../shared/types";
-import type { UpdateNodeInput } from "../../shared/schemas";
+import type {
+  SetFocusInput,
+  ToggleFocusInput,
+  UpdateGroupInput,
+  UpdateNodeInput,
+} from "../../shared/schemas";
 
 const SERVER_UNREACHABLE_MSG =
   "Cannot reach the local canvas server. Make sure it's running (`pnpm dev` or `pnpm start`).";
@@ -127,6 +135,87 @@ export function patchNode(nodeId: string, patch: UpdateNodeInput): Promise<Canva
 
 export function removeNode(nodeId: string): Promise<void> {
   return requestJson<void>(`/api/nodes/${encodeURIComponent(nodeId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function batchMoveNodes(
+  moves: Array<{ id: string; x: number; y: number }>,
+): Promise<{ nodes: CanvasNode[] }> {
+  return requestJson<{ nodes: CanvasNode[] }>("/api/nodes/batch-move", {
+    method: "POST",
+    body: JSON.stringify({ moves }),
+  });
+}
+
+export function getNodeSnapshotUrl(
+  node: Pick<WebPreviewNode, "id" | "revision" | "viewportWidth" | "viewportHeight">,
+  refreshNonce?: number,
+): string {
+  const params = new URLSearchParams({
+    rev: String(node.revision || 1),
+    w: String(Math.round(node.viewportWidth)),
+    h: String(Math.round(node.viewportHeight)),
+  });
+  if (refreshNonce) {
+    params.set("refresh", "1");
+    params.set("t", String(refreshNonce));
+  }
+  return `/api/nodes/${encodeURIComponent(node.id)}/snapshot?${params.toString()}`;
+}
+
+export function createGroup(params: {
+  title?: string;
+  description?: string;
+  color?: GroupColor;
+  nodeIds?: string[];
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  collapsed?: boolean;
+}): Promise<CanvasGroup> {
+  return requestJson<CanvasGroup>("/api/groups", {
+    method: "POST",
+    body: JSON.stringify({
+      createdBy: "human",
+      ...params,
+    }),
+  });
+}
+
+export function patchGroup(groupId: string, patch: UpdateGroupInput): Promise<CanvasGroup> {
+  return requestJson<CanvasGroup>(`/api/groups/${encodeURIComponent(groupId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function removeGroup(groupId: string, deleteMembers = false): Promise<void> {
+  return requestJson<void>(
+    `/api/groups/${encodeURIComponent(groupId)}?deleteMembers=${deleteMembers ? "true" : "false"}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export function setFocus(input: SetFocusInput): Promise<CanvasFocus> {
+  return requestJson<CanvasFocus>("/api/focus", {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+export function toggleFocus(input: ToggleFocusInput): Promise<CanvasFocus> {
+  return requestJson<CanvasFocus>("/api/focus/toggle", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function clearFocus(): Promise<CanvasFocus> {
+  return requestJson<CanvasFocus>("/api/focus", {
     method: "DELETE",
   });
 }

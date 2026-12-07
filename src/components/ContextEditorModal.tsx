@@ -1,34 +1,50 @@
 import { useEffect, useState } from "react";
-import { Check, FileText, X } from "lucide-react";
+import { Check, FileText, FolderOpen, X } from "lucide-react";
 import { useCanvasStore } from "../store/useCanvasStore";
 
 export function ContextEditorModal() {
   const {
     document,
-    contextEditorNodeId,
-    setContextEditorNodeId,
+    contextEditorTarget,
+    setContextEditorTarget,
     updateNodeLocal,
     persistNodePatch,
+    updateGroupLocal,
+    persistGroupPatch,
   } = useCanvasStore();
 
-  const node = contextEditorNodeId
-    ? document?.nodes.find((n) => n.id === contextEditorNodeId) ?? null
-    : null;
+  const targetNode =
+    contextEditorTarget?.kind === "node"
+      ? document?.nodes.find((n) => n.id === contextEditorTarget.id) ?? null
+      : null;
+
+  const targetGroup =
+    contextEditorTarget?.kind === "group"
+      ? document?.groups.find((g) => g.id === contextEditorTarget.id) ?? null
+      : null;
+
+  const activeItem = targetNode ?? targetGroup;
+  const isGroup = Boolean(targetGroup);
 
   const [draft, setDraft] = useState("");
 
   useEffect(() => {
-    setDraft(node?.description ?? "");
-  }, [node?.id, node?.description]);
+    setDraft(activeItem?.description ?? "");
+  }, [activeItem?.id, activeItem?.description]);
 
-  if (!node) return null;
+  if (!activeItem || !contextEditorTarget) return null;
 
   const saveAndClose = () => {
-    if (draft !== node.description) {
-      updateNodeLocal(node.id, { description: draft });
-      void persistNodePatch(node.id, { description: draft });
+    if (draft !== activeItem.description) {
+      if (targetGroup) {
+        updateGroupLocal(targetGroup.id, { description: draft });
+        void persistGroupPatch(targetGroup.id, { description: draft });
+      } else if (targetNode) {
+        updateNodeLocal(targetNode.id, { description: draft });
+        void persistNodePatch(targetNode.id, { description: draft });
+      }
     }
-    setContextEditorNodeId(null);
+    setContextEditorTarget(null);
   };
 
   return (
@@ -42,15 +58,21 @@ export function ContextEditorModal() {
       >
         <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
-              <FileText className="h-4 w-4" />
+            <div
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl ${
+                isGroup ? "bg-violet-50 text-violet-600" : "bg-indigo-50 text-indigo-600"
+              }`}
+            >
+              {isGroup ? <FolderOpen className="h-4 w-4" /> : <FileText className="h-4 w-4" />}
             </div>
             <div className="min-w-0">
               <h2 className="truncate text-base font-semibold text-slate-900">
-                Context — {node.title}
+                {isGroup ? "Group Context" : "Context"} — {activeItem.title}
               </h2>
               <p className="text-xs text-slate-500">
-                Shared directly with the AI agent whenever it reads or inspects this item
+                {isGroup
+                  ? "Shared context sent to AI agents so all items inside this bounding box are interpreted together"
+                  : "Shared directly with the AI agent whenever it reads or inspects this item"}
               </p>
             </div>
           </div>
@@ -79,14 +101,22 @@ export function ContextEditorModal() {
                 saveAndClose();
               }
             }}
-            placeholder="Write detailed design notes, layout instructions, copy changes, or constraints for the agent…"
+            placeholder={
+              isGroup
+                ? "Describe how all items in this group relate — e.g. 'These 3 screens form the dark-mode onboarding flow; match spacing & glass tokens across them.'"
+                : "Write detailed design notes, layout instructions, copy changes, or constraints for the agent…"
+            }
             className="w-full resize-y rounded-2xl border border-slate-200 bg-slate-50/70 p-4 text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-100"
           />
         </div>
 
         <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/70 px-6 py-3.5">
           <span className="text-xs text-slate-400">
-            {draft.length} chars · <kbd className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 ring-1 ring-slate-200">⌘↵</kbd> to save &amp; close
+            {draft.length} chars ·{" "}
+            <kbd className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 ring-1 ring-slate-200">
+              ⌘↵
+            </kbd>{" "}
+            to save &amp; close
           </span>
           <button
             type="button"

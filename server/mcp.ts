@@ -1,16 +1,27 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { CanvasNode, CommentThread } from "../shared/types.js";
-import { httpUrlSchema, viewportPresetSchema } from "../shared/schemas.js";
+import type { CanvasGroup, CanvasNode, CommentThread } from "../shared/types.js";
+import { groupColorSchema, httpUrlSchema, viewportPresetSchema } from "../shared/schemas.js";
 import type { CanvasStore } from "./store.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
-import { captureWebPreviewScreenshot } from "./screenshot.js";
+import { SnapshotCache } from "./snapshot-cache.js";
 
 function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: CommentThread[]): string {
   const lines: string[] = [];
-  lines.push(`Node: ${node.title} (${node.type}, id: ${node.id})`);
+  const focus = store.getFocus();
+  const isFocused = focus.nodeIds.includes(node.id);
+  lines.push(`Node: ${node.title} (${node.type}, id: ${node.id})${isFocused ? " [🎯 CURRENTLY FOCUSED BY USER]" : ""}`);
   lines.push(`Position: (${Math.round(node.x)}, ${Math.round(node.y)}), Size: ${Math.round(node.width)}x${Math.round(node.height)}`);
   lines.push(`Created by: ${node.createdBy}`);
+  if (node.groupId) {
+    const group = store.getGroup(node.groupId);
+    if (group) {
+      lines.push(`Part of Group: "${group.title}" (id: ${group.id}, ${group.collapsed ? "collapsed" : "expanded"})`);
+      if (group.description.trim()) {
+        lines.push(`Shared Group Context: ${group.description.trim()}`);
+      }
+    }
+  }
   if (node.description.trim()) {
     lines.push(`Overall intent / note: ${node.description.trim()}`);
   }
@@ -63,17 +74,63 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
 
 export function createCanvasMcpServer(
   store: CanvasStore,
-  options?: { getBaseUrl?: () => string },
+  options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache },
 ): McpServer {
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
+  const snapshotCache = options?.snapshotCache ?? new SnapshotCache(store.dataDir);
   const server = new McpServer({
     name: "design-canvas",
-    version: "0.2.0",
+    version: "0.3.0",
   });
+
+  async function renderVisualForNode(
+    node: CanvasNode,
+    includePins: boolean,
+  ): Promise<{ data: string; mimeType: string; annotated: boolean } | null> {
+    const threads = store.getThreadsForNode(node.id);
+    if (node.type === "image") {
+      const rendered = await renderAnnotatedImage({
+        diskPath: store.getAssetDiskPath(node),
+        node,
+        threads,
+        includePins,
+      });
+      return {
+        data: rendered.buffer.toString("base64"),
+        mimeType: rendered.mimeType,
+        annotated: rendered.annotated,
+      };
+    }
+    if (node.type === "web-preview") {
+      const targetUrl =
+        node.source.kind === "url"
+          ? node.source.url
+          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
+      const shot = await snapshotCache.getOrBakeSnapshot({
+        node,
+        targetUrl,
+      });
+      const rendered = await renderAnnotatedBuffer({
+        rawBuffer: shot.buffer,
+        nodeId: node.id,
+        fallbackWidth: shot.width,
+        fallbackHeight: shot.height,
+        fallbackMimeType: "image/png",
+        threads,
+        includePins,
+      });
+      return {
+        data: rendered.buffer.toString("base64"),
+        mimeType: rendered.mimeType,
+        annotated: rendered.annotated,
+      };
+    }
+    return null;
+  }
 
   server.tool(
     "get_canvas",
-    "Read the entire design canvas: board name, all images and notes with their descriptions and file paths, and all pinned comment threads with coordinates.",
+    "Read the entire design canvas: current user focus, groups (with shared context), all images/notes/web previews, and all pinned comment threads with coordinates.",
     {},
     async () => {
       store.emitAgentActivity("canvas:read", "Agent read the canvas overview");
@@ -87,13 +144,17 @@ export function createCanvasMcpServer(
               {
                 id: doc.id,
                 name: doc.name,
+                focus: doc.focus,
                 nodeCount: doc.nodes.length,
+                groupCount: doc.groups.length,
                 threadCount: doc.threads.length,
+                groups: doc.groups,
                 nodes: doc.nodes.map((n) => ({
                   id: n.id,
                   type: n.type,
                   title: n.title,
                   description: n.description,
+                  groupId: n.groupId ?? null,
                   x: n.x,
                   y: n.y,
                   width: n.width,
@@ -113,6 +174,7 @@ export function createCanvasMcpServer(
                           viewportPreset: n.viewportPreset,
                           viewportWidth: n.viewportWidth,
                           viewportHeight: n.viewportHeight,
+                          renderMode: n.renderMode ?? "auto",
                           revision: n.revision,
                         }),
                 })),
@@ -183,10 +245,9 @@ export function createCanvasMcpServer(
             ? node.source.url
             : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
         try {
-          const shot = await captureWebPreviewScreenshot({
+          const shot = await snapshotCache.getOrBakeSnapshot({
+            node,
             targetUrl,
-            width: node.viewportWidth,
-            height: node.viewportHeight,
           });
           const rendered = await renderAnnotatedBuffer({
             rawBuffer: shot.buffer,
@@ -500,6 +561,7 @@ export function createCanvasMcpServer(
           content: [{ type: "text", text: `Failed to update web preview: ${nodeId}` }],
         };
       }
+      snapshotCache.invalidateNode(updated.id);
       store.emitAgentActivity("node:updated", `Agent updated preview "${updated.title}"`, {
         nodeId: updated.id,
       });
@@ -535,6 +597,278 @@ export function createCanvasMcpServer(
       return {
         content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
       };
+    },
+  );
+
+  server.tool(
+    "get_focus",
+    "Read the elements the user has currently highlighted as their Current Focus (nodes, groups with shared context, focus cue note, open comment pins, and optional pin-annotated visuals). Call this first whenever the user says 'this', 'these', or 'the highlighted items'.",
+    {
+      includeVisuals: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Attach pin-annotated images/screenshots for up to 4 focused visual items (default: true)"),
+      includePins: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Overlay numbered comment pin markers on attached visuals (default: true)"),
+    },
+    async ({ includeVisuals, includePins }) => {
+      const focus = store.getFocus();
+      const doc = store.getCanvas();
+      const focusedGroups = focus.groupIds
+        .map((id) => doc.groups.find((g) => g.id === id))
+        .filter((g): g is CanvasGroup => Boolean(g));
+      const directNodes = focus.nodeIds
+        .map((id) => doc.nodes.find((n) => n.id === id))
+        .filter((n): n is CanvasNode => Boolean(n));
+
+      if (focusedGroups.length === 0 && directNodes.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "No items are currently highlighted in User Focus. Use get_canvas to inspect the full board, or ask the user to highlight elements with F.",
+            },
+          ],
+        };
+      }
+
+      store.emitAgentActivity(
+        "focus:read",
+        `Agent read Current Focus (${focusedGroups.length + directNodes.length} targets)`,
+      );
+
+      const lines: string[] = [];
+      lines.push(`# 🎯 Current User Focus`);
+      if (focus.note.trim()) {
+        lines.push(`**Focus Cue:** ${focus.note.trim()}`);
+      }
+      lines.push("");
+
+      const visualCandidates: CanvasNode[] = [];
+      const seenNodeIds = new Set<string>();
+
+      for (const group of focusedGroups) {
+        const members = doc.nodes.filter((n) => n.groupId === group.id);
+        lines.push(`## [FOCUSED GROUP] ${group.title} (id: ${group.id}, ${members.length} members, ${group.collapsed ? "collapsed" : "expanded"})`);
+        if (group.description.trim()) {
+          lines.push(`**Shared Group Context:** ${group.description.trim()}`);
+        }
+        lines.push("");
+        for (const member of members) {
+          seenNodeIds.add(member.id);
+          visualCandidates.push(member);
+          lines.push(formatNodeDetails(store, member, store.getThreadsForNode(member.id)));
+          lines.push("");
+        }
+      }
+
+      const standaloneFocused = directNodes.filter((n) => !seenNodeIds.has(n.id));
+      for (const node of standaloneFocused) {
+        visualCandidates.push(node);
+        lines.push(formatNodeDetails(store, node, store.getThreadsForNode(node.id)));
+        lines.push("");
+      }
+
+      const content: Array<
+        { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+      > = [{ type: "text", text: lines.join("\n").trim() }];
+
+      if (includeVisuals) {
+        let attached = 0;
+        for (const candidate of visualCandidates) {
+          if (attached >= 4) break;
+          if (candidate.type !== "image" && candidate.type !== "web-preview") continue;
+          try {
+            const visual = await renderVisualForNode(candidate, includePins);
+            if (visual) {
+              content.push({
+                type: "text",
+                text: `Visual for focused item "${candidate.title}" (id: ${candidate.id}):`,
+              });
+              content.push({
+                type: "image",
+                data: visual.data,
+                mimeType: visual.mimeType,
+              });
+              attached++;
+            }
+          } catch {
+            // Skip unavailable preview screenshot cleanly
+          }
+        }
+      }
+
+      return { content };
+    },
+  );
+
+  server.tool(
+    "set_focus",
+    "Highlight one or more nodes and/or groups on the user's canvas as the Current Focus (appears live with a glowing spotlight ring & Focus Bar in the user's browser).",
+    {
+      nodeIds: z.array(z.string().min(1)).optional().default([]),
+      groupIds: z.array(z.string().min(1)).optional().default([]),
+      note: z.string().max(1000).optional().default(""),
+    },
+    async ({ nodeIds, groupIds, note }) => {
+      const updated = store.setFocus({ nodeIds, groupIds, note });
+      const count = updated.nodeIds.length + updated.groupIds.length;
+      store.emitAgentActivity(
+        "focus:updated",
+        count > 0 ? `Agent focused ${count} item${count === 1 ? "" : "s"}` : "Agent cleared focus",
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "create_group",
+    "Create a collapsible bounding-box group around existing nodes (or an empty section box) with shared design context that applies to all grouped members.",
+    {
+      title: z.string().min(1).default("Group"),
+      description: z.string().optional().default("").describe("Shared context for all items in this group"),
+      color: groupColorSchema.optional().default("indigo"),
+      nodeIds: z.array(z.string().min(1)).optional().describe("Existing node IDs to wrap inside this group"),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      width: z.number().optional(),
+      height: z.number().optional(),
+      collapsed: z.boolean().optional().default(false),
+    },
+    async (args) => {
+      const group = store.addGroup({
+        ...args,
+        createdBy: "agent",
+      });
+      store.emitAgentActivity("group:added", `Agent created group "${group.title}"`, { groupId: group.id });
+      return {
+        content: [{ type: "text", text: JSON.stringify(group, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "update_group",
+    "Update a group's title, shared context description, color, collapsed state, bounds, or member nodes (addNodeIds / removeNodeIds / fitToMembers).",
+    {
+      groupId: z.string().min(1),
+      title: z.string().optional(),
+      description: z.string().optional(),
+      color: groupColorSchema.optional(),
+      collapsed: z.boolean().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      width: z.number().optional(),
+      height: z.number().optional(),
+      addNodeIds: z.array(z.string().min(1)).optional(),
+      removeNodeIds: z.array(z.string().min(1)).optional(),
+      fitToMembers: z.boolean().optional(),
+    },
+    async ({ groupId, ...patch }) => {
+      const updated = store.updateGroup(groupId, patch);
+      if (!updated) {
+        return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+      }
+      store.emitAgentActivity("group:updated", `Agent updated group "${updated.title}"`, { groupId: updated.id });
+      return {
+        content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "delete_group",
+    "Ungroup a bounding-box group (keeps member items by default, or deletes them when deleteMembers=true).",
+    {
+      groupId: z.string().min(1),
+      deleteMembers: z.boolean().optional().default(false),
+    },
+    async ({ groupId, deleteMembers }) => {
+      const existing = store.getGroup(groupId);
+      if (!existing) {
+        return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+      }
+      const memberIds = deleteMembers ? store.getNodesInGroup(groupId).map((n) => n.id) : [];
+      store.deleteGroup(groupId, { deleteMembers });
+      for (const id of memberIds) snapshotCache.invalidateNode(id);
+      store.emitAgentActivity(
+        "group:deleted",
+        `Agent ${deleteMembers ? "deleted" : "ungrouped"} "${existing.title}"`,
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify({ deleted: true, groupId, deleteMembers }) }],
+      };
+    },
+  );
+
+  server.tool(
+    "inspect_group",
+    "Inspect a group in detail: returns its shared context, every member node's metadata and comment pins, and optional pin-annotated visuals (up to 4 visual members).",
+    {
+      groupId: z.string().min(1),
+      includeVisuals: z.boolean().optional().default(true),
+      includePins: z.boolean().optional().default(true),
+    },
+    async ({ groupId, includeVisuals, includePins }) => {
+      const group = store.getGroup(groupId);
+      if (!group) {
+        return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+      }
+      const members = store.getNodesInGroup(groupId);
+      store.emitAgentActivity("group:inspected", `Agent inspected group "${group.title}"`, { groupId: group.id });
+
+      const lines: string[] = [];
+      lines.push(`Group: ${group.title} (id: ${group.id}, ${members.length} members, ${group.collapsed ? "collapsed" : "expanded"})`);
+      lines.push(`Bounds: (${Math.round(group.x)}, ${Math.round(group.y)}), Size: ${Math.round(group.width)}x${Math.round(group.height)}, Color: ${group.color}`);
+      if (group.description.trim()) {
+        lines.push(`Shared Group Context: ${group.description.trim()}`);
+      }
+      lines.push("");
+      if (members.length === 0) {
+        lines.push("Members: none");
+      } else {
+        for (const member of members) {
+          lines.push(formatNodeDetails(store, member, store.getThreadsForNode(member.id)));
+          lines.push("");
+        }
+      }
+
+      const content: Array<
+        { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+      > = [{ type: "text", text: lines.join("\n").trim() }];
+
+      if (includeVisuals) {
+        let attached = 0;
+        for (const member of members) {
+          if (attached >= 4) break;
+          if (member.type !== "image" && member.type !== "web-preview") continue;
+          try {
+            const visual = await renderVisualForNode(member, includePins);
+            if (visual) {
+              content.push({
+                type: "text",
+                text: `Visual for group member "${member.title}" (id: ${member.id}):`,
+              });
+              content.push({
+                type: "image",
+                data: visual.data,
+                mimeType: visual.mimeType,
+              });
+              attached++;
+            }
+          } catch {
+            // Skip unavailable screenshot
+          }
+        }
+      }
+
+      return { content };
     },
   );
 

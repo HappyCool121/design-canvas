@@ -3,8 +3,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CanvasStore } from "./store.js";
 import { createCanvasMcpServer } from "./mcp.js";
-import { httpUrlSchema, viewportPresetSchema } from "../shared/schemas.js";
-import type { CanvasDocument, CanvasNode, CommentThread } from "../shared/types.js";
+import { groupColorSchema, httpUrlSchema, viewportPresetSchema } from "../shared/schemas.js";
+import type { CanvasDocument, CanvasFocus, CanvasGroup, CanvasNode, CommentThread } from "../shared/types.js";
 
 const SERVER_URL = (process.env.CANVAS_SERVER_URL || "http://localhost:4310").replace(/\/$/, "");
 
@@ -292,6 +292,197 @@ function createProxiedMcpServer(): McpServer {
         body: JSON.stringify(patch),
       });
       return { content: [{ type: "text", text: JSON.stringify(node, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "get_focus",
+    "Read the elements the user has currently highlighted as their Current Focus (nodes, groups, focus cue, and optional visuals).",
+    {
+      includeVisuals: z.boolean().optional().default(true),
+      includePins: z.boolean().optional().default(true),
+    },
+    async ({ includeVisuals, includePins }) => {
+      const doc = await apiJson<CanvasDocument>("/api/canvas");
+      const focusedGroups = doc.focus.groupIds
+        .map((id) => doc.groups.find((g) => g.id === id))
+        .filter((g): g is CanvasGroup => Boolean(g));
+      const directNodes = doc.focus.nodeIds
+        .map((id) => doc.nodes.find((n) => n.id === id))
+        .filter((n): n is CanvasNode => Boolean(n));
+      if (focusedGroups.length === 0 && directNodes.length === 0) {
+        return { content: [{ type: "text", text: "No items are currently highlighted in User Focus." }] };
+      }
+
+      const groupMemberMap = focusedGroups.map((group) => ({
+        group,
+        members: doc.nodes.filter((n) => n.groupId === group.id),
+      }));
+      const seen = new Set(groupMemberMap.flatMap((entry) => entry.members.map((m) => m.id)));
+      const standaloneNodes = directNodes.filter((n) => !seen.has(n.id));
+      const allFocusedNodes = [...groupMemberMap.flatMap((e) => e.members), ...standaloneNodes];
+
+      const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              focus: doc.focus,
+              focusedGroups: groupMemberMap,
+              focusedNodes: standaloneNodes,
+            },
+            null,
+            2,
+          ),
+        },
+      ];
+
+      if (includeVisuals) {
+        let attached = 0;
+        for (const node of allFocusedNodes) {
+          if (attached >= 4) break;
+          if (node.type !== "image" && node.type !== "web-preview") continue;
+          const imgRes = await fetch(
+            `${SERVER_URL}/api/nodes/${encodeURIComponent(node.id)}/annotated?pins=${includePins ? "true" : "false"}`,
+          );
+          if (imgRes.ok) {
+            const buf = Buffer.from(await imgRes.arrayBuffer());
+            content.push({
+              type: "image",
+              data: buf.toString("base64"),
+              mimeType: imgRes.headers.get("content-type") || "image/png",
+            });
+            attached++;
+          }
+        }
+      }
+      return { content };
+    },
+  );
+
+  server.tool(
+    "set_focus",
+    "Highlight one or more nodes and/or groups on the user's canvas as Current Focus.",
+    {
+      nodeIds: z.array(z.string().min(1)).optional().default([]),
+      groupIds: z.array(z.string().min(1)).optional().default([]),
+      note: z.string().max(1000).optional().default(""),
+    },
+    async ({ nodeIds, groupIds, note }) => {
+      const focus = await apiJson<CanvasFocus>("/api/focus", {
+        method: "PUT",
+        body: JSON.stringify({ nodeIds, groupIds, note }),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(focus, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "create_group",
+    "Create a collapsible bounding-box group around existing nodes (or empty) with shared context.",
+    {
+      title: z.string().min(1).default("Group"),
+      description: z.string().optional().default(""),
+      color: groupColorSchema.optional().default("indigo"),
+      nodeIds: z.array(z.string().min(1)).optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      width: z.number().optional(),
+      height: z.number().optional(),
+      collapsed: z.boolean().optional().default(false),
+    },
+    async (args) => {
+      const group = await apiJson<CanvasGroup>("/api/groups", {
+        method: "POST",
+        body: JSON.stringify({ ...args, createdBy: "agent" }),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(group, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "update_group",
+    "Update a group's title, shared context, color, collapsed state, bounds, or members.",
+    {
+      groupId: z.string().min(1),
+      title: z.string().optional(),
+      description: z.string().optional(),
+      color: groupColorSchema.optional(),
+      collapsed: z.boolean().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      width: z.number().optional(),
+      height: z.number().optional(),
+      addNodeIds: z.array(z.string().min(1)).optional(),
+      removeNodeIds: z.array(z.string().min(1)).optional(),
+      fitToMembers: z.boolean().optional(),
+    },
+    async ({ groupId, ...patch }) => {
+      const group = await apiJson<CanvasGroup>(`/api/groups/${encodeURIComponent(groupId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(group, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "delete_group",
+    "Ungroup a bounding-box group (or delete with members if deleteMembers=true).",
+    {
+      groupId: z.string().min(1),
+      deleteMembers: z.boolean().optional().default(false),
+    },
+    async ({ groupId, deleteMembers }) => {
+      const res = await fetch(
+        `${SERVER_URL}/api/groups/${encodeURIComponent(groupId)}?deleteMembers=${deleteMembers ? "true" : "false"}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) {
+        throw new Error(`Canvas server HTTP ${res.status}`);
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ deleted: true, groupId, deleteMembers }) }] };
+    },
+  );
+
+  server.tool(
+    "inspect_group",
+    "Inspect a group in detail with its shared context and all member nodes.",
+    {
+      groupId: z.string().min(1),
+      includeVisuals: z.boolean().optional().default(true),
+      includePins: z.boolean().optional().default(true),
+    },
+    async ({ groupId, includeVisuals, includePins }) => {
+      const doc = await apiJson<CanvasDocument>("/api/canvas");
+      const group = doc.groups.find((g) => g.id === groupId);
+      if (!group) {
+        return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
+      }
+      const members = doc.nodes.filter((n) => n.groupId === groupId);
+      const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
+        { type: "text", text: JSON.stringify({ group, members }, null, 2) },
+      ];
+      if (includeVisuals) {
+        let attached = 0;
+        for (const member of members) {
+          if (attached >= 4) break;
+          if (member.type !== "image" && member.type !== "web-preview") continue;
+          const imgRes = await fetch(
+            `${SERVER_URL}/api/nodes/${encodeURIComponent(member.id)}/annotated?pins=${includePins ? "true" : "false"}`,
+          );
+          if (imgRes.ok) {
+            const buf = Buffer.from(await imgRes.arrayBuffer());
+            content.push({
+              type: "image",
+              data: buf.toString("base64"),
+              mimeType: imgRes.headers.get("content-type") || "image/png",
+            });
+            attached++;
+          }
+        }
+      }
+      return { content };
     },
   );
 

@@ -2,7 +2,11 @@ export type AuthorRole = "human" | "agent";
 
 export type NoteColor = "neutral" | "amber" | "indigo" | "emerald";
 
+export type GroupColor = "slate" | "indigo" | "emerald" | "amber" | "rose" | "violet";
+
 export type CanvasNodeType = "image" | "note" | "web-preview";
+
+export type WebPreviewRenderMode = "auto" | "live" | "baked";
 
 export type ViewportPreset =
   | "desktop"
@@ -36,6 +40,8 @@ export interface BaseNode {
   width: number;
   height: number;
   zIndex: number;
+  /** Optional parent group ID if this node belongs to a CanvasGroup */
+  groupId?: string | null;
   createdBy: AuthorRole;
   createdAt: string;
   updatedAt: string;
@@ -65,6 +71,8 @@ export interface WebPreviewNode extends BaseNode {
   viewportHeight: number;
   /** When false (default), dragging corners/edges reflows the viewport freely; when true, preserves aspect ratio and scales proportionally */
   aspectLocked?: boolean;
+  /** Per-node rendering preference: auto (dynamic culling/baking), live (prefer live when visible), baked (frozen PNG snapshot) */
+  renderMode?: WebPreviewRenderMode;
   /** Incremented whenever source updates or user clicks reload */
   revision: number;
 }
@@ -106,12 +114,39 @@ export interface CommentThread {
   updatedAt: string;
 }
 
+export interface CanvasGroup {
+  id: string;
+  title: string;
+  /** Shared design context sent to AI agents together with all member nodes */
+  description: string;
+  color: GroupColor;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  collapsed: boolean;
+  zIndex: number;
+  createdBy: AuthorRole;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CanvasFocus {
+  nodeIds: string[];
+  groupIds: string[];
+  /** Optional short focus instruction for the agent */
+  note: string;
+  updatedAt: string;
+}
+
 export interface CanvasDocument {
   id: string;
   name: string;
   nextPinNumber: number;
   nodes: CanvasNode[];
+  groups: CanvasGroup[];
   threads: CommentThread[];
+  focus: CanvasFocus;
   updatedAt: string;
 }
 
@@ -120,6 +155,7 @@ export interface AgentActivityEvent {
   action: string;
   detail: string;
   nodeId?: string;
+  groupId?: string;
   threadId?: string;
   timestamp: string;
 }

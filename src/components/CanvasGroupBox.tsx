@@ -1,0 +1,718 @@
+import { memo, useEffect, useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Crosshair,
+  FolderOpen,
+  Globe,
+  Image as ImageIcon,
+  Maximize2,
+  StickyNote,
+  Ungroup,
+} from "lucide-react";
+import type { CanvasGroup, CanvasNode, GroupColor } from "../../shared/types";
+import type { CanvasTool } from "../store/useCanvasStore";
+
+interface CanvasGroupBoxProps {
+  group: CanvasGroup;
+  members: CanvasNode[];
+  openPinCount: number;
+  zoom: number;
+  tool: CanvasTool;
+  selected: boolean;
+  isFocused: boolean;
+  isDimmed: boolean;
+  isDropTarget: boolean;
+  onSelect: () => void;
+  onBringToFront: () => void;
+  onLocalMoveWithMembers: (nextX: number, nextY: number, dx: number, dy: number) => void;
+  onLocalPatch: (patch: Partial<CanvasGroup>) => void;
+  onPersistPatch: (patch: Record<string, unknown>) => void;
+  onToggleCollapse: () => void;
+  onToggleFocus: () => void;
+  onUngroup: () => void;
+  onOpenContextModal: () => void;
+  onInteractionChange: (active: boolean) => void;
+}
+
+type ResizeHandle = "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w";
+
+const GROUP_THEMES: Record<
+  GroupColor,
+  {
+    fill: string;
+    border: string;
+    borderSelected: string;
+    headerBg: string;
+    headerText: string;
+    dot: string;
+    accentBar: string;
+  }
+> = {
+  indigo: {
+    fill: "bg-indigo-500/[0.045]",
+    border: "border-indigo-300/80",
+    borderSelected: "border-indigo-500 ring-2 ring-indigo-500/20",
+    headerBg: "bg-indigo-600 text-white",
+    headerText: "text-indigo-900",
+    dot: "bg-indigo-500",
+    accentBar: "bg-indigo-500",
+  },
+  emerald: {
+    fill: "bg-emerald-500/[0.045]",
+    border: "border-emerald-300/80",
+    borderSelected: "border-emerald-500 ring-2 ring-emerald-500/20",
+    headerBg: "bg-emerald-600 text-white",
+    headerText: "text-emerald-900",
+    dot: "bg-emerald-500",
+    accentBar: "bg-emerald-500",
+  },
+  amber: {
+    fill: "bg-amber-500/[0.05]",
+    border: "border-amber-300/85",
+    borderSelected: "border-amber-500 ring-2 ring-amber-500/20",
+    headerBg: "bg-amber-500 text-white",
+    headerText: "text-amber-900",
+    dot: "bg-amber-400",
+    accentBar: "bg-amber-400",
+  },
+  violet: {
+    fill: "bg-violet-500/[0.045]",
+    border: "border-violet-300/80",
+    borderSelected: "border-violet-500 ring-2 ring-violet-500/20",
+    headerBg: "bg-violet-600 text-white",
+    headerText: "text-violet-900",
+    dot: "bg-violet-500",
+    accentBar: "bg-violet-500",
+  },
+  rose: {
+    fill: "bg-rose-500/[0.045]",
+    border: "border-rose-300/80",
+    borderSelected: "border-rose-500 ring-2 ring-rose-500/20",
+    headerBg: "bg-rose-600 text-white",
+    headerText: "text-rose-900",
+    dot: "bg-rose-500",
+    accentBar: "bg-rose-500",
+  },
+  slate: {
+    fill: "bg-slate-500/[0.045]",
+    border: "border-slate-300/90",
+    borderSelected: "border-slate-600 ring-2 ring-slate-500/20",
+    headerBg: "bg-slate-700 text-white",
+    headerText: "text-slate-800",
+    dot: "bg-slate-500",
+    accentBar: "bg-slate-500",
+  },
+};
+
+const COLOR_ORDER: GroupColor[] = ["indigo", "violet", "emerald", "amber", "rose", "slate"];
+
+export const CanvasGroupBox = memo(function CanvasGroupBox({
+  group,
+  members,
+  openPinCount,
+  zoom,
+  tool,
+  selected,
+  isFocused,
+  isDimmed,
+  isDropTarget,
+  onSelect,
+  onBringToFront,
+  onLocalMoveWithMembers,
+  onLocalPatch,
+  onPersistPatch,
+  onToggleCollapse,
+  onToggleFocus,
+  onUngroup,
+  onOpenContextModal,
+  onInteractionChange,
+}: CanvasGroupBoxProps) {
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(group.title);
+  const [descDraft, setDescDraft] = useState(group.description);
+  const [contextExpanded, setContextExpanded] = useState(false);
+
+  useEffect(() => {
+    setTitleDraft(group.title);
+  }, [group.title]);
+
+  useEffect(() => {
+    setDescDraft(group.description);
+  }, [group.description]);
+
+  const theme = GROUP_THEMES[group.color] ?? GROUP_THEMES.indigo;
+
+  const commitTitle = () => {
+    setEditingTitle(false);
+    const trimmed = titleDraft.trim();
+    if (trimmed && trimmed !== group.title) {
+      onLocalPatch({ title: trimmed });
+      onPersistPatch({ title: trimmed });
+    } else {
+      setTitleDraft(group.title);
+    }
+  };
+
+  const commitDescription = () => {
+    if (descDraft !== group.description) {
+      onLocalPatch({ description: descDraft });
+      onPersistPatch({ description: descDraft });
+    }
+  };
+
+  const startDrag = (e: React.PointerEvent) => {
+    if (e.button !== 0 || tool === "hand" || tool === "comment") return;
+    e.stopPropagation();
+    onSelect();
+    onBringToFront();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = group.x;
+    const origY = group.y;
+    let prevDx = 0;
+    let prevDy = 0;
+    let totalDx = 0;
+    let totalDy = 0;
+    let moved = false;
+
+    onInteractionChange(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = Math.round((ev.clientX - startX) / zoom);
+      const dy = Math.round((ev.clientY - startY) / zoom);
+      if (!moved && Math.hypot(dx, dy) < 2) return;
+      moved = true;
+      const stepDx = dx - prevDx;
+      const stepDy = dy - prevDy;
+      if (stepDx === 0 && stepDy === 0) return;
+      prevDx = dx;
+      prevDy = dy;
+      totalDx = dx;
+      totalDy = dy;
+      onLocalMoveWithMembers(origX + dx, origY + dy, stepDx, stepDy);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      onInteractionChange(false);
+      if (moved) {
+        onPersistPatch({
+          x: origX + totalDx,
+          y: origY + totalDy,
+          moveMembersDelta: { dx: totalDx, dy: totalDy },
+          bringToFront: true,
+        });
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const startResize = (handle: ResizeHandle, e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    onSelect();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = group.x;
+    const origY = group.y;
+    const origW = group.width;
+    const origH = group.height;
+    let latest = { x: origX, y: origY, width: origW, height: origH };
+
+    onInteractionChange(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startX) / zoom;
+      const dy = (ev.clientY - startY) / zoom;
+      let nextW = origW;
+      let nextH = origH;
+      if (handle.includes("e")) nextW = origW + dx;
+      if (handle.includes("w")) nextW = origW - dx;
+      if (handle.includes("s")) nextH = origH + dy;
+      if (handle.includes("n")) nextH = origH - dy;
+
+      nextW = Math.max(260, nextW);
+      nextH = Math.max(180, nextH);
+
+      const nextX = handle.includes("w") ? origX + (origW - nextW) : origX;
+      const nextY = handle.includes("n") ? origY + (origH - nextH) : origY;
+      latest = {
+        x: Math.round(nextX),
+        y: Math.round(nextY),
+        width: Math.round(nextW),
+        height: Math.round(nextH),
+      };
+      onLocalPatch(latest);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      onInteractionChange(false);
+      onPersistPatch(latest);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const imageCount = members.filter((m) => m.type === "image").length;
+  const previewCount = members.filter((m) => m.type === "web-preview").length;
+  const noteCount = members.filter((m) => m.type === "note").length;
+  const previewImages = members.filter((m) => m.type === "image").slice(0, 3);
+
+  // Collapsed Compact Card View (unmounts all heavy child nodes & iframes!)
+  if (group.collapsed) {
+    return (
+      <div
+        data-group-id={group.id}
+        data-group-collapsed="true"
+        style={{
+          left: group.x,
+          top: group.y,
+          width: 320,
+          zIndex: 40 + group.zIndex,
+        }}
+        className={`canvas-node-contain absolute select-none transition-opacity ${
+          isDimmed ? "opacity-35" : "opacity-100"
+        }`}
+      >
+        <div
+          onPointerDown={startDrag}
+          className={`overflow-hidden rounded-2xl border bg-white shadow-lg shadow-slate-900/8 transition-shadow ${
+            isFocused
+              ? "border-amber-500 focus-spotlight-ring"
+              : selected
+                ? theme.borderSelected
+                : "border-slate-200/90 hover:border-slate-300"
+          } ${tool === "hand" ? "cursor-grab" : "cursor-move"}`}
+        >
+          {/* Colored Top Accent */}
+          <div className={`h-1.5 w-full ${theme.accentBar}`} />
+
+          <div className="p-3.5">
+            {/* Header Row */}
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${theme.headerBg} shadow-xs`}>
+                  <FolderOpen className="h-3.5 w-3.5" />
+                </span>
+                <div className="min-w-0">
+                  {editingTitle ? (
+                    <input
+                      autoFocus
+                      value={titleDraft}
+                      onChange={(e) => setTitleDraft(e.target.value)}
+                      onBlur={commitTitle}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") commitTitle();
+                        if (e.key === "Escape") {
+                          setTitleDraft(group.title);
+                          setEditingTitle(false);
+                        }
+                      }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="w-full rounded border border-indigo-400 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-900 outline-none"
+                    />
+                  ) : (
+                    <div
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setEditingTitle(true);
+                      }}
+                      title="Double-click to rename group"
+                      className="truncate text-sm font-semibold text-slate-900"
+                    >
+                      {group.title}
+                    </div>
+                  )}
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-slate-500">
+                    <span>
+                      {members.length} {members.length === 1 ? "item" : "items"} collapsed
+                    </span>
+                    {openPinCount > 0 && (
+                      <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 font-semibold text-indigo-700">
+                        {openPinCount} {openPinCount === 1 ? "pin" : "pins"}
+                      </span>
+                    )}
+                    {isFocused && (
+                      <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.2 font-semibold text-amber-800">
+                        <Crosshair className="h-2.5 w-2.5" />
+                        Focused
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                className="flex shrink-0 items-center gap-1"
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleFocus();
+                  }}
+                  title={isFocused ? "Remove group from Agent Focus" : "Highlight group for Agent Focus (F)"}
+                  className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+                    isFocused
+                      ? "bg-amber-100 text-amber-700"
+                      : "bg-slate-100 text-slate-500 hover:bg-amber-50 hover:text-amber-700"
+                  }`}
+                >
+                  <Crosshair className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleCollapse();
+                  }}
+                  title="Expand group"
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 transition-colors cursor-pointer"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>Expand</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Member Summary Pills & Mini Thumbnails */}
+            {members.length > 0 && (
+              <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  {previewCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
+                      <Globe className="h-3 w-3 text-emerald-600" />
+                      {previewCount}
+                    </span>
+                  )}
+                  {imageCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
+                      <ImageIcon className="h-3 w-3 text-indigo-600" />
+                      {imageCount}
+                    </span>
+                  )}
+                  {noteCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
+                      <StickyNote className="h-3 w-3 text-amber-500" />
+                      {noteCount}
+                    </span>
+                  )}
+                </div>
+
+                {previewImages.length > 0 && (
+                  <div className="flex -space-x-1.5">
+                    {previewImages.map((img) =>
+                      img.type === "image" ? (
+                        <img
+                          key={img.id}
+                          src={img.assetUrl}
+                          alt={img.title}
+                          className="h-6 w-6 rounded-md object-cover ring-2 ring-white"
+                        />
+                      ) : null,
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Shared Group Context Snippet */}
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="mt-2.5 flex items-start justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-2.5 py-2"
+            >
+              <button
+                type="button"
+                onClick={onOpenContextModal}
+                className="min-w-0 flex-1 text-left text-[11px] leading-relaxed text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                <span className="font-semibold text-slate-400">Group Context: </span>
+                {group.description.trim() ? (
+                  <span className="line-clamp-2">{group.description}</span>
+                ) : (
+                  <span className="italic text-slate-400">Add shared instructions for the agent…</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenContextModal}
+                title="Edit shared group context"
+                className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-white hover:text-indigo-600 cursor-pointer"
+              >
+                <Maximize2 className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Expanded Bounding Box View
+  return (
+    <div
+      data-group-id={group.id}
+      data-group-collapsed="false"
+      style={{
+        left: group.x,
+        top: group.y,
+        width: group.width,
+        height: group.height,
+        zIndex: group.zIndex,
+      }}
+      onPointerDown={startDrag}
+      className={`canvas-node-contain group/groupbox absolute rounded-3xl border-2 transition-shadow select-none ${
+        theme.fill
+      } ${
+        isDropTarget
+          ? "border-indigo-500 border-dashed bg-indigo-500/10 ring-4 ring-indigo-400/25"
+          : isFocused
+            ? "border-amber-500 focus-spotlight-ring"
+            : selected
+              ? theme.borderSelected
+              : `${theme.border} border-dashed hover:border-solid`
+      } ${isDimmed ? "opacity-35" : "opacity-100"} ${
+        tool === "hand" ? "cursor-grab" : "cursor-move"
+      }`}
+    >
+      {/* Floating Group Header Bar */}
+      <div
+        onPointerDown={startDrag}
+        className="absolute -top-10 left-0 right-0 flex items-center justify-between gap-2 px-1"
+      >
+        <div className="flex min-w-0 items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/95 px-2.5 py-1 shadow-xs">
+          <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${theme.dot}`} />
+          {editingTitle ? (
+            <input
+              autoFocus
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={commitTitle}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitTitle();
+                if (e.key === "Escape") {
+                  setTitleDraft(group.title);
+                  setEditingTitle(false);
+                }
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="w-40 rounded border border-indigo-400 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-900 outline-none"
+            />
+          ) : (
+            <span
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setEditingTitle(true);
+              }}
+              title="Double-click to rename group"
+              className={`max-w-52 truncate text-xs font-semibold ${theme.headerText}`}
+            >
+              {group.title}
+            </span>
+          )}
+          <span className="rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] font-semibold text-slate-500">
+            {members.length} {members.length === 1 ? "item" : "items"}
+          </span>
+          {openPinCount > 0 && (
+            <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700">
+              {openPinCount} {openPinCount === 1 ? "pin" : "pins"}
+            </span>
+          )}
+          {isFocused && (
+            <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.2 text-[10px] font-semibold text-amber-800">
+              <Crosshair className="h-2.5 w-2.5" />
+              Focused
+            </span>
+          )}
+        </div>
+
+        {/* Group Actions */}
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="flex shrink-0 items-center gap-1 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xs"
+        >
+          {/* Color Swatches when selected */}
+          {selected && (
+            <div className="mr-1 flex items-center gap-1 px-1">
+              {COLOR_ORDER.map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  onClick={() => {
+                    onLocalPatch({ color });
+                    onPersistPatch({ color });
+                  }}
+                  title={`Group color: ${color}`}
+                  className={`h-2.5 w-2.5 rounded-full ${GROUP_THEMES[color].dot} cursor-pointer ${
+                    group.color === color ? "ring-2 ring-slate-700 ring-offset-1" : ""
+                  }`}
+                />
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleFocus}
+            title={isFocused ? "Remove group from Agent Focus" : "Highlight group for Agent Focus (F)"}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+              isFocused
+                ? "bg-amber-500 text-white shadow-2xs"
+                : "text-slate-600 hover:bg-amber-50 hover:text-amber-700"
+            }`}
+          >
+            <Crosshair className="h-3 w-3" />
+            <span className="hidden sm:inline">{isFocused ? "Focused" : "Focus"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            title="Collapse group (also unmounts heavy previews inside)"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Collapse</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onUngroup}
+            title="Ungroup items (keeps all items inside)"
+            className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition-colors cursor-pointer"
+          >
+            <Ungroup className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Drop Target Hint */}
+      {isDropTarget && (
+        <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+          <span className="rounded-full bg-indigo-600 px-3 py-1 text-[11px] font-semibold text-white shadow-md">
+            Drop to add into &ldquo;{group.title}&rdquo;
+          </span>
+        </div>
+      )}
+
+      {/* Empty Group Hint */}
+      {members.length === 0 && !isDropTarget && (
+        <div className="pointer-events-none flex h-full w-full flex-col items-center justify-center px-6 text-center">
+          <Code2 className="h-5 w-5 text-slate-400/70" />
+          <p className="mt-1.5 text-xs font-medium text-slate-500">
+            Drag items into this group or select items and press ⌘G
+          </p>
+        </div>
+      )}
+
+      {/* Shared Group Context Bar (bottom edge of bounding box) */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="absolute bottom-2.5 left-3 right-3 rounded-xl border border-slate-200/90 bg-white/92 px-2.5 py-1.5 shadow-xs"
+      >
+        <div className="flex items-start gap-2">
+          <span className="mt-0.5 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Group Context
+          </span>
+          {contextExpanded ? (
+            <textarea
+              rows={3}
+              value={descDraft}
+              onChange={(e) => setDescDraft(e.target.value)}
+              onBlur={commitDescription}
+              onFocus={onSelect}
+              placeholder="Shared context for the agent covering all items in this group…"
+              className="min-w-0 flex-1 resize-y rounded-lg border border-slate-200 bg-slate-50/70 px-2 py-1 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
+            />
+          ) : (
+            <input
+              value={descDraft}
+              onChange={(e) => setDescDraft(e.target.value)}
+              onBlur={commitDescription}
+              onFocus={onSelect}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.currentTarget.blur();
+                }
+              }}
+              placeholder="Attach shared context so the agent interprets everything in this box together…"
+              className="min-w-0 flex-1 bg-transparent text-xs text-slate-700 placeholder:text-slate-400 focus:outline-none"
+            />
+          )}
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => setContextExpanded((v) => !v)}
+              title={contextExpanded ? "Collapse group context" : "Expand group context"}
+              className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
+            >
+              {contextExpanded ? (
+                <ChevronUp className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenContextModal}
+              title="Open spacious Group Context editor"
+              className="rounded-md p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-600 cursor-pointer"
+            >
+              <Maximize2 className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Resize Handles when selected */}
+      {selected && tool === "select" && (
+        <>
+          {(["nw", "ne", "sw", "se"] as const).map((corner) => {
+            const posClass =
+              corner === "nw"
+                ? "-left-1.5 -top-1.5 cursor-nwse-resize"
+                : corner === "ne"
+                  ? "-right-1.5 -top-1.5 cursor-nesw-resize"
+                  : corner === "sw"
+                    ? "-bottom-1.5 -left-1.5 cursor-nesw-resize"
+                    : "-bottom-1.5 -right-1.5 cursor-nwse-resize";
+            return (
+              <div
+                key={corner}
+                onPointerDown={(e) => startResize(corner, e)}
+                className={`absolute z-20 h-3 w-3 rounded-full border-2 border-indigo-600 bg-white shadow-sm ${posClass}`}
+              />
+            );
+          })}
+          <div
+            onPointerDown={(e) => startResize("e", e)}
+            className="absolute -right-1.5 top-1/2 z-20 h-10 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ew-resize"
+          />
+          <div
+            onPointerDown={(e) => startResize("w", e)}
+            className="absolute -left-1.5 top-1/2 z-20 h-10 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ew-resize"
+          />
+          <div
+            onPointerDown={(e) => startResize("s", e)}
+            className="absolute -bottom-1.5 left-1/2 z-20 h-2.5 w-10 -translate-x-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ns-resize"
+          />
+          <div
+            onPointerDown={(e) => startResize("n", e)}
+            className="absolute -top-1.5 left-1/2 z-20 h-2.5 w-10 -translate-x-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ns-resize"
+          />
+        </>
+      )}
+    </div>
+  );
+});

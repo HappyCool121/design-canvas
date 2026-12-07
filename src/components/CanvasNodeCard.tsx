@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Crosshair,
   ExternalLink,
   Globe,
   Image as ImageIcon,
@@ -11,14 +12,14 @@ import {
   MessageSquarePlus,
   Monitor,
   MousePointerClick,
-  PenTool,
   RefreshCw,
   Smartphone,
-  Sparkles,
+  Snowflake,
   StickyNote,
   Tablet,
   Trash2,
   Unlock,
+  Zap,
 } from "lucide-react";
 import {
   VIEWPORT_PRESET_SIZES,
@@ -37,17 +38,28 @@ interface CanvasNodeCardProps {
   zoom: number;
   tool: CanvasTool;
   selected: boolean;
+  isFocused: boolean;
+  isDimmed: boolean;
   showPins: boolean;
   activeThreadId: string | null;
   draftPoint: { nx: number; ny: number } | null;
-  onSelect: () => void;
+  shouldMountLive: boolean;
+  isNavigating: boolean;
+  snapshotReason: "frozen" | "eco" | "lod" | "budget" | "offscreen" | null;
+  onSelect: (additive: boolean) => void;
   onBringToFront: () => void;
   onLocalPatch: (patch: Partial<CanvasNode>) => void;
   onPersistPatch: (patch: Record<string, unknown>) => void;
+  onDragMove?: (nodeId: string, nextX: number, nextY: number, dx: number, dy: number) => void;
+  onDragEnd?: (nodeId: string, finalX: number, finalY: number, dx: number, dy: number) => void;
   onDelete: () => void;
+  onToggleFocus: () => void;
+  onInteractiveChange?: (nodeId: string, active: boolean) => void;
+  onHoverChange?: (nodeId: string, hovered: boolean) => void;
   onPinClick: (threadId: string) => void;
   onDropPin: (nx: number, ny: number) => void;
   onSwitchToComment: () => void;
+  onSwitchToSelect: () => void;
   onOpenContextModal: () => void;
   onInteractionChange: (active: boolean) => void;
 }
@@ -90,23 +102,34 @@ const QUICK_PRESETS: { id: ViewportPreset; label: string; icon: typeof Monitor }
   { id: "mobile", label: "Mobile (390×844)", icon: Smartphone },
 ];
 
-export function CanvasNodeCard({
+export const CanvasNodeCard = memo(function CanvasNodeCard({
   node,
   threads,
   zoom,
   tool,
   selected,
+  isFocused,
+  isDimmed,
   showPins,
   activeThreadId,
   draftPoint,
+  shouldMountLive,
+  isNavigating,
+  snapshotReason,
   onSelect,
   onBringToFront,
   onLocalPatch,
   onPersistPatch,
+  onDragMove,
+  onDragEnd,
   onDelete,
+  onToggleFocus,
+  onInteractiveChange,
+  onHoverChange,
   onPinClick,
   onDropPin,
   onSwitchToComment,
+  onSwitchToSelect,
   onOpenContextModal,
   onInteractionChange,
 }: CanvasNodeCardProps) {
@@ -117,6 +140,7 @@ export function CanvasNodeCard({
   const [noteDraft, setNoteDraft] = useState(node.type === "note" ? node.content : "");
   const [interactive, setInteractive] = useState(false);
   const [contextExpanded, setContextExpanded] = useState(false);
+  const [snapshotNonce, setSnapshotNonce] = useState(0);
 
   useEffect(() => {
     setTitleDraft(node.title);
@@ -132,21 +156,32 @@ export function CanvasNodeCard({
     }
   }, [node]);
 
-  // Automatically leave interactive browsing mode when switching to Comment or Hand tools
+  // Automatically leave interactive browsing mode when switching to Comment or Hand tools or deselecting
   useEffect(() => {
-    if (tool === "comment" || tool === "hand") {
+    if (tool === "comment" || tool === "hand" || !selected) {
       setInteractive(false);
     }
-  }, [tool]);
+  }, [tool, selected]);
 
   const effectiveInteractive = node.type === "web-preview" && interactive && tool === "select";
+
+  useEffect(() => {
+    if (node.type === "web-preview") {
+      onInteractiveChange?.(node.id, effectiveInteractive);
+    }
+  }, [node.id, node.type, effectiveInteractive, onInteractiveChange]);
+
   const isAspectLocked = node.type === "web-preview" ? Boolean(node.aspectLocked) : node.type === "image";
 
   const startDrag = (e: React.PointerEvent) => {
     if (e.button !== 0 || tool === "hand" || tool === "comment") return;
     e.stopPropagation();
-    onSelect();
+    const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+    if (additive || !selected) {
+      onSelect(additive);
+    }
     onBringToFront();
+    if (additive) return;
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -155,25 +190,38 @@ export function CanvasNodeCard({
     let moved = false;
     let latestX = origX;
     let latestY = origY;
-
-    onInteractionChange(true);
+    let totalDx = 0;
+    let totalDy = 0;
 
     const onMove = (ev: PointerEvent) => {
       const dx = (ev.clientX - startX) / zoom;
       const dy = (ev.clientY - startY) / zoom;
-      if (!moved && Math.hypot(dx, dy) < 2) return;
-      moved = true;
+      if (!moved && Math.hypot(dx, dy) < 3) return;
+      if (!moved) {
+        moved = true;
+        onInteractionChange(true);
+      }
+      totalDx = Math.round(dx);
+      totalDy = Math.round(dy);
       latestX = Math.round(origX + dx);
       latestY = Math.round(origY + dy);
-      onLocalPatch({ x: latestX, y: latestY });
+      if (onDragMove) {
+        onDragMove(node.id, latestX, latestY, totalDx, totalDy);
+      } else {
+        onLocalPatch({ x: latestX, y: latestY });
+      }
     };
 
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      onInteractionChange(false);
       if (moved) {
-        onPersistPatch({ x: latestX, y: latestY, bringToFront: true });
+        onInteractionChange(false);
+        if (onDragEnd) {
+          onDragEnd(node.id, latestX, latestY, totalDx, totalDy);
+        } else {
+          onPersistPatch({ x: latestX, y: latestY, bringToFront: true });
+        }
       }
     };
 
@@ -184,7 +232,7 @@ export function CanvasNodeCard({
   const startResize = (handle: ResizeHandle, e: React.PointerEvent) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    onSelect();
+    onSelect(false);
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -373,6 +421,16 @@ export function CanvasNodeCard({
     onPersistPatch({ aspectLocked: nextLocked });
   };
 
+  const toggleFrozenRenderMode = () => {
+    if (node.type !== "web-preview") return;
+    const nextMode = node.renderMode === "baked" ? "auto" : "baked";
+    if (nextMode === "baked") {
+      setInteractive(false);
+    }
+    onLocalPatch({ renderMode: nextMode });
+    onPersistPatch({ renderMode: nextMode });
+  };
+
   const openThreadCount = threads.filter((t) => t.status === "open").length;
   const noteTheme = node.type === "note" ? NOTE_THEMES[node.color] : null;
   const previewScalePct =
@@ -391,17 +449,36 @@ export function CanvasNodeCard({
 
   const showEdgeHandles =
     selected && tool === "select" && (node.type === "web-preview" || node.type === "note");
+  const isNarrowPreview = node.type === "web-preview" && node.width < 460;
+  const sourceLabel =
+    node.type === "web-preview"
+      ? node.source.kind === "url"
+        ? (() => {
+            try {
+              const u = new URL(node.source.url);
+              return u.host + (u.pathname !== "/" ? u.pathname : "");
+            } catch {
+              return node.source.url;
+            }
+          })()
+        : "HTML"
+      : "";
 
   return (
     <div
       data-node-id={node.id}
+      data-focused={isFocused ? "true" : "false"}
+      onMouseEnter={node.type === "web-preview" ? () => onHoverChange?.(node.id, true) : undefined}
+      onMouseLeave={node.type === "web-preview" ? () => onHoverChange?.(node.id, false) : undefined}
       style={{
         left: node.x,
         top: node.y,
         width: node.width,
-        zIndex: node.zIndex,
+        zIndex: 20 + node.zIndex,
       }}
-      className="group/node absolute select-none"
+      className={`canvas-node-contain group/node absolute select-none transition-opacity ${
+        isDimmed ? "opacity-35" : "opacity-100"
+      }`}
     >
       {/* Floating Node Header */}
       <div
@@ -454,23 +531,23 @@ export function CanvasNodeCard({
             </span>
           )}
 
-          {node.createdBy === "agent" && (
-            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-              <Sparkles className="h-2.5 w-2.5" />
-              Agent
-            </span>
-          )}
-
           {openThreadCount > 0 && (
             <span className="inline-flex shrink-0 items-center rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
               {openThreadCount} {openThreadCount === 1 ? "pin" : "pins"}
+            </span>
+          )}
+
+          {isFocused && (
+            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+              <Crosshair className="h-2.5 w-2.5" />
+              Focused
             </span>
           )}
         </div>
 
         <div
           className={`flex shrink-0 items-center gap-1 transition-opacity ${
-            selected ? "opacity-100" : "opacity-0 group-hover/node:opacity-100"
+            selected || isFocused ? "opacity-100" : "opacity-0 group-hover/node:opacity-100"
           }`}
         >
           {node.type === "note" && (
@@ -499,8 +576,25 @@ export function CanvasNodeCard({
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
+              onToggleFocus();
+            }}
+            title={isFocused ? "Remove from Agent Focus (F)" : "Highlight for Agent Focus (F)"}
+            className={`rounded-md p-1 shadow-xs ring-1 transition-colors cursor-pointer ${
+              isFocused
+                ? "bg-amber-500 text-white ring-amber-500"
+                : "bg-white/90 text-slate-500 ring-slate-200/80 hover:text-amber-600"
+            }`}
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
               setInteractive(false);
-              onSelect();
+              onSelect(false);
               onSwitchToComment();
             }}
             title="Pin a comment on this item (C)"
@@ -528,23 +622,70 @@ export function CanvasNodeCard({
       {node.type === "web-preview" && (
         <div
           onPointerDown={startDrag}
-          className="mb-1.5 flex items-center justify-between gap-1.5 rounded-xl border border-slate-200/90 bg-white/95 px-2 py-1.5 shadow-xs backdrop-blur-xs"
+          data-preview-chrome={isNarrowPreview ? "compact" : "wide"}
+          className={`canvas-heavy-chrome mb-1.5 rounded-xl border border-slate-200/90 bg-white/95 shadow-xs backdrop-blur-xs ${
+            isNarrowPreview ? "flex flex-col gap-1.5 p-2" : "flex items-center justify-between gap-2 px-2 py-1.5"
+          }`}
         >
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-              {node.source.kind === "url" ? node.source.url : "HTML"}
-            </span>
-            <span className="hidden sm:inline shrink-0 text-[10px] font-medium text-slate-400">
-              {node.viewportWidth}×{node.viewportHeight} · {previewScalePct}%
-            </span>
+          {/* Row 1 (or Left side on wide cards): Source + Viewport Info (+ Reload/Open on narrow cards) */}
+          <div className="flex min-w-0 items-center justify-between gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                title={node.source.kind === "url" ? node.source.url : "Inline HTML prototype"}
+                className="max-w-[150px] truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600"
+              >
+                {sourceLabel}
+              </span>
+              <span className="shrink-0 text-[10px] font-medium text-slate-400">
+                {node.viewportWidth}×{node.viewportHeight} · {previewScalePct}%
+              </span>
+            </div>
+
+            {isNarrowPreview && (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                className="flex shrink-0 items-center gap-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSnapshotNonce((n) => n + 1);
+                    onPersistPatch({ bumpRevision: true });
+                  }}
+                  title="Reload preview & re-bake snapshot"
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                </button>
+                {previewOpenHref && (
+                  <a
+                    href={previewOpenHref}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="Open preview in new tab"
+                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
+            )}
           </div>
 
+          {/* Row 2 (or Right side on wide cards): Controls Strip with safe horizontal scroll */}
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className="flex shrink-0 items-center gap-1"
+            onWheel={(e) => {
+              if (isNarrowPreview && e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
+                e.stopPropagation();
+              }
+            }}
+            className={`no-scrollbar flex items-center gap-1 overflow-x-auto ${
+              isNarrowPreview ? "justify-between border-t border-slate-100 pt-1.5" : "shrink-0"
+            }`}
           >
             {/* Quick Device Presets */}
-            <div className="flex items-center rounded-lg bg-slate-100 p-0.5">
+            <div className="flex shrink-0 items-center rounded-lg bg-slate-100 p-0.5">
               {QUICK_PRESETS.map((p) => {
                 const Icon = p.icon;
                 const active = node.viewportPreset === p.id;
@@ -578,76 +719,111 @@ export function CanvasNodeCard({
               </button>
             </div>
 
-            {/* Aspect Ratio Lock / Unlock Toggle */}
-            <button
-              type="button"
-              onClick={toggleAspectLock}
-              data-aspect-lock={isAspectLocked ? "locked" : "unlocked"}
-              title={
-                isAspectLocked
-                  ? "Aspect ratio locked (proportional scaling) — click to allow free reflow"
-                  : "Aspect ratio unlocked (drag corners/edges to reflow viewport) — click to lock aspect ratio"
-              }
-              className={`rounded-lg p-1 transition-colors cursor-pointer ${
-                isAspectLocked
-                  ? "bg-indigo-100 text-indigo-700"
-                  : "bg-slate-100 text-slate-500 hover:bg-slate-200/80 hover:text-slate-800"
-              }`}
-            >
-              {isAspectLocked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              {/* Aspect Ratio Lock / Unlock Toggle */}
+              <button
+                type="button"
+                onClick={toggleAspectLock}
+                data-aspect-lock={isAspectLocked ? "locked" : "unlocked"}
+                title={
+                  isAspectLocked
+                    ? "Aspect ratio locked (proportional scaling) — click to allow free reflow"
+                    : "Aspect ratio unlocked (drag corners/edges to reflow viewport) — click to lock aspect ratio"
+                }
+                className={`rounded-lg p-1 transition-colors cursor-pointer ${
+                  isAspectLocked
+                    ? "bg-indigo-100 text-indigo-700"
+                    : "bg-slate-100 text-slate-500 hover:bg-slate-200/80 hover:text-slate-800"
+                }`}
+              >
+                {isAspectLocked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+              </button>
 
-            {/* Interact vs Annotate Toggle */}
-            <button
-              type="button"
-              onClick={() => {
-                onSelect();
-                setInteractive((v) => !v);
-              }}
-              title={
-                effectiveInteractive
-                  ? "Currently interacting inside the page — click to switch back to Annotate/Drag"
-                  : "Switch to Interact mode to click & scroll inside the live website"
-              }
-              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-                effectiveInteractive
-                  ? "bg-emerald-600 text-white shadow-xs"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200/80"
-              }`}
-            >
-              {effectiveInteractive ? (
+              {/* Freeze / Live Baking Toggle */}
+              <button
+                type="button"
+                onClick={toggleFrozenRenderMode}
+                data-render-mode={node.renderMode ?? "auto"}
+                title={
+                  node.renderMode === "baked"
+                    ? "Frozen as static PNG snapshot (0% GPU) — click to resume dynamic Live rendering"
+                    : shouldMountLive
+                      ? "Running Live — click to freeze as baked PNG snapshot to save GPU"
+                      : "Auto-Baked snapshot — click to toggle explicit Freeze"
+                }
+                className={`rounded-lg p-1 transition-colors cursor-pointer ${
+                  node.renderMode === "baked"
+                    ? "bg-sky-100 text-sky-700"
+                    : shouldMountLive
+                      ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                      : "bg-slate-100 text-slate-500 hover:bg-slate-200/80"
+                }`}
+              >
+                {node.renderMode === "baked" ? (
+                  <Snowflake className="h-3 w-3" />
+                ) : (
+                  <Zap className="h-3 w-3" />
+                )}
+              </button>
+
+              {/* Interact Mode Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !effectiveInteractive;
+                  onSelect(false);
+                  if (next) {
+                    onSwitchToSelect();
+                    if (node.renderMode === "baked") {
+                      onLocalPatch({ renderMode: "auto" });
+                      onPersistPatch({ renderMode: "auto" });
+                    }
+                  }
+                  setInteractive(next);
+                }}
+                title={
+                  effectiveInteractive
+                    ? "Interacting inside live preview — click (or click outside) to exit"
+                    : "Click to interact inside this preview (or double-click the preview)"
+                }
+                className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  effectiveInteractive
+                    ? "bg-emerald-600 text-white shadow-xs"
+                    : "bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700"
+                }`}
+              >
+                <MousePointerClick className="h-3 w-3" />
+                <span>{effectiveInteractive ? "Interacting" : "Interact"}</span>
+              </button>
+
+              {!isNarrowPreview && (
                 <>
-                  <MousePointerClick className="h-3 w-3" />
-                  <span className="hidden sm:inline">Interact</span>
-                </>
-              ) : (
-                <>
-                  <PenTool className="h-3 w-3" />
-                  <span className="hidden sm:inline">Annotate</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSnapshotNonce((n) => n + 1);
+                      onPersistPatch({ bumpRevision: true });
+                    }}
+                    title="Reload preview & re-bake snapshot"
+                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+
+                  {previewOpenHref && (
+                    <a
+                      href={previewOpenHref}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="Open preview in new tab"
+                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
                 </>
               )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onPersistPatch({ bumpRevision: true })}
-              title="Reload preview"
-              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
-            >
-              <RefreshCw className="h-3 w-3" />
-            </button>
-
-            {previewOpenHref && (
-              <a
-                href={previewOpenHref}
-                target="_blank"
-                rel="noreferrer"
-                title="Open preview in new tab"
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-              >
-                <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
+            </div>
           </div>
         </div>
       )}
@@ -656,17 +832,34 @@ export function CanvasNodeCard({
       <div
         ref={contentRef}
         data-node-content-id={node.id}
+        data-interactive-preview={effectiveInteractive ? "true" : "false"}
         style={{ width: node.width, height: node.height }}
         onPointerDown={effectiveInteractive ? (e) => e.stopPropagation() : startDrag}
+        onDoubleClick={
+          node.type === "web-preview" && tool !== "comment"
+            ? (e) => {
+                e.stopPropagation();
+                onSelect(false);
+                onSwitchToSelect();
+                if (node.renderMode === "baked") {
+                  onLocalPatch({ renderMode: "auto" });
+                  onPersistPatch({ renderMode: "auto" });
+                }
+                setInteractive(true);
+              }
+            : undefined
+        }
         onClick={handleContentClick}
         className={`relative rounded-xl border transition-shadow ${
           effectiveInteractive
             ? "border-emerald-500 ring-2 ring-emerald-500/30 shadow-xl shadow-emerald-950/10"
-            : selected
-              ? "border-indigo-500 ring-2 ring-indigo-500/25 shadow-xl shadow-indigo-950/8"
-              : noteTheme
-                ? `${noteTheme.border} shadow-md shadow-slate-900/5 hover:border-slate-300`
-                : "border-slate-200/90 shadow-lg shadow-slate-900/6 hover:border-slate-300"
+            : isFocused
+              ? "border-amber-500 focus-spotlight-ring"
+              : selected
+                ? "border-indigo-500 ring-2 ring-indigo-500/25 shadow-xl shadow-indigo-950/8"
+                : noteTheme
+                  ? `${noteTheme.border} shadow-md shadow-slate-900/5 hover:border-slate-300`
+                  : "border-slate-200/90 shadow-lg shadow-slate-900/6 hover:border-slate-300"
         } ${
           effectiveInteractive
             ? "cursor-auto"
@@ -686,7 +879,18 @@ export function CanvasNodeCard({
             className="h-full w-full rounded-[11px] object-fill pointer-events-none select-none"
           />
         ) : node.type === "web-preview" ? (
-          <WebPreviewNodeBody node={node} interactive={effectiveInteractive} />
+          <WebPreviewNodeBody
+            node={node}
+            interactive={effectiveInteractive}
+            shouldMountLive={shouldMountLive}
+            isNavigating={isNavigating}
+            snapshotReason={snapshotReason}
+            snapshotRefreshNonce={snapshotNonce}
+            onWakeLive={() => {
+              onLocalPatch({ renderMode: "live" });
+              onPersistPatch({ renderMode: "live" });
+            }}
+          />
         ) : (
           <div className="flex h-full w-full flex-col p-3.5">
             <textarea
@@ -696,7 +900,7 @@ export function CanvasNodeCard({
               onPointerDown={(e) => {
                 if (tool === "select") {
                   e.stopPropagation();
-                  onSelect();
+                  onSelect(false);
                 }
               }}
               placeholder="Write design intent, requirements, or notes for the agent…"
@@ -724,7 +928,6 @@ export function CanvasNodeCard({
                   <CommentPin
                     thread={thread}
                     active={activeThreadId === thread.id}
-                    zoom={zoom}
                     onClick={(e) => {
                       e.stopPropagation();
                       onPinClick(thread.id);
@@ -813,7 +1016,7 @@ export function CanvasNodeCard({
             onWheel={(e) => {
               if (contextExpanded) e.stopPropagation();
             }}
-            className={`mt-2 rounded-xl border bg-white/95 px-3 py-2 shadow-sm backdrop-blur-sm transition-all ${
+            className={`canvas-heavy-chrome mt-2 rounded-xl border bg-white/95 px-3 py-2 shadow-sm backdrop-blur-sm transition-all ${
               contextExpanded
                 ? "border-indigo-300 shadow-md ring-2 ring-indigo-100"
                 : "border-slate-200/90"
@@ -881,4 +1084,4 @@ export function CanvasNodeCard({
         )}
     </div>
   );
-}
+});

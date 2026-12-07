@@ -1,18 +1,21 @@
 import { useEffect, useState } from "react";
 import {
   Bot,
+  Crosshair,
   Eye,
   EyeOff,
+  Gauge,
   Layers,
   Maximize2,
   Minus,
   PanelRight,
   Plus,
-  Sparkles,
+  Snowflake,
   Wifi,
   WifiOff,
+  Zap,
 } from "lucide-react";
-import { useCanvasStore } from "../store/useCanvasStore";
+import { useCanvasStore, type CanvasPerfMode } from "../store/useCanvasStore";
 import { zoomAtPoint } from "../canvas/viewport";
 
 interface TopBarProps {
@@ -24,11 +27,14 @@ export function TopBar({ containerRef }: TopBarProps) {
     document,
     connectionStatus,
     viewport,
+    perfMode,
+    livePreviewCount,
     showPins,
     inspectorOpen,
     recentActivity,
     renameBoard,
     setViewport,
+    setPerfMode,
     fitToContent,
     toggleShowPins,
     toggleInspector,
@@ -73,6 +79,27 @@ export function TopBar({ containerRef }: TopBarProps) {
   };
 
   const openThreadCount = (document?.threads ?? []).filter((t) => t.status === "open").length;
+  const focusedCount =
+    (document?.focus?.nodeIds.length ?? 0) + (document?.focus?.groupIds.length ?? 0);
+  const totalWebPreviews = (document?.nodes ?? []).filter((n) => n.type === "web-preview").length;
+
+  const perfOptions: { id: CanvasPerfMode; label: string; title: string }[] = [
+    {
+      id: "auto",
+      label: "Auto",
+      title: "Auto: keeps up to 4 nearby previews live, bakes off-screen & zoomed-out previews",
+    },
+    {
+      id: "eco",
+      label: "Eco",
+      title: "Eco: shows baked PNG snapshots for all previews until hovered or interacted (max FPS)",
+    },
+    {
+      id: "live",
+      label: "Live",
+      title: "Live: runs all in-viewport previews live (still unmounts off-screen & collapsed)",
+    },
+  ];
 
   return (
     <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-3 px-4 py-3">
@@ -137,13 +164,51 @@ export function TopBar({ containerRef }: TopBarProps) {
       {/* Center Live Agent Activity Toast */}
       {recentActivity && (
         <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50/95 px-3.5 py-1.5 text-xs font-medium text-emerald-800 shadow-md backdrop-blur-md">
-          <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+          <Bot className="h-3.5 w-3.5 text-emerald-600" />
           <span>{recentActivity.detail}</span>
         </div>
       )}
 
-      {/* Right Controls: Canvas Zoom Controls + View/Agent Controls */}
+      {/* Right Controls: Perf Mode + Canvas Zoom Controls + View/Agent Controls */}
       <div className="pointer-events-auto flex items-center gap-2">
+        {/* Render Performance Mode Switcher */}
+        {totalWebPreviews > 0 && (
+          <div
+            data-testid="perf-mode-controls"
+            className="flex items-center gap-1 rounded-2xl border border-slate-200/90 bg-white/92 p-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md"
+          >
+            <div className="flex items-center gap-1 pl-1 pr-0.5 text-[11px] font-medium text-slate-500">
+              {perfMode === "eco" ? (
+                <Snowflake className="h-3.5 w-3.5 text-sky-600" />
+              ) : perfMode === "live" ? (
+                <Zap className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <Gauge className="h-3.5 w-3.5 text-indigo-600" />
+              )}
+              <span className="hidden xl:inline text-[10px] font-semibold text-slate-600">
+                {livePreviewCount}/{totalWebPreviews} live
+              </span>
+            </div>
+            <div className="flex items-center rounded-xl bg-slate-100 p-0.5">
+              {perfOptions.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setPerfMode(opt.id)}
+                  title={opt.title}
+                  className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    perfMode === opt.id
+                      ? "bg-white text-slate-900 shadow-2xs"
+                      : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Canvas Scaling Controls (moved from bottom-left to top-right) */}
         <div
           data-testid="canvas-zoom-controls"
@@ -212,6 +277,15 @@ export function TopBar({ containerRef }: TopBarProps) {
           >
             <PanelRight className="h-3.5 w-3.5" />
             <span className="hidden md:inline">Panel</span>
+            {focusedCount > 0 && (
+              <span
+                title={`${focusedCount} focused for agent`}
+                className="inline-flex items-center gap-0.5 rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-bold text-white"
+              >
+                <Crosshair className="h-2.5 w-2.5" />
+                {focusedCount}
+              </span>
+            )}
             {openThreadCount > 0 && (
               <span className="rounded-full bg-indigo-600 px-1.5 py-0.2 text-[10px] font-bold text-white">
                 {openThreadCount}

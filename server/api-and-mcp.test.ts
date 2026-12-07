@@ -231,5 +231,90 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
       revision: number;
     };
     expect(updatedPreview.revision).toBe(2);
-  }, 25_000);
+
+    // 7. Snapshot endpoint bakes once (MISS) and serves instantly from disk cache on second request (HIT)
+    const snap1 = await fetch(`${baseUrl}/api/nodes/${createdPreview.id}/snapshot?rev=2`);
+    expect(snap1.status).toBe(200);
+    expect(snap1.headers.get("content-type")).toBe("image/png");
+    expect(snap1.headers.get("x-snapshot-cache")).toBe("MISS");
+
+    const snap2 = await fetch(`${baseUrl}/api/nodes/${createdPreview.id}/snapshot?rev=2`);
+    expect(snap2.status).toBe(200);
+    expect(snap2.headers.get("x-snapshot-cache")).toBe("HIT");
+
+    // 8. Groups & Shared Context via MCP + inspect_node group enrichment
+    const createGroupResp = await callMcp(
+      baseUrl,
+      "tools/call",
+      {
+        name: "create_group",
+        arguments: {
+          title: "Hero Exploration",
+          description: "Compare pricing badge styling with live hero prototype",
+          nodeIds: [imageNode.id, createdPreview.id],
+          color: "violet",
+        },
+      },
+      8,
+    );
+    const createdGroup = JSON.parse(createGroupResp.result.content[0].text) as { id: string; title: string };
+    expect(createdGroup.title).toBe("Hero Exploration");
+
+    const inspectGroupedNode = await callMcp(
+      baseUrl,
+      "tools/call",
+      { name: "inspect_node", arguments: { nodeId: imageNode.id, includePins: false } },
+      9,
+    );
+    expect(inspectGroupedNode.result.content[0].text).toContain('Part of Group: "Hero Exploration"');
+    expect(inspectGroupedNode.result.content[0].text).toContain(
+      "Compare pricing badge styling with live hero prototype",
+    );
+
+    const inspectGroupResp = await callMcp(
+      baseUrl,
+      "tools/call",
+      { name: "inspect_group", arguments: { groupId: createdGroup.id, includeVisuals: true } },
+      10,
+    );
+    const groupParts = inspectGroupResp.result.content as { type: string; text?: string }[];
+    expect(groupParts[0].text).toContain("Hero Exploration");
+    expect(groupParts.some((p) => p.type === "image")).toBe(true);
+
+    // 9. Current Focus via REST + MCP get_focus / set_focus
+    const focusRes = await fetch(`${baseUrl}/api/focus`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        groupIds: [createdGroup.id],
+        nodeIds: [createdPreview.id],
+        note: "Make the headline glow match the reference card",
+      }),
+    });
+    expect(focusRes.status).toBe(200);
+
+    const getFocusResp = await callMcp(
+      baseUrl,
+      "tools/call",
+      { name: "get_focus", arguments: { includeVisuals: true } },
+      11,
+    );
+    const focusParts = getFocusResp.result.content as { type: string; text?: string }[];
+    expect(focusParts[0].text).toContain("Make the headline glow match the reference card");
+    expect(focusParts[0].text).toContain("[FOCUSED GROUP] Hero Exploration");
+    expect(focusParts.some((p) => p.type === "image")).toBe(true);
+
+    const setFocusResp = await callMcp(
+      baseUrl,
+      "tools/call",
+      { name: "set_focus", arguments: { nodeIds: [imageNode.id], note: "Check spacing here" } },
+      12,
+    );
+    const updatedFocus = JSON.parse(setFocusResp.result.content[0].text) as {
+      nodeIds: string[];
+      note: string;
+    };
+    expect(updatedFocus.nodeIds).toEqual([imageNode.id]);
+    expect(updatedFocus.note).toBe("Check spacing here");
+  }, 35_000);
 });

@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_ZOOM,
   MIN_ZOOM,
+  computeBoundingBox,
   computeFitViewport,
+  computePinInverseScale,
+  getVisibleWorldBounds,
+  pointInRect,
+  rectsIntersect,
   screenToWorld,
   worldToScreen,
   zoomAtPoint,
@@ -55,5 +60,28 @@ describe("viewport coordinate math", () => {
     const centerScreen = worldToScreen(550, 300, fit);
     expect(centerScreen.x).toBeCloseTo(500, 3);
     expect(centerScreen.y).toBeCloseTo(400, 3);
+  });
+
+  it("computes visible world culling bounds, intersections, and group bounding boxes", () => {
+    const vp = { panX: -200, panY: -100, zoom: 1 };
+    const bounds = getVisibleWorldBounds(vp, 1000, 600, 100);
+    expect(bounds).toEqual({ x: 100, y: 0, width: 1200, height: 800 });
+
+    expect(rectsIntersect(bounds, { x: 200, y: 100, width: 300, height: 200 })).toBe(true);
+    expect(rectsIntersect(bounds, { x: 2000, y: 100, width: 300, height: 200 })).toBe(false);
+
+    expect(pointInRect(250, 150, { x: 200, y: 100, width: 100, height: 100 })).toBe(true);
+    expect(pointInRect(350, 150, { x: 200, y: 100, width: 100, height: 100 })).toBe(false);
+
+    const box = computeBoundingBox(
+      [
+        { x: 100, y: 100, width: 200, height: 150 },
+        { x: 400, y: 200, width: 100, height: 100 },
+      ],
+      { x: 40, top: 60, bottom: 50 },
+    );
+    expect(box).toEqual({ x: 60, y: 40, width: 480, height: 310 });
+    expect(computePinInverseScale(0.25)).toBe(1.65);
+    expect(computePinInverseScale(3)).toBe(0.65);
   });
 });

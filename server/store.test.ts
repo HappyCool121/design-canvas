@@ -123,6 +123,8 @@ describe("CanvasStore", () => {
 
     const renderedDoc = store.renderPreviewHtmlDocument(preview);
     expect(renderedDoc).toContain("<!doctype html>");
+    expect(renderedDoc).toContain("design-canvas:set-active");
+    expect(renderedDoc).toContain("dc-paused");
     expect(renderedDoc).toContain("h1 { color: indigo; }");
     expect(renderedDoc).toContain("<main><h1>Hello</h1></main>");
 
@@ -142,5 +144,64 @@ describe("CanvasStore", () => {
     expect(md).toContain("[WEB-PREVIEW] Hero Prototype");
     expect(md).toContain("Viewport: 390x844 (mobile)");
     expect(md).toContain("viewport pixel (195, 211)");
+  });
+
+  it("manages collapsible groups with shared context, lockstep member moves, and Current Focus", () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+
+    const n1 = store.addNoteNode({ title: "Spec A", content: "Glass tokens", x: 100, y: 100 });
+    const n2 = store.addNoteNode({ title: "Spec B", content: "Spacing scale", x: 450, y: 120 });
+
+    const group = store.addGroup({
+      title: "Onboarding Flow",
+      description: "Interpret all onboarding specs together using dark indigo tokens.",
+      color: "violet",
+      nodeIds: [n1.id, n2.id],
+    });
+
+    expect(group.x).toBeLessThan(100);
+    expect(group.y).toBeLessThan(100);
+    expect(store.getNode(n1.id)?.groupId).toBe(group.id);
+    expect(store.getNode(n2.id)?.groupId).toBe(group.id);
+
+    // Collapse & move group + members in lockstep
+    const moved = store.updateGroup(group.id, {
+      collapsed: true,
+      x: group.x + 80,
+      y: group.y + 40,
+      moveMembersDelta: { dx: 80, dy: 40 },
+    });
+    expect(moved?.collapsed).toBe(true);
+    expect(store.getNode(n1.id)?.x).toBe(180);
+    expect(store.getNode(n1.id)?.y).toBe(140);
+    expect(store.getNode(n2.id)?.x).toBe(530);
+
+    // Set Current Focus on the group + note cue
+    const focus = store.setFocus({
+      groupIds: [group.id],
+      nodeIds: [n1.id],
+      note: "Align these with the Beside welcome screen",
+    });
+    expect(focus.groupIds).toEqual([group.id]);
+    expect(focus.nodeIds).toEqual([n1.id]);
+
+    const md = store.buildAgentMarkdownContext();
+    expect(md).toContain("CURRENT USER FOCUS");
+    expect(md).toContain("Align these with the Beside welcome screen");
+    expect(md).toContain("## [GROUP] Onboarding Flow");
+    expect(md).toContain("Shared Group Context (applies to all items below):");
+    expect(md).toContain("### [NOTE] Spec A");
+
+    // Ungroup keeps member nodes and clears focus groupId
+    expect(store.deleteGroup(group.id, { deleteMembers: false })).toBe(true);
+    expect(store.getCanvas().groups).toHaveLength(0);
+    expect(store.getNode(n1.id)?.groupId).toBeNull();
+    expect(store.getFocus().groupIds).toEqual([]);
+    expect(store.getFocus().nodeIds).toEqual([n1.id]);
+
+    // Deleting a focused node prunes it from focus
+    expect(store.deleteNode(n1.id)).toBe(true);
+    expect(store.getFocus().nodeIds).toEqual([]);
   });
 });

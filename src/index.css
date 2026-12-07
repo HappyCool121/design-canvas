@@ -17,6 +17,32 @@
   background-image: radial-gradient(circle, #cbd5e1 1.15px, transparent 1.15px);
 }
 
+/* Reduce GPU paint cost during active pan/zoom gestures */
+[data-navigating="true"] .canvas-heavy-chrome {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.canvas-node-contain {
+  contain: layout style;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.focus-spotlight-ring {
+  box-shadow:
+    0 0 0 2.5px rgba(245, 158, 11, 0.92),
+    0 0 0 7px rgba(245, 158, 11, 0.18),
+    0 14px 32px -12px rgba(217, 119, 6, 0.28);
+}
+
 @keyframes pinPop {
   0% {
     transform: translate(-50%, -50%) scale(0.65);

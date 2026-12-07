@@ -61,7 +61,10 @@ export function App() {
         onRequestFileUpload={handleRequestFileUpload}
       />
 
-      <Toolbar onRequestFileUpload={handleRequestFileUpload} />
+      <Toolbar
+        containerRef={canvasContainerRef}
+        onRequestFileUpload={handleRequestFileUpload}
+      />
 
       <InspectorDrawer containerRef={canvasContainerRef} />
 

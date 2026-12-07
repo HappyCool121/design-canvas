@@ -8,19 +8,29 @@ import {
   type AgentActivityEvent,
   type AuthorRole,
   type CanvasDocument,
+  type CanvasFocus,
+  type CanvasGroup,
   type CanvasNode,
   type CommentAnchor,
   type CommentMessage,
   type CommentThread,
   type CommentThreadStatus,
+  type GroupColor,
   type ImageNode,
   type NoteColor,
   type NoteNode,
   type ViewportPreset,
   type WebPreviewNode,
+  type WebPreviewRenderMode,
   type WebPreviewSource,
 } from "../shared/types.js";
-import type { UpdateNodeInput } from "../shared/schemas.js";
+import type {
+  CreateGroupInput,
+  SetFocusInput,
+  ToggleFocusInput,
+  UpdateGroupInput,
+  UpdateNodeInput,
+} from "../shared/schemas.js";
 
 const MIME_TO_EXT: Record<string, string> = {
   "image/png": ".png",
@@ -42,13 +52,26 @@ const EXT_TO_MIME: Record<string, string> = {
   ".avif": "image/avif",
 };
 
+const PREVIEW_LIFECYCLE_BRIDGE = `<style data-dc-bridge>html.dc-paused *,html.dc-paused *::before,html.dc-paused *::after{animation-play-state:paused!important;transition:none!important;}</style><script data-dc-bridge>(function(){if(window.__dcLifecycleInstalled)return;window.__dcLifecycleInstalled=true;var origRAF=window.requestAnimationFrame.bind(window);var origCAF=window.cancelAnimationFrame.bind(window);var paused=false;var nextId=1000000;var queued=new Map();window.requestAnimationFrame=function(cb){if(!paused)return origRAF(cb);var id=nextId++;queued.set(id,cb);return id;};window.cancelAnimationFrame=function(id){if(queued.has(id)){queued.delete(id);return;}origCAF(id);};window.addEventListener("message",function(ev){var d=ev&&ev.data;if(!d||d.type!=="design-canvas:set-active")return;var nextPaused=!d.active;if(nextPaused===paused)return;paused=nextPaused;document.documentElement.classList.toggle("dc-paused",paused);if(!paused&&queued.size>0){var cbs=Array.from(queued.values());queued.clear();for(var i=0;i<cbs.length;i++){origRAF(cbs[i]);}}});})();</script>`;
+
+function createEmptyFocus(): CanvasFocus {
+  return {
+    nodeIds: [],
+    groupIds: [],
+    note: "",
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 function createEmptyDocument(): CanvasDocument {
   return {
     id: "default",
     name: "Untitled Design Board",
     nextPinNumber: 1,
     nodes: [],
+    groups: [],
     threads: [],
+    focus: createEmptyFocus(),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -95,12 +118,29 @@ export class CanvasStore {
     try {
       const raw = fs.readFileSync(this.docPath, "utf-8");
       const parsed = JSON.parse(raw) as Partial<CanvasDocument>;
+      const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+      const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
+      const rawFocus = parsed.focus;
+      const nodeIdSet = new Set(nodes.map((n) => n.id));
+      const groupIdSet = new Set(groups.map((g) => g.id));
+      const focus: CanvasFocus = {
+        nodeIds: Array.isArray(rawFocus?.nodeIds)
+          ? Array.from(new Set(rawFocus.nodeIds.filter((id) => nodeIdSet.has(id))))
+          : [],
+        groupIds: Array.isArray(rawFocus?.groupIds)
+          ? Array.from(new Set(rawFocus.groupIds.filter((id) => groupIdSet.has(id))))
+          : [],
+        note: typeof rawFocus?.note === "string" ? rawFocus.note : "",
+        updatedAt: rawFocus?.updatedAt || parsed.updatedAt || new Date().toISOString(),
+      };
       return {
         id: parsed.id || "default",
         name: parsed.name || "Untitled Design Board",
         nextPinNumber: typeof parsed.nextPinNumber === "number" ? parsed.nextPinNumber : (parsed.threads?.length || 0) + 1,
-        nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+        nodes,
+        groups,
         threads: Array.isArray(parsed.threads) ? parsed.threads : [],
+        focus,
         updatedAt: parsed.updatedAt || new Date().toISOString(),
       };
     } catch {
@@ -138,13 +178,14 @@ export class CanvasStore {
   public emitAgentActivity(
     action: string,
     detail: string,
-    extra?: { nodeId?: string; threadId?: string },
+    extra?: { nodeId?: string; groupId?: string; threadId?: string },
   ): AgentActivityEvent {
     const activity: AgentActivityEvent = {
       id: nanoid(10),
       action,
       detail,
       nodeId: extra?.nodeId,
+      groupId: extra?.groupId,
       threadId: extra?.threadId,
       timestamp: new Date().toISOString(),
     };
@@ -161,6 +202,21 @@ export class CanvasStore {
     return found ? structuredClone(found) : undefined;
   }
 
+  public getGroup(groupId: string): CanvasGroup | undefined {
+    const found = this.doc.groups.find((g) => g.id === groupId);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  public getNodesInGroup(groupId: string): CanvasNode[] {
+    return this.doc.nodes
+      .filter((n) => n.groupId === groupId)
+      .map((n) => structuredClone(n));
+  }
+
+  public getFocus(): CanvasFocus {
+    return structuredClone(this.doc.focus);
+  }
+
   public getThread(threadId: string): CommentThread | undefined {
     const found = this.doc.threads.find((t) => t.id === threadId);
     return found ? structuredClone(found) : undefined;
@@ -169,6 +225,42 @@ export class CanvasStore {
   public getAssetDiskPath(node: ImageNode): string {
     const fileName = path.basename(node.assetUrl);
     return path.join(this.assetsDir, fileName);
+  }
+
+  private nextGroupZIndex(): number {
+    if (this.doc.groups.length === 0) return 1;
+    return Math.max(...this.doc.groups.map((g) => g.zIndex)) + 1;
+  }
+
+  private computeMembersBoundingBox(members: CanvasNode[]): {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } {
+    const padX = 44;
+    const padTop = 76;
+    const padBottom = 64;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+
+    for (const n of members) {
+      const headerAllowance = n.type === "web-preview" ? 72 : 34;
+      const footerAllowance = 36;
+      minX = Math.min(minX, n.x);
+      minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + n.width);
+      maxY = Math.max(maxY, n.y + n.height + headerAllowance + footerAllowance);
+    }
+
+    return {
+      x: Math.round(minX - padX),
+      y: Math.round(minY - padTop),
+      width: Math.max(300, Math.round(maxX - minX + padX * 2)),
+      height: Math.max(220, Math.round(maxY - minY + padTop + padBottom)),
+    };
   }
 
   private nextZIndex(): number {
@@ -203,6 +295,7 @@ export class CanvasStore {
     y?: number;
     width?: number;
     height?: number;
+    groupId?: string | null;
     createdBy?: AuthorRole;
   }): Promise<ImageNode> {
     const origExt = path.extname(params.filename).toLowerCase();
@@ -243,6 +336,7 @@ export class CanvasStore {
       width,
       height,
       zIndex: this.nextZIndex(),
+      ...(params.groupId ? { groupId: params.groupId } : {}),
       createdBy: params.createdBy ?? "human",
       createdAt: now,
       updatedAt: now,
@@ -267,6 +361,7 @@ export class CanvasStore {
     y?: number;
     width?: number;
     height?: number;
+    groupId?: string | null;
     createdBy?: AuthorRole;
   }): Promise<ImageNode> {
     const resolved = path.resolve(params.filePath);
@@ -287,6 +382,7 @@ export class CanvasStore {
       y: params.y,
       width: params.width,
       height: params.height,
+      groupId: params.groupId,
       createdBy: params.createdBy ?? "agent",
     });
   }
@@ -300,6 +396,7 @@ export class CanvasStore {
     y?: number;
     width?: number;
     height?: number;
+    groupId?: string | null;
     createdBy?: AuthorRole;
   }): NoteNode {
     const width = params.width ?? 280;
@@ -319,6 +416,7 @@ export class CanvasStore {
       width,
       height,
       zIndex: this.nextZIndex(),
+      ...(params.groupId ? { groupId: params.groupId } : {}),
       createdBy: params.createdBy ?? "human",
       createdAt: now,
       updatedAt: now,
@@ -337,10 +435,12 @@ export class CanvasStore {
     viewportWidth?: number;
     viewportHeight?: number;
     aspectLocked?: boolean;
+    renderMode?: WebPreviewRenderMode;
     x?: number;
     y?: number;
     width?: number;
     height?: number;
+    groupId?: string | null;
     createdBy?: AuthorRole;
   }): WebPreviewNode {
     const preset: ViewportPreset = params.viewportPreset ?? "desktop";
@@ -391,6 +491,7 @@ export class CanvasStore {
       width,
       height,
       zIndex: this.nextZIndex(),
+      ...(params.groupId ? { groupId: params.groupId } : {}),
       createdBy: params.createdBy ?? "human",
       createdAt: now,
       updatedAt: now,
@@ -399,6 +500,7 @@ export class CanvasStore {
       viewportWidth,
       viewportHeight,
       aspectLocked: params.aspectLocked ?? false,
+      renderMode: params.renderMode ?? "auto",
       revision: 1,
     };
 
@@ -416,10 +518,16 @@ export class CanvasStore {
     const styleTag = extraCss ? `<style>\n${extraCss}\n</style>` : "";
 
     if (/<!doctype html/i.test(rawHtml) || /<html[\s>]/i.test(rawHtml)) {
-      if (styleTag && /<\/head>/i.test(rawHtml)) {
-        return rawHtml.replace(/<\/head>/i, `${styleTag}\n</head>`);
+      let out = rawHtml;
+      if (/<head[\s>]/i.test(out)) {
+        out = out.replace(/<head([\s>])/i, `<head$1\n${PREVIEW_LIFECYCLE_BRIDGE}\n`);
+      } else {
+        out = `${PREVIEW_LIFECYCLE_BRIDGE}\n${out}`;
       }
-      return styleTag ? `${styleTag}\n${rawHtml}` : rawHtml;
+      if (styleTag) {
+        out = /<\/head>/i.test(out) ? out.replace(/<\/head>/i, `${styleTag}\n</head>`) : `${styleTag}\n${out}`;
+      }
+      return out;
     }
 
     return `<!doctype html>
@@ -428,6 +536,7 @@ export class CanvasStore {
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${node.title.replace(/</g, "&lt;")}</title>
+    ${PREVIEW_LIFECYCLE_BRIDGE}
     <style>
       *, *::before, *::after { box-sizing: border-box; }
       html, body { margin: 0; padding: 0; min-height: 100%; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -450,6 +559,13 @@ export class CanvasStore {
     if (patch.y !== undefined) node.y = patch.y;
     if (patch.width !== undefined) node.width = patch.width;
     if (patch.height !== undefined) node.height = patch.height;
+    if (patch.groupId !== undefined) {
+      if (patch.groupId === null) {
+        node.groupId = null;
+      } else if (this.doc.groups.some((g) => g.id === patch.groupId)) {
+        node.groupId = patch.groupId;
+      }
+    }
     if (patch.bringToFront) {
       node.zIndex = this.nextZIndex();
     } else if (patch.zIndex !== undefined) {
@@ -482,6 +598,7 @@ export class CanvasStore {
       if (patch.viewportWidth !== undefined) node.viewportWidth = patch.viewportWidth;
       if (patch.viewportHeight !== undefined) node.viewportHeight = patch.viewportHeight;
       if (patch.aspectLocked !== undefined) node.aspectLocked = patch.aspectLocked;
+      if (patch.renderMode !== undefined) node.renderMode = patch.renderMode;
       if (node.viewportPreset === "responsive") {
         node.viewportWidth = Math.round(node.width);
         node.viewportHeight = Math.round(node.height);
@@ -496,6 +613,23 @@ export class CanvasStore {
     return structuredClone(node);
   }
 
+  public batchMoveNodes(moves: Array<{ id: string; x: number; y: number }>): CanvasNode[] {
+    const now = new Date().toISOString();
+    const updated: CanvasNode[] = [];
+    for (const move of moves) {
+      const node = this.doc.nodes.find((n) => n.id === move.id);
+      if (!node) continue;
+      node.x = Math.round(move.x);
+      node.y = Math.round(move.y);
+      node.updatedAt = now;
+      updated.push(structuredClone(node));
+    }
+    if (updated.length > 0) {
+      this.commit();
+    }
+    return updated;
+  }
+
   public deleteNode(nodeId: string): boolean {
     const index = this.doc.nodes.findIndex((n) => n.id === nodeId);
     if (index === -1) return false;
@@ -505,6 +639,12 @@ export class CanvasStore {
     this.doc.threads = this.doc.threads.filter(
       (t) => !(t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId),
     );
+
+    // Remove from current focus if present
+    if (this.doc.focus.nodeIds.includes(nodeId)) {
+      this.doc.focus.nodeIds = this.doc.focus.nodeIds.filter((id) => id !== nodeId);
+      this.doc.focus.updatedAt = new Date().toISOString();
+    }
 
     // Remove stored asset file if image node
     if (removed.type === "image") {
@@ -520,6 +660,224 @@ export class CanvasStore {
 
     this.commit();
     return true;
+  }
+
+  public addGroup(params: Partial<CreateGroupInput> = {}): CanvasGroup {
+    const now = new Date().toISOString();
+    const requestedIds = Array.from(new Set(params.nodeIds ?? []));
+    const members = requestedIds
+      .map((id) => this.doc.nodes.find((n) => n.id === id))
+      .filter((n): n is CanvasNode => Boolean(n));
+
+    let bounds: { x: number; y: number; width: number; height: number };
+    if (members.length > 0 && params.x === undefined && params.y === undefined) {
+      bounds = this.computeMembersBoundingBox(members);
+    } else {
+      const width = params.width ?? 560;
+      const height = params.height ?? 420;
+      const suggested = this.suggestPlacement(width);
+      bounds = {
+        x: Math.round(params.x ?? suggested.x),
+        y: Math.round(params.y ?? suggested.y),
+        width: Math.round(width),
+        height: Math.round(height),
+      };
+    }
+
+    const group: CanvasGroup = {
+      id: nanoid(10),
+      title: params.title?.trim() || "Group",
+      description: params.description ?? "",
+      color: (params.color ?? "indigo") as GroupColor,
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      collapsed: Boolean(params.collapsed),
+      zIndex: this.nextGroupZIndex(),
+      createdBy: params.createdBy ?? "human",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    for (const member of members) {
+      member.groupId = group.id;
+      member.updatedAt = now;
+    }
+
+    this.doc.groups.push(group);
+    this.commit();
+    return structuredClone(group);
+  }
+
+  public updateGroup(groupId: string, patch: UpdateGroupInput): CanvasGroup | null {
+    const group = this.doc.groups.find((g) => g.id === groupId);
+    if (!group) return null;
+
+    const now = new Date().toISOString();
+    if (patch.title !== undefined) group.title = patch.title;
+    if (patch.description !== undefined) group.description = patch.description;
+    if (patch.color !== undefined) group.color = patch.color;
+    if (patch.x !== undefined) group.x = Math.round(patch.x);
+    if (patch.y !== undefined) group.y = Math.round(patch.y);
+    if (patch.width !== undefined) group.width = Math.round(patch.width);
+    if (patch.height !== undefined) group.height = Math.round(patch.height);
+    if (patch.collapsed !== undefined) group.collapsed = patch.collapsed;
+    if (patch.bringToFront) {
+      group.zIndex = this.nextGroupZIndex();
+    } else if (patch.zIndex !== undefined) {
+      group.zIndex = patch.zIndex;
+    }
+
+    if (patch.moveMembersDelta && (patch.moveMembersDelta.dx !== 0 || patch.moveMembersDelta.dy !== 0)) {
+      const dx = Math.round(patch.moveMembersDelta.dx);
+      const dy = Math.round(patch.moveMembersDelta.dy);
+      for (const node of this.doc.nodes) {
+        if (node.groupId === groupId) {
+          node.x = Math.round(node.x + dx);
+          node.y = Math.round(node.y + dy);
+          node.updatedAt = now;
+        }
+      }
+    }
+
+    if (patch.addNodeIds?.length) {
+      for (const id of patch.addNodeIds) {
+        const node = this.doc.nodes.find((n) => n.id === id);
+        if (node) {
+          node.groupId = groupId;
+          node.updatedAt = now;
+        }
+      }
+    }
+
+    if (patch.removeNodeIds?.length) {
+      for (const id of patch.removeNodeIds) {
+        const node = this.doc.nodes.find((n) => n.id === id);
+        if (node && node.groupId === groupId) {
+          node.groupId = null;
+          node.updatedAt = now;
+        }
+      }
+    }
+
+    if (patch.fitToMembers) {
+      const members = this.doc.nodes.filter((n) => n.groupId === groupId);
+      if (members.length > 0) {
+        const fitted = this.computeMembersBoundingBox(members);
+        group.x = fitted.x;
+        group.y = fitted.y;
+        group.width = fitted.width;
+        group.height = fitted.height;
+      }
+    }
+
+    group.updatedAt = now;
+    this.commit();
+    return structuredClone(group);
+  }
+
+  public deleteGroup(groupId: string, options?: { deleteMembers?: boolean }): boolean {
+    const idx = this.doc.groups.findIndex((g) => g.id === groupId);
+    if (idx === -1) return false;
+    this.doc.groups.splice(idx, 1);
+
+    const now = new Date().toISOString();
+    if (options?.deleteMembers) {
+      const memberIds = this.doc.nodes.filter((n) => n.groupId === groupId).map((n) => n.id);
+      for (const memberId of memberIds) {
+        const nodeIdx = this.doc.nodes.findIndex((n) => n.id === memberId);
+        if (nodeIdx !== -1) {
+          const [removed] = this.doc.nodes.splice(nodeIdx, 1);
+          this.doc.threads = this.doc.threads.filter(
+            (t) => !(t.anchor.kind === "node-point" && t.anchor.nodeId === memberId),
+          );
+          if (removed.type === "image") {
+            const diskPath = this.getAssetDiskPath(removed);
+            if (fs.existsSync(diskPath)) {
+              try {
+                fs.unlinkSync(diskPath);
+              } catch {
+                // Ignore best-effort cleanup
+              }
+            }
+          }
+        }
+      }
+      this.doc.focus.nodeIds = this.doc.focus.nodeIds.filter((id) => !memberIds.includes(id));
+    } else {
+      for (const node of this.doc.nodes) {
+        if (node.groupId === groupId) {
+          node.groupId = null;
+          node.updatedAt = now;
+        }
+      }
+    }
+
+    if (this.doc.focus.groupIds.includes(groupId)) {
+      this.doc.focus.groupIds = this.doc.focus.groupIds.filter((id) => id !== groupId);
+      this.doc.focus.updatedAt = now;
+    }
+
+    this.commit();
+    return true;
+  }
+
+  public setFocus(input: SetFocusInput): CanvasFocus {
+    const validNodeIds = new Set(this.doc.nodes.map((n) => n.id));
+    const validGroupIds = new Set(this.doc.groups.map((g) => g.id));
+
+    if (input.nodeIds !== undefined) {
+      this.doc.focus.nodeIds = Array.from(new Set(input.nodeIds.filter((id) => validNodeIds.has(id))));
+    }
+    if (input.groupIds !== undefined) {
+      this.doc.focus.groupIds = Array.from(new Set(input.groupIds.filter((id) => validGroupIds.has(id))));
+    }
+    if (input.note !== undefined) {
+      this.doc.focus.note = input.note;
+    }
+    this.doc.focus.updatedAt = new Date().toISOString();
+    this.commit();
+    return structuredClone(this.doc.focus);
+  }
+
+  public toggleFocus(input: ToggleFocusInput): CanvasFocus {
+    const mode = input.mode ?? "toggle";
+    const validNodeIds = new Set(this.doc.nodes.map((n) => n.id));
+    const validGroupIds = new Set(this.doc.groups.map((g) => g.id));
+    const nextNodes = new Set(this.doc.focus.nodeIds.filter((id) => validNodeIds.has(id)));
+    const nextGroups = new Set(this.doc.focus.groupIds.filter((id) => validGroupIds.has(id)));
+
+    for (const id of input.nodeIds ?? []) {
+      if (!validNodeIds.has(id)) continue;
+      if (mode === "add") nextNodes.add(id);
+      else if (mode === "remove") nextNodes.delete(id);
+      else if (nextNodes.has(id)) nextNodes.delete(id);
+      else nextNodes.add(id);
+    }
+
+    for (const id of input.groupIds ?? []) {
+      if (!validGroupIds.has(id)) continue;
+      if (mode === "add") nextGroups.add(id);
+      else if (mode === "remove") nextGroups.delete(id);
+      else if (nextGroups.has(id)) nextGroups.delete(id);
+      else nextGroups.add(id);
+    }
+
+    this.doc.focus.nodeIds = Array.from(nextNodes);
+    this.doc.focus.groupIds = Array.from(nextGroups);
+    if (this.doc.focus.nodeIds.length === 0 && this.doc.focus.groupIds.length === 0) {
+      this.doc.focus.note = "";
+    }
+    this.doc.focus.updatedAt = new Date().toISOString();
+    this.commit();
+    return structuredClone(this.doc.focus);
+  }
+
+  public clearFocus(): CanvasFocus {
+    this.doc.focus = createEmptyFocus();
+    this.commit();
+    return structuredClone(this.doc.focus);
   }
 
   public createThread(params: {
@@ -621,73 +979,138 @@ export class CanvasStore {
       .map((t) => structuredClone(t));
   }
 
+  private appendNodeMarkdown(lines: string[], node: CanvasNode, headingPrefix: string): void {
+    const isFocused = this.doc.focus.nodeIds.includes(node.id);
+    const focusTag = isFocused ? " 🎯 FOCUSED" : "";
+    lines.push(`${headingPrefix} [${node.type.toUpperCase()}] ${node.title} (id: \`${node.id}\`)${focusTag}`);
+    lines.push(
+      `- Position: (${Math.round(node.x)}, ${Math.round(node.y)}), Size: ${Math.round(node.width)}x${Math.round(node.height)}, Created by: ${node.createdBy}`,
+    );
+    if (node.description.trim()) {
+      lines.push(`- **Overall Intent / Note:** ${node.description.trim()}`);
+    }
+    if (node.type === "image") {
+      const diskPath = this.getAssetDiskPath(node);
+      lines.push(
+        `- **Image File:** \`${diskPath}\` (${node.naturalWidth}x${node.naturalHeight}px, ${node.mimeType})`,
+      );
+    } else if (node.type === "note") {
+      lines.push(`- **Note Content:**`);
+      for (const contentLine of node.content.split("\n")) {
+        lines.push(`  > ${contentLine}`);
+      }
+    } else if (node.type === "web-preview") {
+      const sourceDesc =
+        node.source.kind === "url"
+          ? `Live URL \`${node.source.url}\``
+          : `Inline HTML Prototype (\`/previews/${node.id}\`, rev ${node.revision})`;
+      lines.push(
+        `- **Web Preview:** ${sourceDesc} | Viewport: ${node.viewportWidth}x${node.viewportHeight} (${node.viewportPreset})`,
+      );
+    }
+
+    const nodeThreads = this.getThreadsForNode(node.id);
+    if (nodeThreads.length > 0) {
+      lines.push(`- **Pinned Comments (${nodeThreads.length}):**`);
+      for (const thread of nodeThreads) {
+        if (thread.anchor.kind !== "node-point") continue;
+        const pctX = (thread.anchor.nx * 100).toFixed(1);
+        const pctY = (thread.anchor.ny * 100).toFixed(1);
+        let coordDetail = `at (${pctX}%, ${pctY}%)`;
+        if (node.type === "image") {
+          const pxX = Math.round(thread.anchor.nx * node.naturalWidth);
+          const pxY = Math.round(thread.anchor.ny * node.naturalHeight);
+          coordDetail += ` / pixel (${pxX}, ${pxY})`;
+        } else if (node.type === "web-preview") {
+          const pxX = Math.round(thread.anchor.nx * node.viewportWidth);
+          const pxY = Math.round(thread.anchor.ny * node.viewportHeight);
+          coordDetail += ` / viewport pixel (${pxX}, ${pxY})`;
+        }
+        lines.push(`  - **Pin #${thread.pinNumber}** [${thread.status}] (threadId: \`${thread.id}\`) ${coordDetail}`);
+        for (const msg of thread.messages) {
+          lines.push(`    - **${msg.authorName}** (${msg.author}): ${msg.body}`);
+        }
+      }
+    }
+    lines.push("");
+  }
+
   public buildAgentMarkdownContext(): string {
     const lines: string[] = [];
     lines.push(`# Design Canvas: ${this.doc.name}`);
     lines.push(
-      `Items: ${this.doc.nodes.length} | Comment Threads: ${this.doc.threads.length} (${
+      `Items: ${this.doc.nodes.length} | Groups: ${this.doc.groups.length} | Comment Threads: ${this.doc.threads.length} (${
         this.doc.threads.filter((t) => t.status === "open").length
       } open)`,
     );
     lines.push("");
 
-    if (this.doc.nodes.length === 0 && this.doc.threads.length === 0) {
+    const focusedGroups = this.doc.focus.groupIds
+      .map((id) => this.doc.groups.find((g) => g.id === id))
+      .filter((g): g is CanvasGroup => Boolean(g));
+    const focusedNodes = this.doc.focus.nodeIds
+      .map((id) => this.doc.nodes.find((n) => n.id === id))
+      .filter((n): n is CanvasNode => Boolean(n));
+
+    if (focusedGroups.length > 0 || focusedNodes.length > 0) {
+      const totalFocused = focusedGroups.length + focusedNodes.length;
+      lines.push(`## 🎯 CURRENT USER FOCUS (${totalFocused} ${totalFocused === 1 ? "target" : "targets"})`);
+      lines.push(
+        `> The user has explicitly highlighted these elements as their current focus. When the user says "this", "these", or "the highlighted item(s)", refer to these items first.`,
+      );
+      if (this.doc.focus.note.trim()) {
+        lines.push(`- **Focus Cue:** ${this.doc.focus.note.trim()}`);
+      }
+      for (const group of focusedGroups) {
+        const members = this.doc.nodes.filter((n) => n.groupId === group.id);
+        lines.push(
+          `- **Focused Group:** ${group.title} (id: \`${group.id}\`, ${members.length} ${
+            members.length === 1 ? "member" : "members"
+          })${group.description.trim() ? ` — Shared Context: ${group.description.trim()}` : ""}`,
+        );
+      }
+      for (const node of focusedNodes) {
+        const parentGroup = node.groupId ? this.doc.groups.find((g) => g.id === node.groupId) : null;
+        lines.push(
+          `- **Focused Node:** [${node.type}] ${node.title} (id: \`${node.id}\`)${
+            parentGroup ? ` (in group "${parentGroup.title}")` : ""
+          }`,
+        );
+      }
+      lines.push("");
+    }
+
+    if (this.doc.nodes.length === 0 && this.doc.groups.length === 0 && this.doc.threads.length === 0) {
       lines.push("_The canvas is currently empty._");
       return lines.join("\n");
     }
 
-    for (const node of this.doc.nodes) {
-      lines.push(`## [${node.type.toUpperCase()}] ${node.title} (id: \`${node.id}\`)`);
+    const groupedNodeIds = new Set<string>();
+    for (const group of this.doc.groups) {
+      const members = this.doc.nodes.filter((n) => n.groupId === group.id);
+      for (const m of members) groupedNodeIds.add(m.id);
+      const isFocused = this.doc.focus.groupIds.includes(group.id);
+      const focusTag = isFocused ? " 🎯 FOCUSED" : "";
       lines.push(
-        `- Position: (${Math.round(node.x)}, ${Math.round(node.y)}), Size: ${Math.round(node.width)}x${Math.round(node.height)}, Created by: ${node.createdBy}`,
+        `## [GROUP] ${group.title} (id: \`${group.id}\`, ${members.length} ${
+          members.length === 1 ? "item" : "items"
+        }, ${group.collapsed ? "collapsed" : "expanded"})${focusTag}`,
       );
-      if (node.description.trim()) {
-        lines.push(`- **Overall Intent / Note:** ${node.description.trim()}`);
-      }
-      if (node.type === "image") {
-        const diskPath = this.getAssetDiskPath(node);
-        lines.push(
-          `- **Image File:** \`${diskPath}\` (${node.naturalWidth}x${node.naturalHeight}px, ${node.mimeType})`,
-        );
-      } else if (node.type === "note") {
-        lines.push(`- **Note Content:**`);
-        for (const contentLine of node.content.split("\n")) {
-          lines.push(`  > ${contentLine}`);
-        }
-      } else if (node.type === "web-preview") {
-        const sourceDesc =
-          node.source.kind === "url"
-            ? `Live URL \`${node.source.url}\``
-            : `Inline HTML Prototype (\`/previews/${node.id}\`, rev ${node.revision})`;
-        lines.push(
-          `- **Web Preview:** ${sourceDesc} | Viewport: ${node.viewportWidth}x${node.viewportHeight} (${node.viewportPreset})`,
-        );
-      }
-
-      const nodeThreads = this.getThreadsForNode(node.id);
-      if (nodeThreads.length > 0) {
-        lines.push(`- **Pinned Comments (${nodeThreads.length}):**`);
-        for (const thread of nodeThreads) {
-          if (thread.anchor.kind !== "node-point") continue;
-          const pctX = (thread.anchor.nx * 100).toFixed(1);
-          const pctY = (thread.anchor.ny * 100).toFixed(1);
-          let coordDetail = `at (${pctX}%, ${pctY}%)`;
-          if (node.type === "image") {
-            const pxX = Math.round(thread.anchor.nx * node.naturalWidth);
-            const pxY = Math.round(thread.anchor.ny * node.naturalHeight);
-            coordDetail += ` / pixel (${pxX}, ${pxY})`;
-          } else if (node.type === "web-preview") {
-            const pxX = Math.round(thread.anchor.nx * node.viewportWidth);
-            const pxY = Math.round(thread.anchor.ny * node.viewportHeight);
-            coordDetail += ` / viewport pixel (${pxX}, ${pxY})`;
-          }
-          lines.push(`  - **Pin #${thread.pinNumber}** [${thread.status}] (threadId: \`${thread.id}\`) ${coordDetail}`);
-          for (const msg of thread.messages) {
-            lines.push(`    - **${msg.authorName}** (${msg.author}): ${msg.body}`);
-          }
-        }
+      lines.push(
+        `- Bounds: (${Math.round(group.x)}, ${Math.round(group.y)}), Size: ${Math.round(group.width)}x${Math.round(group.height)}, Color: ${group.color}`,
+      );
+      if (group.description.trim()) {
+        lines.push(`- **Shared Group Context (applies to all items below):** ${group.description.trim()}`);
       }
       lines.push("");
+      for (const member of members) {
+        this.appendNodeMarkdown(lines, member, "###");
+      }
+    }
+
+    const ungroupedNodes = this.doc.nodes.filter((n) => !groupedNodeIds.has(n.id));
+    for (const node of ungroupedNodes) {
+      this.appendNodeMarkdown(lines, node, "##");
     }
 
     const canvasThreads = this.doc.threads

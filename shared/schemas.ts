@@ -2,6 +2,8 @@ import { z } from "zod";
 
 export const authorRoleSchema = z.enum(["human", "agent"]);
 export const noteColorSchema = z.enum(["neutral", "amber", "indigo", "emerald"]);
+export const groupColorSchema = z.enum(["slate", "indigo", "emerald", "amber", "rose", "violet"]);
+export const webPreviewRenderModeSchema = z.enum(["auto", "live", "baked"]);
 export const threadStatusSchema = z.enum(["open", "resolved"]);
 export const viewportPresetSchema = z.enum([
   "desktop",
@@ -65,6 +67,7 @@ export const createNoteNodeSchema = z.object({
   y: z.number().finite().default(120),
   width: z.number().min(160).max(1600).default(280),
   height: z.number().min(120).max(1600).default(220),
+  groupId: z.string().nullable().optional(),
   createdBy: authorRoleSchema.default("human"),
 });
 
@@ -77,6 +80,7 @@ export const createImageFromPathSchema = z.object({
   y: z.number().finite().optional(),
   width: z.number().min(80).max(4000).optional(),
   height: z.number().min(80).max(4000).optional(),
+  groupId: z.string().nullable().optional(),
   createdBy: authorRoleSchema.default("agent"),
 });
 
@@ -89,10 +93,12 @@ export const createWebPreviewNodeSchema = z.object({
   viewportWidth: z.number().int().min(240).max(3840).optional(),
   viewportHeight: z.number().int().min(200).max(3840).optional(),
   aspectLocked: z.boolean().optional(),
+  renderMode: webPreviewRenderModeSchema.optional(),
   x: z.number().finite().optional(),
   y: z.number().finite().optional(),
   width: z.number().min(180).max(3840).optional(),
   height: z.number().min(140).max(3840).optional(),
+  groupId: z.string().nullable().optional(),
   createdBy: authorRoleSchema.default("human"),
 });
 
@@ -105,6 +111,7 @@ export const updateNodeSchema = z.object({
   height: z.number().min(60).max(6000).optional(),
   zIndex: z.number().int().optional(),
   bringToFront: z.boolean().optional(),
+  groupId: z.string().nullable().optional(),
   content: z.string().max(10000).optional(),
   color: noteColorSchema.optional(),
   source: webPreviewSourceSchema.optional(),
@@ -112,7 +119,68 @@ export const updateNodeSchema = z.object({
   viewportWidth: z.number().int().min(240).max(3840).optional(),
   viewportHeight: z.number().int().min(200).max(3840).optional(),
   aspectLocked: z.boolean().optional(),
+  renderMode: webPreviewRenderModeSchema.optional(),
   bumpRevision: z.boolean().optional(),
+});
+
+export const batchMoveNodesSchema = z.object({
+  moves: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        x: z.number().finite(),
+        y: z.number().finite(),
+      }),
+    )
+    .min(1)
+    .max(500),
+});
+
+export const createGroupSchema = z.object({
+  title: z.string().trim().min(1).max(160).default("Group"),
+  description: z.string().max(4000).default(""),
+  color: groupColorSchema.default("indigo"),
+  nodeIds: z.array(z.string().min(1)).optional(),
+  x: z.number().finite().optional(),
+  y: z.number().finite().optional(),
+  width: z.number().min(220).max(12000).optional(),
+  height: z.number().min(160).max(12000).optional(),
+  collapsed: z.boolean().optional().default(false),
+  createdBy: authorRoleSchema.default("human"),
+});
+
+export const updateGroupSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
+  description: z.string().max(4000).optional(),
+  color: groupColorSchema.optional(),
+  x: z.number().finite().optional(),
+  y: z.number().finite().optional(),
+  width: z.number().min(220).max(12000).optional(),
+  height: z.number().min(160).max(12000).optional(),
+  collapsed: z.boolean().optional(),
+  zIndex: z.number().int().optional(),
+  bringToFront: z.boolean().optional(),
+  moveMembersDelta: z
+    .object({
+      dx: z.number().finite(),
+      dy: z.number().finite(),
+    })
+    .optional(),
+  addNodeIds: z.array(z.string().min(1)).optional(),
+  removeNodeIds: z.array(z.string().min(1)).optional(),
+  fitToMembers: z.boolean().optional(),
+});
+
+export const setFocusSchema = z.object({
+  nodeIds: z.array(z.string().min(1)).optional(),
+  groupIds: z.array(z.string().min(1)).optional(),
+  note: z.string().max(1000).optional(),
+});
+
+export const toggleFocusSchema = z.object({
+  nodeIds: z.array(z.string().min(1)).optional(),
+  groupIds: z.array(z.string().min(1)).optional(),
+  mode: z.enum(["toggle", "add", "remove"]).optional().default("toggle"),
 });
 
 export const createThreadSchema = z.object({
@@ -137,6 +205,11 @@ export type CreateNoteNodeInput = z.infer<typeof createNoteNodeSchema>;
 export type CreateImageFromPathInput = z.infer<typeof createImageFromPathSchema>;
 export type CreateWebPreviewNodeInput = z.infer<typeof createWebPreviewNodeSchema>;
 export type UpdateNodeInput = z.infer<typeof updateNodeSchema>;
+export type BatchMoveNodesInput = z.infer<typeof batchMoveNodesSchema>;
+export type CreateGroupInput = z.infer<typeof createGroupSchema>;
+export type UpdateGroupInput = z.infer<typeof updateGroupSchema>;
+export type SetFocusInput = z.infer<typeof setFocusSchema>;
+export type ToggleFocusInput = z.input<typeof toggleFocusSchema>;
 export type CreateThreadInput = z.infer<typeof createThreadSchema>;
 export type CreateMessageInput = z.infer<typeof createMessageSchema>;
 export type UpdateThreadInput = z.infer<typeof updateThreadSchema>;

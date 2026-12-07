@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, RotateCcw, Send, Sparkles, Trash2, User, X } from "lucide-react";
+import { Bot, CheckCircle2, RotateCcw, Send, Trash2, User, X } from "lucide-react";
 import type { CanvasNode, CommentAnchor, CommentThread } from "../../shared/types";
 
 interface CommentPopoverProps {
@@ -166,7 +166,7 @@ export function CommentPopover({
                     isAgent ? "bg-emerald-100 text-emerald-700" : "bg-indigo-100 text-indigo-700"
                   }`}
                 >
-                  {isAgent ? <Sparkles className="h-3.5 w-3.5" /> : <User className="h-3.5 w-3.5" />}
+                  {isAgent ? <Bot className="h-3.5 w-3.5" /> : <User className="h-3.5 w-3.5" />}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-2">

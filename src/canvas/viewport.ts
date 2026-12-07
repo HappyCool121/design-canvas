@@ -6,11 +6,22 @@ export interface ViewportState {
   zoom: number;
 }
 
+export interface WorldRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export const MIN_ZOOM = 0.15;
 export const MAX_ZOOM = 4.0;
 
 export function clampZoom(zoom: number): number {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
+}
+
+export function computePinInverseScale(zoom: number): number {
+  return Math.max(0.65, Math.min(1.65, 1 / Math.max(0.1, zoom)));
 }
 
 export function screenToWorld(
@@ -62,6 +73,63 @@ export function centerOnWorldPoint(
     zoom: safeZoom,
     panX: containerWidth / 2 - worldX * safeZoom,
     panY: containerHeight / 2 - worldY * safeZoom,
+  };
+}
+
+export function getVisibleWorldBounds(
+  viewport: ViewportState,
+  containerWidth: number,
+  containerHeight: number,
+  overscanPx = 280,
+): WorldRect {
+  const topLeft = screenToWorld(-overscanPx, -overscanPx, viewport);
+  const bottomRight = screenToWorld(containerWidth + overscanPx, containerHeight + overscanPx, viewport);
+  return {
+    x: topLeft.x,
+    y: topLeft.y,
+    width: Math.max(1, bottomRight.x - topLeft.x),
+    height: Math.max(1, bottomRight.y - topLeft.y),
+  };
+}
+
+export function rectsIntersect(a: WorldRect, b: WorldRect): boolean {
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
+export function pointInRect(px: number, py: number, rect: WorldRect): boolean {
+  return px >= rect.x && px <= rect.x + rect.width && py >= rect.y && py <= rect.y + rect.height;
+}
+
+export function computeBoundingBox(
+  items: WorldRect[],
+  padding: { x?: number; top?: number; bottom?: number } = {},
+): WorldRect | null {
+  if (items.length === 0) return null;
+  const padX = padding.x ?? 44;
+  const padTop = padding.top ?? 76;
+  const padBottom = padding.bottom ?? 64;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const item of items) {
+    minX = Math.min(minX, item.x);
+    minY = Math.min(minY, item.y);
+    maxX = Math.max(maxX, item.x + item.width);
+    maxY = Math.max(maxY, item.y + item.height);
+  }
+
+  return {
+    x: Math.round(minX - padX),
+    y: Math.round(minY - padTop),
+    width: Math.max(280, Math.round(maxX - minX + padX * 2)),
+    height: Math.max(200, Math.round(maxY - minY + padTop + padBottom)),
   };
 }
 

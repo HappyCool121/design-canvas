@@ -9,6 +9,7 @@ import { CanvasStore } from "./store.js";
 import { createApiRouter } from "./routes.js";
 import { attachWebSocketHub } from "./ws.js";
 import { createCanvasMcpServer } from "./mcp.js";
+import { SnapshotCache } from "./snapshot-cache.js";
 
 export interface CanvasAppInstance {
   app: Express;
@@ -23,6 +24,7 @@ export function createCanvasApp(options?: {
   serveStaticDist?: boolean;
 }): CanvasAppInstance {
   const store = options?.store ?? new CanvasStore(options?.dataDir);
+  const snapshotCache = new SnapshotCache(store.dataDir);
   const app = express();
   const httpServer = http.createServer(app);
   const getBaseUrl = () => {
@@ -53,11 +55,11 @@ export function createCanvasApp(options?: {
   });
 
   // REST API
-  app.use("/api", createApiRouter(store, { getBaseUrl }));
+  app.use("/api", createApiRouter(store, { getBaseUrl, snapshotCache }));
 
   // MCP Streamable HTTP endpoint (stateless per request for zero stale-session friction)
   app.post("/mcp", async (req, res) => {
-    const mcpServer = createCanvasMcpServer(store, { getBaseUrl });
+    const mcpServer = createCanvasMcpServer(store, { getBaseUrl, snapshotCache });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
