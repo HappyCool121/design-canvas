@@ -573,13 +573,10 @@ describe("CanvasStore", () => {
       }),
     ).rejects.toThrow(/valid supported video container/i);
 
-    // Valid MP4 header with .html filename -> stored strictly as .mp4!
-    const validMp4Header = Buffer.from([
-      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
-      0x00, 0x00, 0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
-    ]);
+    // Valid MP4 bytes with .html filename -> stored strictly as .mp4!
+    const { buffer: validMp4Bytes } = createTinyMp4Buffer(dir);
     const vid = await store.addVideoNodeFromBuffer({
-      buffer: validMp4Header,
+      buffer: validMp4Bytes,
       filename: "xss.html",
       mimeType: "text/html",
     });
@@ -962,5 +959,174 @@ describe("CanvasStore", () => {
       cache.getOrBakeSnapshot({ node: preview, targetUrl: "http://127.0.0.1:1/previews/x" }),
     ).rejects.toThrow(/disposed/i);
     await cache.drain();
+  });
+
+  it("R3 P1-04 / P1-06 / P2-01 / P2-07 / P2-08 / P2-09 / P3-01: enforces creation undo focus check, idempotency re-auth, stateRevision, video cancel & validation, expectedVersion, FD buffer reads, and actorId", async () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+
+    // P2-01: bringToFront / z-order-only updates monotonically increment stateRevision even when currentVersion is unchanged
+    const n1 = store.addNoteNode({ title: "Card A", content: "a" });
+    const n2 = store.addNoteNode({ title: "Card B", content: "b" });
+    const g1 = store.addGroup({ title: "Group A", nodeIds: [n1.id] });
+    const g2 = store.addGroup({ title: "Group B", nodeIds: [n2.id] });
+    const beforeRaise = store.getCanvas();
+    const beforeStateRev = beforeRaise.stateRevision ?? 0;
+    const beforeHistVer = beforeRaise.currentVersion;
+
+    store.updateNode(n1.id, { bringToFront: true });
+    const afterNodeRaise = store.getCanvas();
+    expect(afterNodeRaise.currentVersion).toBe(beforeHistVer);
+    expect(afterNodeRaise.stateRevision).toBeGreaterThan(beforeStateRev);
+
+    store.updateGroup(g1.id, { bringToFront: true });
+    const afterGroupRaise = store.getCanvas();
+    expect(afterGroupRaise.currentVersion).toBe(beforeHistVer);
+    expect(afterGroupRaise.stateRevision).toBeGreaterThan(afterNodeRaise.stateRevision!);
+    expect(g2.id).toBeTruthy();
+
+    // P1-04: Creation undo of a node or group added to a Focus Session afterward preserves both with a skipped conflict
+    const focusedLaterNode = store.addNoteNode({ title: "Focused Later Node", content: "draft" });
+    const nodeCreateVer = store.getCanvas().currentVersion;
+    const laterSession = store.createFocusSession({
+      name: "Review Sprint",
+      nodeIds: [focusedLaterNode.id],
+      restrictionMode: "write-scoped",
+    });
+
+    const undoFocusedNode = store.revertVersion(nodeCreateVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(store.getNode(focusedLaterNode.id)).toBeDefined();
+    expect(store.getFocusSession(laterSession.id)?.nodeIds).toContain(focusedLaterNode.id);
+    expect(
+      undoFocusedNode.skippedConflicts.some(
+        (c) =>
+          c.entityKind === "node" &&
+          c.entityId === focusedLaterNode.id &&
+          c.field === "focusSessions" &&
+          c.reason.includes("Review Sprint"),
+      ),
+    ).toBe(true);
+
+    const focusedLaterGroup = store.addGroup({ title: "Focused Later Group" });
+    const groupCreateVer = store.getCanvas().currentVersion;
+    store.updateFocusSession(laterSession.id, { groupIds: [focusedLaterGroup.id] });
+
+    const undoFocusedGroup = store.revertVersion(groupCreateVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(store.getGroup(focusedLaterGroup.id)).toBeDefined();
+    expect(store.getFocusSession(laterSession.id)?.groupIds).toContain(focusedLaterGroup.id);
+    expect(
+      undoFocusedGroup.skippedConflicts.some(
+        (c) =>
+          c.entityKind === "group" &&
+          c.entityId === focusedLaterGroup.id &&
+          c.field === "focusSessions" &&
+          c.reason.includes("Review Sprint"),
+      ),
+    ).toBe(true);
+
+    // P1-04: Idempotency replay re-checks live authorization and re-filters returned document
+    const scopedNote = store.addNoteNode({ title: "Scoped Target", content: "v1" });
+    const otherNote = store.addNoteNode({ title: "Other In Scope", content: "keep" });
+    const isoSess = store.createFocusSession({
+      name: "Scoped Retry",
+      nodeIds: [scopedNote.id, otherNote.id],
+      restrictionMode: "isolated",
+      allowCreate: true,
+    });
+    const scopedAgent = {
+      role: "agent" as const,
+      agentName: "retry-agent",
+      principalId: "principal:retry-1",
+      boundFocusSession: isoSess.id,
+      isHardBound: true,
+    };
+    store.updateNode(scopedNote.id, { content: "v2" }, scopedAgent);
+    const editVer = store.getCanvas().currentVersion;
+
+    const firstIdem = store.revertVersion(
+      editVer,
+      { mode: "surgical", idempotencyKey: "idem-auth-check" },
+      scopedAgent,
+    );
+    expect(firstIdem.document.nodes.map((n) => n.id).sort()).toEqual([scopedNote.id, otherNote.id].sort());
+
+    // Remove otherNote from isoSess -> idempotent replay MUST re-filter returned document so otherNote is not leaked!
+    store.updateFocusSession(isoSess.id, { nodeIds: [scopedNote.id] });
+    const secondIdem = store.revertVersion(
+      editVer,
+      { mode: "surgical", idempotencyKey: "idem-auth-check" },
+      scopedAgent,
+    );
+    expect(secondIdem.version.version).toBe(firstIdem.version.version);
+    expect(secondIdem.document.nodes.map((n) => n.id)).toEqual([scopedNote.id]);
+
+    // Remove scopedNote from isoSess -> idempotent replay MUST now fail authorization with SandboxError!
+    store.updateFocusSession(isoSess.id, { nodeIds: [] });
+    expect(() =>
+      store.revertVersion(editVer, { mode: "surgical", idempotencyKey: "idem-auth-check" }, scopedAgent),
+    ).toThrow(SandboxError);
+
+    // P2-08: renameCanvas & updateFocusSession enforce expectedVersion (409 VERSION_CONFLICT on stale version)
+    const curVer = store.getCanvas().currentVersion;
+    expect(() => store.renameCanvas("Stale Rename", undefined, curVer - 1)).toThrow(SandboxError);
+    expect(store.renameCanvas("Fresh Rename", undefined, curVer).name).toBe("Fresh Rename");
+    const verAfterRename = store.getCanvas().currentVersion;
+    expect(() =>
+      store.updateFocusSession(isoSess.id, { note: "stale", expectedVersion: verAfterRename - 1 }),
+    ).toThrow(SandboxError);
+    expect(
+      store.updateFocusSession(isoSess.id, { note: "fresh", expectedVersion: verAfterRename })?.note,
+    ).toBe("fresh");
+
+    // P2-07: Cancelled addVideoNode aborts before commit and cleans up written files
+    const { buffer: realMp4, hasFfmpeg } = createTinyMp4Buffer(dir);
+    const filesBeforeCancel = new Set(fs.readdirSync(store.assetsDir));
+    let cancelledFlag = false;
+    const cancelPromise = store.addVideoNodeFromBuffer({
+      buffer: realMp4,
+      filename: "cancelled-upload.mp4",
+      mimeType: "video/mp4",
+      isCancelled: () => cancelledFlag,
+    });
+    // Cancel mid-flight while ffprobe/ffmpeg runs
+    cancelledFlag = true;
+    await expect(cancelPromise).rejects.toThrow(/Upload cancelled/i);
+    expect(Array.from(fs.readdirSync(store.assetsDir))).toEqual(Array.from(filesBeforeCancel));
+    expect(store.getCanvas().nodes.some((n) => n.title === "cancelled-upload")).toBe(false);
+
+    // P2-09: Container-only streamless MP4 rejected with 400 when ffprobe is available, cleaning up temp files
+    if (hasFfmpeg) {
+      const streamlessMp4 = Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+        0x00, 0x00, 0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
+      ]);
+      const filesBeforeBad = new Set(fs.readdirSync(store.assetsDir));
+      await expect(
+        store.addVideoNodeFromBuffer({
+          buffer: streamlessMp4,
+          filename: "broken-container.mp4",
+          mimeType: "video/mp4",
+        }),
+      ).rejects.toMatchObject({ statusCode: 400 });
+      expect(Array.from(fs.readdirSync(store.assetsDir))).toEqual(Array.from(filesBeforeBad));
+    }
+
+    // P1-06: readContainedAssetBuffer reads directly from verified FD
+    const tinyPng = await sharp({
+      create: { width: 16, height: 16, channels: 4, background: { r: 12, g: 34, b: 56, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const imgNode = await store.addImageNodeFromBuffer({ buffer: tinyPng, filename: "fd-read.png" });
+    const readRes = store.readContainedAssetBuffer(path.basename(imgNode.assetUrl));
+    expect(readRes.buffer.equals(tinyPng)).toBe(true);
+
+    // P3-01: emitAgentActivity populates stable actorId
+    const emitted = store.emitAgentActivity("node:added", "Agent added item", {
+      nodeId: imgNode.id,
+      actor: scopedAgent,
+    });
+    expect(emitted.actorId).toBe("principal:retry-1");
+    expect(emitted.agentName).toBe("retry-agent");
   });
 });

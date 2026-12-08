@@ -352,8 +352,16 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
     const singleUrl = `http://127.0.0.1:${singlePort}`;
 
     try {
-      // P1-01: /previews/:id sets sandbox allow-scripts (NO allow-same-origin) + nosniff
-      const previewRes = await fetch(`${baseUrl}/previews/${previewNode.id}`);
+      const humanHeaders = { "X-Orca-Bridge-Token": bridgeToken };
+
+      // P1-01: Unauthenticated Orca-mode /previews/:id and /api/* return 401
+      expect((await fetch(`${baseUrl}/previews/${previewNode.id}`)).status).toBe(401);
+      expect((await fetch(`${baseUrl}/api/canvas`)).status).toBe(401);
+      expect((await fetch(`${baseUrl}${imgA.assetUrl}`)).status).toBe(401);
+      expect((await fetch(`${baseUrl}/api/health`)).status).toBe(200);
+
+      // P1-01: Authenticated /previews/:id sets sandbox allow-scripts (NO allow-same-origin) + nosniff
+      const previewRes = await fetch(`${baseUrl}/previews/${previewNode.id}`, { headers: humanHeaders });
       expect(previewRes.status).toBe(200);
       const previewCsp = previewRes.headers.get("content-security-policy") || "";
       expect(previewCsp).toContain("sandbox allow-scripts");
@@ -361,7 +369,9 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       expect(previewRes.headers.get("x-content-type-options")).toBe("nosniff");
 
       // P1-01: Origin: null rejected with 403
-      const nullOriginRes = await fetch(`${baseUrl}/api/canvas`, { headers: { Origin: "null" } });
+      const nullOriginRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { ...humanHeaders, Origin: "null" },
+      });
       expect(nullOriginRes.status).toBe(403);
 
       // P1-02: REST focus/agent params ALWAYS force agent role (cannot combine with X-Canvas-Actor: human or bridge token)
@@ -379,13 +389,29 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       );
       expect(spoofedHumanFocus.status).toBe(409);
 
-      // P1-02: With Orca bridge token active, unauthenticated external REST cannot bypass exclusive lock as human
+      // P1-01 / P1-02: With Orca bridge token active, unauthenticated external REST returns 401;
+      // an authenticated agent capability still cannot bypass exclusive lock (409)
       const unauthBypass = await fetch(`${baseUrl}/api/nodes/${heroNote.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Unauthenticated bypass" }),
       });
-      expect(unauthBypass.status).toBe(409);
+      expect(unauthBypass.status).toBe(401);
+
+      const agentCapOnBoardA = appInstance.issueScopedCapability({
+        role: "agent",
+        boardId: boardA.id,
+        agentName: "unscoped-agent",
+      });
+      const agentLockBypass = await fetch(`${baseUrl}/api/nodes/${heroNote.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Canvas-Capability": agentCapOnBoardA,
+        },
+        body: JSON.stringify({ content: "Agent lock bypass" }),
+      });
+      expect(agentLockBypass.status).toBe(409);
 
       // Authenticated human with valid X-Orca-Bridge-Token CAN edit exclusively locked node
       const authHumanEdit = await fetch(`${baseUrl}/api/nodes/${heroNote.id}`, {
@@ -400,9 +426,11 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
 
       // P2-01: Unknown explicit ?board= returns 404 without creating a phantom board
       const boardsBefore = boardManager.listBoards().length;
-      expect((await fetch(`${baseUrl}/api/canvas?board=does-not-exist`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/api/canvas?board=does-not-exist`, { headers: humanHeaders })).status).toBe(404);
       expect((await fetch(`${baseUrl}/api/health?board=does-not-exist`)).status).toBe(404);
-      expect((await fetch(`${baseUrl}/previews/${previewNode.id}?board=does-not-exist`)).status).toBe(404);
+      expect(
+        (await fetch(`${baseUrl}/previews/${previewNode.id}?board=does-not-exist`, { headers: humanHeaders })).status,
+      ).toBe(404);
       expect(
         (
           await fetch(`${baseUrl}/api/boards/does-not-exist/activate`, {
@@ -424,14 +452,20 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       expect(singleActivate.status).toBe(400);
 
       // P2-16: Scoped asset ownership — requesting boardA's asset with ?board=boardB returns 404 (no cross-board leak)
-      const crossBoardAsset = await fetch(`${baseUrl}${imgA.assetUrl}?board=${encodeURIComponent(boardB.id)}`);
+      const crossBoardAsset = await fetch(`${baseUrl}${imgA.assetUrl}?board=${encodeURIComponent(boardB.id)}`, {
+        headers: humanHeaders,
+      });
       expect(crossBoardAsset.status).toBe(404);
-      const ownBoardAsset = await fetch(`${baseUrl}${imgA.assetUrl}?board=${encodeURIComponent(boardA.id)}`);
+      const ownBoardAsset = await fetch(`${baseUrl}${imgA.assetUrl}?board=${encodeURIComponent(boardA.id)}`, {
+        headers: humanHeaders,
+      });
       expect(ownBoardAsset.status).toBe(200);
       expect(ownBoardAsset.headers.get("x-content-type-options")).toBe("nosniff");
 
       // P1-03: Unknown non-media asset in assetsDir gets sandbox CSP + Content-Disposition: attachment + nosniff
-      const legacyHtmlRes = await fetch(`${baseUrl}/assets/legacy.html?board=${encodeURIComponent(boardA.id)}`);
+      const legacyHtmlRes = await fetch(`${baseUrl}/assets/legacy.html?board=${encodeURIComponent(boardA.id)}`, {
+        headers: humanHeaders,
+      });
       expect(legacyHtmlRes.status).toBe(200);
       expect(legacyHtmlRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect(legacyHtmlRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
@@ -590,11 +624,15 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
     });
     expect(verifyCapabilityToken(secret, expiredTok)).toBeNull();
 
-    // Unit check isAllowedBrowserOrigin
+    // Unit check isAllowedBrowserOrigin (P1-01: exact http: scheme + exact port only)
     expect(isAllowedBrowserOrigin("http://127.0.0.1:4310", { actualPort: 4310, allowViteDev: false })).toBe(true);
     expect(isAllowedBrowserOrigin("http://localhost:4310", { actualPort: 4310, allowViteDev: false })).toBe(true);
+    expect(isAllowedBrowserOrigin("http://[::1]:4310", { actualPort: 4310, allowViteDev: false })).toBe(true);
+    expect(isAllowedBrowserOrigin("https://127.0.0.1:4310", { actualPort: 4310, allowViteDev: false })).toBe(false);
+    expect(isAllowedBrowserOrigin("https://localhost:4310", { actualPort: 4310, allowViteDev: true })).toBe(false);
     expect(isAllowedBrowserOrigin("http://localhost:9999", { actualPort: 4310, allowViteDev: true })).toBe(false);
     expect(isAllowedBrowserOrigin("http://localhost:5173", { actualPort: 4310, allowViteDev: true })).toBe(true);
+    expect(isAllowedBrowserOrigin("http://127.0.0.1:5173", { actualPort: 4310, allowViteDev: true })).toBe(true);
     expect(isAllowedBrowserOrigin("http://localhost:5173", { actualPort: 4310, allowViteDev: false })).toBe(false);
 
     const rootDir = makeTempDir();
@@ -675,12 +713,50 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
 
     const prevEnvBoard = process.env.DESIGN_CANVAS_BOARD;
     try {
-      // H1: GET / and SPA fallback send X-Frame-Options: DENY, CSP frame-ancestors 'none', Referrer-Policy: no-referrer
+      const humanHeaders = { "X-Orca-Bridge-Token": bridgeToken };
+
+      // H1 / P1-01: GET / without bootstrap ticket sends anti-framing headers and MUST NOT leak bridge token!
       const rootRes = await fetch(`${baseUrl}/`);
       expect(rootRes.status).toBe(200);
       expect(rootRes.headers.get("x-frame-options")).toBe("DENY");
       expect(rootRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
       expect(rootRes.headers.get("referrer-policy")).toBe("no-referrer");
+      const unauthHtml = await rootRes.text();
+      expect(unauthHtml).not.toContain("orca-bridge-token");
+      expect(unauthHtml).not.toContain(bridgeToken);
+
+      // P1-01: GET /?bootstrap=<ticket> sets HttpOnly SameSite=Strict cookie and injects bridge token; ticket is single-use
+      const ticket = appInstance.issueBootstrapTicket();
+      const bootRes = await fetch(`${baseUrl}/?bootstrap=${encodeURIComponent(ticket)}`);
+      expect(bootRes.status).toBe(200);
+      const setCookie = bootRes.headers.get("set-cookie") || "";
+      expect(setCookie).toContain("dc_orca_session=");
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("SameSite=Strict");
+      const bootHtml = await bootRes.text();
+      expect(bootHtml).toContain(`name="orca-bridge-token" content="${bridgeToken}"`);
+
+      // Replaying consumed bootstrap ticket without cookie MUST NOT inject bridge token
+      const replayRes = await fetch(`${baseUrl}/?bootstrap=${encodeURIComponent(ticket)}`);
+      expect(replayRes.status).toBe(200);
+      expect(await replayRes.text()).not.toContain(bridgeToken);
+
+      // Reloading GET / with dc_orca_session cookie keeps injecting bridge token and authenticates REST/assets/previews
+      const sessionCookieHeader = setCookie.split(";")[0];
+      const reloadRes = await fetch(`${baseUrl}/`, { headers: { Cookie: sessionCookieHeader } });
+      expect(reloadRes.status).toBe(200);
+      expect(await reloadRes.text()).toContain(`name="orca-bridge-token" content="${bridgeToken}"`);
+
+      const cookieCanvasRes = await fetch(`${baseUrl}/api/canvas`, { headers: { Cookie: sessionCookieHeader } });
+      expect(cookieCanvasRes.status).toBe(200);
+      const cookieAssetRes = await fetch(`${baseUrl}${visibleImg.assetUrl}`, {
+        headers: { Cookie: sessionCookieHeader },
+      });
+      expect(cookieAssetRes.status).toBe(200);
+      const cookiePreviewRes = await fetch(`${baseUrl}/previews/${visiblePreview.id}`, {
+        headers: { Cookie: sessionCookieHeader },
+      });
+      expect(cookiePreviewRes.status).toBe(200);
 
       const orcaCtxRes = await fetch(`${baseUrl}/api/orca/context`, {
         headers: { "X-Orca-Bridge-Token": bridgeToken },
@@ -688,19 +764,35 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       expect(orcaCtxRes.status).toBe(200);
       expect(orcaCtxRes.headers.get("referrer-policy")).toBe("no-referrer");
 
-      // H2: Strict CORS rejects http://localhost:9999 and (in prod mode) http://localhost:5173, allows exact port
+      // H2 / P1-01: Strict CORS rejects https://127.0.0.1:<port>, http://localhost:9999, and (in prod mode) http://localhost:5173
+      const httpsSamePortRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { ...humanHeaders, Origin: `https://127.0.0.1:${port}` },
+      });
+      expect(httpsSamePortRes.status).toBe(403);
       const badOriginRes = await fetch(`${baseUrl}/api/canvas`, {
-        headers: { Origin: "http://localhost:9999" },
+        headers: { ...humanHeaders, Origin: "http://localhost:9999" },
       });
       expect(badOriginRes.status).toBe(403);
       const viteInProdRes = await fetch(`${baseUrl}/api/canvas`, {
-        headers: { Origin: "http://localhost:5173" },
+        headers: { ...humanHeaders, Origin: "http://localhost:5173" },
       });
       expect(viteInProdRes.status).toBe(403);
       const samePortOriginRes = await fetch(`${baseUrl}/api/canvas`, {
-        headers: { Origin: `http://127.0.0.1:${port}` },
+        headers: { ...humanHeaders, Origin: `http://127.0.0.1:${port}` },
       });
       expect(samePortOriginRes.status).toBe(200);
+
+      // P1-01: Single-node preview capability allows only its preview node and is rejected on other nodes & /api/*
+      const previewOnlyCap = appInstance.issueScopedCapability({
+        role: "agent",
+        boardId: boardA.id,
+        nodeId: visiblePreview.id,
+        agentName: "snapshot-baker",
+        exp: Math.floor(Date.now() / 1000) + 60,
+      });
+      expect((await fetch(`${baseUrl}/previews/${visiblePreview.id}?cap=${encodeURIComponent(previewOnlyCap)}`)).status).toBe(200);
+      expect((await fetch(`${baseUrl}/previews/${hiddenPreview.id}?cap=${encodeURIComponent(previewOnlyCap)}`)).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/canvas?cap=${encodeURIComponent(previewOnlyCap)}`)).status).toBe(401);
 
       // H2: Board admin endpoints reject agents with 403 and unauthenticated Orca callers with 401
       const agentCreateBoard = await fetch(`${baseUrl}/api/boards`, {
@@ -715,7 +807,7 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
 
       const agentDeleteBoard = await fetch(`${baseUrl}/api/boards/${encodeURIComponent(boardB.id)}`, {
         method: "DELETE",
-        headers: { "X-Canvas-Actor": "agent" },
+        headers: { "X-Orca-Bridge-Token": bridgeToken, "X-Canvas-Actor": "agent" },
       });
       expect(agentDeleteBoard.status).toBe(403);
 
@@ -754,15 +846,15 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       });
       expect(invalidCapRes.status).toBe(401);
 
-      // H2: Scoped /previews/:id and /assets/:filename return 403 for isolated hidden nodes, 200 for visible nodes
+      // H2 / P1-01: Scoped /previews/:id and /assets/:filename return 403 for isolated hidden nodes, 200 for visible nodes, and 401 when unauthenticated
       const hiddenPrevRes = await fetch(`${baseUrl}/previews/${hiddenPreview.id}?cap=${encodeURIComponent(isoCap)}`);
       expect(hiddenPrevRes.status).toBe(403);
       expect(hiddenPrevRes.headers.get("referrer-policy")).toBe("no-referrer");
 
-      const hiddenPrevViaQueryFocus = await fetch(
+      const hiddenPrevUnauth = await fetch(
         `${baseUrl}/previews/${hiddenPreview.id}?board=${encodeURIComponent(boardA.id)}&focus=${encodeURIComponent(isoSession.id)}`,
       );
-      expect(hiddenPrevViaQueryFocus.status).toBe(403);
+      expect(hiddenPrevUnauth.status).toBe(401);
 
       const visiblePrevRes = await fetch(`${baseUrl}/previews/${visiblePreview.id}?cap=${encodeURIComponent(isoCap)}`);
       expect(visiblePrevRes.status).toBe(200);
@@ -771,13 +863,41 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       const hiddenAssetRes = await fetch(`${baseUrl}${hiddenImg.assetUrl}?cap=${encodeURIComponent(isoCap)}`);
       expect(hiddenAssetRes.status).toBe(403);
 
-      const hiddenAssetViaFocus = await fetch(
+      const hiddenAssetUnauth = await fetch(
         `${baseUrl}${hiddenImg.assetUrl}?board=${encodeURIComponent(boardA.id)}&focus=${encodeURIComponent(isoSession.name)}`,
       );
-      expect(hiddenAssetViaFocus.status).toBe(403);
+      expect(hiddenAssetUnauth.status).toBe(401);
 
       const visibleAssetRes = await fetch(`${baseUrl}${visibleImg.assetUrl}?cap=${encodeURIComponent(isoCap)}`);
       expect(visibleAssetRes.status).toBe(200);
+
+      // P2-08 (REST): PATCH /api/canvas and PATCH /api/focus-sessions/:ref enforce expectedVersion
+      const curBoardVer = boardA.store.getCanvas().currentVersion;
+      const staleRenameRes = await fetch(`${baseUrl}/api/canvas`, {
+        method: "PATCH",
+        headers: { ...humanHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Stale Name", expectedVersion: Math.max(1, curBoardVer - 1) }),
+      });
+      if (curBoardVer > 1) {
+        expect(staleRenameRes.status).toBe(409);
+      }
+      const staleFocusPatchRes = await fetch(`${baseUrl}/api/focus-sessions/${encodeURIComponent(isoSession.id)}`, {
+        method: "PATCH",
+        headers: { ...humanHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ note: "Stale note", expectedVersion: Math.max(1, curBoardVer - 1) }),
+      });
+      if (curBoardVer > 1) {
+        expect(staleFocusPatchRes.status).toBe(409);
+      }
+
+      // P2-02 (REST): /api/nodes/:id/snapshot with strictRev=1 returns 409 on revision mismatch
+      const mismatchSnapRes = await fetch(
+        `${baseUrl}/api/nodes/${visiblePreview.id}/snapshot?rev=999&strictRev=1`,
+        { headers: humanHeaders },
+      );
+      expect(mismatchSnapRes.status).toBe(409);
+      expect(mismatchSnapRes.headers.get("cache-control")).toBe("no-store");
+      expect(mismatchSnapRes.headers.get("x-canvas-node-revision")).toBe(String(visiblePreview.revision));
 
       // H2 (WS): Orca-mode WS rejects unauthenticated connections (401) and non-matching localhost ports (403)
       await expect(
@@ -830,9 +950,9 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
 
       // M3: Stale DESIGN_CANVAS_BOARD fails closed with 404 across REST, previews, MCP, and WS
       process.env.DESIGN_CANVAS_BOARD = "board_deleted_stale_id";
-      expect((await fetch(`${baseUrl}/api/canvas`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/api/canvas`, { headers: humanHeaders })).status).toBe(404);
       expect((await fetch(`${baseUrl}/api/health`)).status).toBe(404);
-      expect((await fetch(`${baseUrl}/previews/${visiblePreview.id}`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/previews/${visiblePreview.id}`, { headers: humanHeaders })).status).toBe(404);
 
       const staleMcpRes = await fetch(`${baseUrl}/mcp`, {
         method: "POST",
@@ -852,6 +972,37 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
         ws.once("error", reject);
       });
       expect(staleWsClose).toBe(4004);
+
+      // P2-03: Stale DESIGN_CANVAS_BOARD ALSO fails closed (404 / 4004) in singleStoreMode!
+      const singleStoreDir = makeTempDir();
+      const singleApp = createCanvasApp({ dataDir: singleStoreDir, serveStaticDist: false });
+      await new Promise<void>((resolve) => singleApp.httpServer.listen(0, "127.0.0.1", () => resolve()));
+      const singlePort = (singleApp.httpServer.address() as AddressInfo).port;
+      const singleBase = `http://127.0.0.1:${singlePort}`;
+      const singlePrev = singleApp.store.addWebPreviewNode({
+        title: "Single Preview",
+        source: { kind: "html", html: "<h1>Single</h1>" },
+      });
+      try {
+        expect(singleApp.boardManager.isSingleStoreMode()).toBe(true);
+        expect((await fetch(`${singleBase}/api/canvas`)).status).toBe(404);
+        expect((await fetch(`${singleBase}/api/health`)).status).toBe(404);
+        expect((await fetch(`${singleBase}/previews/${singlePrev.id}`)).status).toBe(404);
+        const singleStaleMcp = await fetch(`${singleBase}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        expect(singleStaleMcp.status).toBe(404);
+        const singleStaleWsClose = await new Promise<number>((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${singlePort}/ws`);
+          ws.once("close", (code) => resolve(code));
+          ws.once("error", reject);
+        });
+        expect(singleStaleWsClose).toBe(4004);
+      } finally {
+        await singleApp.close();
+      }
     } finally {
       if (prevEnvBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
       else process.env.DESIGN_CANVAS_BOARD = prevEnvBoard;

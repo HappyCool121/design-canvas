@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import express, { type Request, type Response, type Router } from "express";
 import multer from "multer";
 import {
@@ -29,8 +30,12 @@ import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
 import { extractVideoFrameBuffer, isVideoMimeOrExt } from "./video-meta.js";
 import {
+  ORCA_SESSION_COOKIE_NAME,
   SandboxError,
   actorFromCapabilityClaims,
+  constantTimeEquals,
+  issueCapabilityToken,
+  parseCookieHeader,
   verifyCapabilityToken,
   type ActorContext,
 } from "./sandbox.js";
@@ -64,12 +69,15 @@ function extractRawCapabilityToken(req: Request): string | undefined {
   return capQuery || undefined;
 }
 
-function hasValidBridgeTokenHeader(req: Request, bridgeToken?: string | null): boolean {
-  return Boolean(
-    bridgeToken &&
-      (req.header("x-orca-bridge-token") === bridgeToken ||
-        (typeof req.query.token === "string" && req.query.token === bridgeToken)),
-  );
+function hasValidHumanSession(req: Request, bridgeToken?: string | null): boolean {
+  if (!bridgeToken) return false;
+  const headerTok = req.header("x-orca-bridge-token")?.trim();
+  if (headerTok && constantTimeEquals(headerTok, bridgeToken)) return true;
+  const queryTok = typeof req.query.token === "string" ? req.query.token.trim() : "";
+  if (queryTok && constantTimeEquals(queryTok, bridgeToken)) return true;
+  const cookieTok = parseCookieHeader(req.header("cookie"), ORCA_SESSION_COOKIE_NAME);
+  if (cookieTok && constantTimeEquals(cookieTok, bridgeToken)) return true;
+  return false;
 }
 
 function hasExplicitAgentMetadata(req: Request): boolean {
@@ -86,12 +94,13 @@ function extractActor(
   bodyHint?: { role?: "human" | "agent"; agentName?: string },
   bridgeToken?: string | null,
   capabilitySecret?: string | null,
+  options?: { allowUnauthenticatedInOrca?: boolean },
 ): ActorContext {
   // 1. Signed capability token takes highest authority (ignores spoofed headers/query/body!)
   const rawCap = extractRawCapabilityToken(req);
   if (rawCap) {
     const claims = verifyCapabilityToken(capabilitySecret, rawCap);
-    if (!claims) {
+    if (!claims || claims.nodeId) {
       throw createRouteError("Invalid or expired capability token", 401);
     }
     return actorFromCapabilityClaims(claims);
@@ -106,7 +115,11 @@ function extractActor(
   const agentQuery = typeof req.query.agent === "string" ? req.query.agent.trim() || undefined : undefined;
   const agentNameHint = agentHeader || agentQuery;
 
-  const hasValidBridgeToken = hasValidBridgeTokenHeader(req, bridgeToken);
+  const hasValidBridgeSession = hasValidHumanSession(req, bridgeToken);
+
+  if (bridgeToken && !hasValidBridgeSession && !options?.allowUnauthenticatedInOrca) {
+    throw createRouteError("Authentication required", 401);
+  }
 
   // Whenever focus or agent headers/query params are supplied, ALWAYS force role="agent"
   // so callers cannot combine focus/agent metadata with role="human" to bypass write locks.
@@ -116,14 +129,15 @@ function extractActor(
     actorHeader === "agent" ||
     bodyHint?.role === "agent";
 
-  // When an Orca bridge token is active, requests without a valid bridge token cannot claim
+  // When an Orca bridge token is active, requests without a valid bridge session cannot claim
   // privileged human-override status over bare REST; standalone mode (no bridge token) preserves
   // unauthenticated human web UI access.
-  const isAgent = forcedAgent || (Boolean(bridgeToken) && !hasValidBridgeToken);
+  const isAgent = forcedAgent || (Boolean(bridgeToken) && !hasValidBridgeSession);
 
   return {
     role: isAgent ? "agent" : "human",
     agentName: agentNameHint || bodyHint?.agentName || (isAgent ? "Design Agent" : "You"),
+    ...(!isAgent && hasValidBridgeSession ? { principalId: "human:orca" } : {}),
     boundFocusSession,
     requestedFocusSession: softFocusHeader,
     isHardBound: Boolean(boundFocusSession),
@@ -179,8 +193,23 @@ export function createApiRouter(
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
   const bridgeToken = options?.bridgeToken ?? null;
   const capabilitySecret = options?.capabilitySecret ?? null;
-  const resolveActor = (req: Request, bodyHint?: { role?: "human" | "agent"; agentName?: string }): ActorContext =>
-    extractActor(req, bodyHint, bridgeToken, capabilitySecret);
+  const resolveActor = (
+    req: Request,
+    bodyHint?: { role?: "human" | "agent"; agentName?: string },
+    opts?: { allowUnauthenticatedInOrca?: boolean },
+  ): ActorContext => extractActor(req, bodyHint, bridgeToken, capabilitySecret, opts);
+  const buildInternalPreviewUrl = (nodeId: string, revision: number, boardId: string): string => {
+    const base = `${getBaseUrl()}/previews/${encodeURIComponent(nodeId)}?rev=${revision}&board=${encodeURIComponent(boardId)}`;
+    if (!capabilitySecret) return base;
+    const previewCap = issueCapabilityToken(capabilitySecret, {
+      role: "agent",
+      boardId,
+      nodeId,
+      agentName: "snapshot-baker",
+      exp: Math.floor(Date.now() / 1000) + 60,
+    });
+    return `${base}&cap=${encodeURIComponent(previewCap)}`;
+  };
   const fallbackStore = isBoardManager(source) ? null : source;
   const fallbackSnapshotCache = fallbackStore
     ? options?.snapshotCache ?? new SnapshotCache(fallbackStore.dataDir)
@@ -195,9 +224,9 @@ export function createApiRouter(
     }
     if (bridgeToken) {
       const hasHumanCapability = Boolean(actor.authenticatedByCapability && actor.role === "human");
-      if (!hasHumanCapability && !hasValidBridgeTokenHeader(req, bridgeToken)) {
+      if (!hasHumanCapability && !hasValidHumanSession(req, bridgeToken)) {
         throw createRouteError(
-          "Valid X-Orca-Bridge-Token or signed human capability is required for board management.",
+          "Valid X-Orca-Bridge-Token, session cookie, or signed human capability is required for board management.",
           401,
         );
       }
@@ -246,13 +275,24 @@ export function createApiRouter(
           options?.onBoardAccessed?.(envMatch);
           return { store: envMatch.store, snapshotCache: envMatch.snapshotCache, boardId: envMatch.id };
         }
-        if (!source.isSingleStoreMode()) {
-          throw createRouteError(`Board not found: ${envBoard}`, 404);
-        }
+        throw createRouteError(`Board not found: ${envBoard}`, 404);
       }
       const managed = source.resolveBoard();
       options?.onBoardAccessed?.(managed);
       return { store: managed.store, snapshotCache: managed.snapshotCache, boardId: managed.id };
+    }
+    const explicitRef = extractBoardRef(req);
+    const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
+    const configuredRef = explicitRef || envBoard;
+    if (configuredRef) {
+      const singleDoc = fallbackStore!.getCanvas();
+      const matchesSingle =
+        configuredRef === fallbackStore!.boardId ||
+        configuredRef === singleDoc.id ||
+        configuredRef.toLowerCase() === singleDoc.name.trim().toLowerCase();
+      if (!matchesSingle) {
+        throw createRouteError(`Board not found: ${configuredRef}`, 404);
+      }
     }
     return {
       store: fallbackStore!,
@@ -263,7 +303,8 @@ export function createApiRouter(
 
   router.get("/health", (req, res) => {
     try {
-      const { store, boardId } = resolveBoard(req);
+      const actor = resolveActor(req, undefined, { allowUnauthenticatedInOrca: true });
+      const { store, boardId } = resolveBoard(req, actor);
       res.json({ ok: true, boardId, dataDir: store.dataDir });
     } catch (err) {
       handleRouteError(res, err);
@@ -404,10 +445,19 @@ export function createApiRouter(
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
+    let expectedVersion: number | undefined;
+    if (req.body?.expectedVersion !== undefined) {
+      const rawExpected = req.body.expectedVersion;
+      if (typeof rawExpected !== "number" || !Number.isInteger(rawExpected) || rawExpected < 1) {
+        res.status(400).json({ error: "expectedVersion must be a positive integer" });
+        return;
+      }
+      expectedVersion = rawExpected;
+    }
     try {
       const { store } = resolveBoard(req);
       const actor = resolveActor(req);
-      const updated = store.renameCanvas(parsed.data.name, actor);
+      const updated = store.renameCanvas(parsed.data.name, actor, expectedVersion);
       res.json(updated);
     } catch (err) {
       handleRouteError(res, err);
@@ -492,6 +542,7 @@ export function createApiRouter(
           store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added image "${node.title}"`, {
             nodeId: node.id,
             agentName: actor.agentName,
+            actorId: actor.principalId,
           });
         }
         res.status(201).json(node);
@@ -510,6 +561,7 @@ export function createApiRouter(
           store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added video "${node.title}"`, {
             nodeId: node.id,
             agentName: actor.agentName,
+            actorId: actor.principalId,
           });
         }
         res.status(201).json(node);
@@ -528,7 +580,7 @@ export function createApiRouter(
           store.emitAgentActivity(
             "node:added",
             `${actor.agentName || "Agent"} added website preview "${node.title}"`,
-            { nodeId: node.id, agentName: actor.agentName },
+            { nodeId: node.id, agentName: actor.agentName, actorId: actor.principalId },
           );
         }
         res.status(201).json(node);
@@ -546,6 +598,7 @@ export function createApiRouter(
         store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added note "${node.title}"`, {
           nodeId: node.id,
           agentName: actor.agentName,
+          actorId: actor.principalId,
         });
       }
       res.status(201).json(node);
@@ -626,20 +679,40 @@ export function createApiRouter(
         res.status(404).json({ error: "Web-preview node not found" });
         return;
       }
+      res.setHeader("X-Canvas-Node-Revision", String(node.revision));
+      const hasRequestedRev = req.query.rev !== undefined && String(req.query.rev).trim() !== "";
+      const requestedRev = hasRequestedRev ? Number(req.query.rev) : undefined;
+      const revMatches =
+        hasRequestedRev && requestedRev !== undefined && Number.isFinite(requestedRev) && requestedRev === node.revision;
+      const strictRev = req.query.strictRev === "1" || req.query.strictRev === "true";
+      if (hasRequestedRev && !revMatches && strictRev) {
+        res.setHeader("Cache-Control", "no-store");
+        res.status(409).json({
+          error: `Snapshot revision mismatch: requested rev ${String(req.query.rev)}, current node is rev ${node.revision}`,
+          requestedRevision: requestedRev,
+          currentRevision: node.revision,
+        });
+        return;
+      }
+
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
-          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(boardId)}`;
+          : buildInternalPreviewUrl(node.id, node.revision, boardId);
       const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
       const result = await snapshotCache.getOrBakeSnapshot({
         node,
         targetUrl,
         forceRefresh,
       });
+      const latestNode = store.getNode(req.params.id, actor);
+      const latestRev = latestNode?.type === "web-preview" ? latestNode.revision : node.revision;
+      const revStillMatches = revMatches && latestRev === node.revision;
+      res.setHeader("X-Canvas-Node-Revision", String(latestRev));
       res.setHeader("Content-Type", "image/png");
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("X-Snapshot-Cache", result.fromCache ? "HIT" : "MISS");
-      if (!forceRefresh && req.query.rev) {
+      if (!forceRefresh && revStillMatches) {
         res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
       } else {
         res.setHeader("Cache-Control", "no-store");
@@ -671,8 +744,9 @@ export function createApiRouter(
 
       const includePins = req.query.pins !== "false";
       if (node.type === "image") {
+        const { buffer: rawBuffer } = store.readContainedAssetBuffer(path.basename(node.assetUrl));
         const result = await renderAnnotatedImage({
-          diskPath: store.getAssetDiskPath(node),
+          rawBuffer,
           node,
           threads: store.getThreadsForNode(node.id, actor),
           includePins,
@@ -688,10 +762,14 @@ export function createApiRouter(
           frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), requestedTs);
         }
         if (!frameBuffer) {
-          const posterPath = store.getPosterDiskPath(node);
-          if (posterPath && fs.existsSync(posterPath)) {
-            frameBuffer = fs.readFileSync(posterPath);
-          } else {
+          if (node.posterUrl) {
+            try {
+              frameBuffer = store.readContainedAssetBuffer(path.basename(node.posterUrl)).buffer;
+            } catch {
+              frameBuffer = null;
+            }
+          }
+          if (!frameBuffer) {
             frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), 0);
           }
         }
@@ -715,7 +793,7 @@ export function createApiRouter(
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
-          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(boardId)}`;
+          : buildInternalPreviewUrl(node.id, node.revision, boardId);
       const forceRefresh = req.query.fresh === "true" || req.query.fresh === "1";
       const shot = await snapshotCache.getOrBakeSnapshot({
         node,
@@ -751,6 +829,7 @@ export function createApiRouter(
         store.emitAgentActivity("group:added", `${actor.agentName || "Agent"} added group "${group.title}"`, {
           groupId: group.id,
           agentName: actor.agentName,
+          actorId: actor.principalId,
         });
       }
       res.status(201).json(group);
@@ -982,6 +1061,7 @@ export function createApiRouter(
             threadId: thread.id,
             nodeId: thread.anchor.kind === "node-point" ? thread.anchor.nodeId : undefined,
             agentName: actor.agentName,
+            actorId: actor.principalId,
           },
         );
       }
@@ -1013,6 +1093,7 @@ export function createApiRouter(
             threadId: updated.id,
             nodeId: updated.anchor.kind === "node-point" ? updated.anchor.nodeId : undefined,
             agentName: actor.agentName,
+            actorId: actor.principalId,
           },
         );
       }
@@ -1138,7 +1219,7 @@ export function createApiRouter(
         store.emitAgentActivity(
           "checkpoint:created",
           `${actor.agentName || "Agent"} saved checkpoint "${parsed.data.label}" (v${checkpoint.version})`,
-          { agentName: actor.agentName, version: checkpoint.version },
+          { agentName: actor.agentName, actorId: actor.principalId, version: checkpoint.version },
         );
       }
       res.status(201).json(checkpoint);
@@ -1169,7 +1250,7 @@ export function createApiRouter(
         store.emitAgentActivity(
           "version:reverted",
           `${actor.agentName || "Agent"} reverted v${version} (${parsed.data.mode}) → v${result.version.version}`,
-          { agentName: actor.agentName, version: result.version.version },
+          { agentName: actor.agentName, actorId: actor.principalId, version: result.version.version },
         );
       }
       res.json({

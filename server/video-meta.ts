@@ -114,7 +114,10 @@ export function formatVideoTimestamp(seconds: number): string {
   return hrs > 0 ? `${hrs}:${pad2(mins)}:${pad2(secs)}` : `${mins}:${pad2(secs)}`;
 }
 
+export type VideoProbeStatus = "ok" | "tool_missing" | "invalid_media";
+
 export interface ProbedVideoMeta {
+  probeStatus: VideoProbeStatus;
   width?: number;
   height?: number;
   duration?: number;
@@ -122,7 +125,7 @@ export interface ProbedVideoMeta {
 
 /**
  * Probes video dimensions & duration via `ffprobe` if available on PATH.
- * Fails gracefully with `{}` when ffprobe is missing or the file is not readable.
+ * Distinguishes missing `ffprobe` tooling (`tool_missing`) from unreadable or streamless media (`invalid_media`).
  */
 export async function probeVideoMetadata(filePath: string): Promise<ProbedVideoMeta> {
   try {
@@ -154,11 +157,15 @@ export async function probeVideoMetadata(filePath: string): Promise<ProbedVideoM
     let width = typeof stream?.width === "number" && stream.width > 0 ? stream.width : undefined;
     let height = typeof stream?.height === "number" && stream.height > 0 ? stream.height : undefined;
 
+    if (!width || !height || width <= 0 || height <= 0) {
+      return { probeStatus: "invalid_media" };
+    }
+
     // Account for 90° / 270° rotation metadata (common in mobile screen recordings)
     const tagRotate = stream?.tags?.rotate ? Math.abs(Number(stream.tags.rotate)) : 0;
     const sideRotate = stream?.side_data_list?.find((d) => typeof d.rotation === "number")?.rotation;
     const rotation = Math.abs(sideRotate ?? tagRotate) % 360;
-    if (width && height && (rotation === 90 || rotation === 270)) {
+    if (rotation === 90 || rotation === 270) {
       const tmp = width;
       width = height;
       height = tmp;
@@ -170,9 +177,16 @@ export async function probeVideoMetadata(filePath: string): Promise<ProbedVideoM
         ? Number(rawDuration.toFixed(2))
         : undefined;
 
-    return { width, height, duration };
-  } catch {
-    return {};
+    return { probeStatus: "ok", width, height, duration };
+  } catch (err) {
+    const errCode =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code ?? "")
+        : "";
+    if (errCode === "ENOENT") {
+      return { probeStatus: "tool_missing" };
+    }
+    return { probeStatus: "invalid_media" };
   }
 }
 

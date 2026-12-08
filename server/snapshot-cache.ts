@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { WebPreviewNode } from "../shared/types.js";
-import { captureWebPreviewScreenshot } from "./screenshot.js";
+import { cancelAllScreenshots, captureWebPreviewScreenshot } from "./screenshot.js";
 
 const MAX_CONCURRENT_BAKES = 2;
 
@@ -20,10 +20,16 @@ export class SnapshotCache {
   private activeCount = 0;
   private readonly waitQueue: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private disposed = false;
+  private readonly abortController = new AbortController();
+  private previewUrlSigner?: (targetUrl: string, node: WebPreviewNode) => string;
 
   constructor(dataDir: string) {
     this.snapshotsDir = path.join(path.resolve(dataDir), "snapshots");
     fs.mkdirSync(this.snapshotsDir, { recursive: true });
+  }
+
+  public setPreviewUrlSigner(signer: (targetUrl: string, node: WebPreviewNode) => string): void {
+    this.previewUrlSigner = signer;
   }
 
   public isDisposed(): boolean {
@@ -32,6 +38,9 @@ export class SnapshotCache {
 
   public dispose(): void {
     this.disposed = true;
+    if (!this.abortController.signal.aborted) {
+      this.abortController.abort();
+    }
     const err = new Error("SnapshotCache disposed");
     while (this.waitQueue.length > 0) {
       const waiter = this.waitQueue.shift();
@@ -40,9 +49,21 @@ export class SnapshotCache {
     this.inflight.clear();
   }
 
-  public async drain(): Promise<void> {
+  public async drain(timeoutMs = 2000): Promise<void> {
+    if (!this.disposed) {
+      this.dispose();
+    }
+    cancelAllScreenshots();
     if (this.activeBakes.size === 0) return;
-    await Promise.allSettled(Array.from(this.activeBakes));
+    const settled = Promise.allSettled(Array.from(this.activeBakes)).then(() => {});
+    if (timeoutMs <= 0) return;
+    await Promise.race([
+      settled,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
   }
 
   private sanitizeId(id: string): string {
@@ -171,11 +192,16 @@ export class SnapshotCache {
           }
         }
 
+        const signedTargetUrl = this.previewUrlSigner
+          ? this.previewUrlSigner(params.targetUrl, params.node)
+          : params.targetUrl;
+
         const shot = await captureWebPreviewScreenshot({
-          targetUrl: params.targetUrl,
+          targetUrl: signedTargetUrl,
           width: safeW,
           height: safeH,
           waitBudgetMs: params.waitBudgetMs ?? 2000,
+          signal: this.abortController.signal,
         });
 
         // Fence disk writes: NEVER write PNGs or recreate snapshotsDir after dispose()

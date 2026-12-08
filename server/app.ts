@@ -18,14 +18,18 @@ import { createApiRouter } from "./routes.js";
 import { attachWebSocketHub, type CanvasWebSocketHub } from "./ws.js";
 import { createCanvasMcpServer } from "./mcp.js";
 import {
+  ORCA_SESSION_COOKIE_NAME,
   SandboxError,
   actorFromCapabilityClaims,
+  constantTimeEquals,
   createCapabilitySecret,
   issueCapabilityToken,
+  parseCookieHeader,
   verifyCapabilityToken,
   type ActorContext,
   type CapabilityClaims,
 } from "./sandbox.js";
+import { cancelAllScreenshots } from "./screenshot.js";
 
 export interface OrcaServerBridge {
   getContext: () => Promise<OrcaBridgeContext>;
@@ -63,6 +67,7 @@ export interface CanvasAppInstance {
   boardManager: BoardManager;
   bridgeToken: string | null;
   capabilitySecret: string;
+  issueBootstrapTicket: () => string;
   issueScopedCapability: (claims: Omit<CapabilityClaims, "iat"> & { iat?: number }) => string;
   broadcastTheme: (colorScheme: "light" | "dark", themeMode?: "orca" | "light" | "dark") => void;
   broadcastContext: (context: OrcaBridgeContext) => void;
@@ -99,23 +104,24 @@ export function isAllowedBrowserOrigin(
   options: { actualPort: number | string; allowViteDev?: boolean },
 ): boolean {
   if (!origin) return true;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    const h = parsed.hostname.toLowerCase();
-    const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
-    if (!isLoopback) return false;
-    const originPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-    if (originPort === String(options.actualPort)) {
-      return true;
-    }
-    if (options.allowViteDev && parsed.protocol === "http:" && originPort === "5173") {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
+  const trimmed = origin.trim();
+  if (!trimmed) return false;
+  const portStr = String(options.actualPort);
+  const allowed = new Set<string>([
+    `http://127.0.0.1:${portStr}`,
+    `http://localhost:${portStr}`,
+    `http://[::1]:${portStr}`,
+  ]);
+  if (portStr === "80") {
+    allowed.add("http://127.0.0.1");
+    allowed.add("http://localhost");
+    allowed.add("http://[::1]");
   }
+  if (options.allowViteDev) {
+    allowed.add("http://localhost:5173");
+    allowed.add("http://127.0.0.1:5173");
+  }
+  return allowed.has(trimmed.toLowerCase());
 }
 
 export function createCanvasApp(options?: {
@@ -141,10 +147,92 @@ export function createCanvasApp(options?: {
   const issueScopedCapability = (claims: Omit<CapabilityClaims, "iat"> & { iat?: number }) =>
     issueCapabilityToken(capabilitySecret, claims);
 
-  const managedBoards = new Set<ManagedBoard>([defaultBoard]);
-  const trackBoard = (managed: ManagedBoard | null | undefined) => {
-    if (managed) managedBoards.add(managed);
+  const pendingBootstrapTickets = new Map<string, number>();
+  const BOOTSTRAP_TICKET_TTL_MS = 60_000;
+  const pruneExpiredBootstrapTickets = (now = Date.now()) => {
+    for (const [nonce, exp] of pendingBootstrapTickets) {
+      if (exp <= now) pendingBootstrapTickets.delete(nonce);
+    }
   };
+  const issueBootstrapTicket = (): string => {
+    const now = Date.now();
+    pruneExpiredBootstrapTickets(now);
+    const nonce = crypto.randomBytes(18).toString("base64url");
+    const exp = now + BOOTSTRAP_TICKET_TTL_MS;
+    pendingBootstrapTickets.set(nonce, exp);
+    const payload = `${nonce}.${exp}`;
+    const sig = crypto.createHmac("sha256", capabilitySecret).update(`bootstrap:${payload}`).digest("base64url");
+    return `bt1.${payload}.${sig}`;
+  };
+  const consumeBootstrapTicket = (rawTicket: string | undefined): boolean => {
+    if (!rawTicket || typeof rawTicket !== "string") return false;
+    const parts = rawTicket.trim().split(".");
+    if (parts.length !== 4 || parts[0] !== "bt1") return false;
+    const [, nonce, expStr, sig] = parts;
+    if (!nonce || !expStr || !sig) return false;
+    const exp = Number(expStr);
+    const now = Date.now();
+    if (!Number.isFinite(exp) || exp < now) {
+      pendingBootstrapTickets.delete(nonce);
+      return false;
+    }
+    const expectedSig = crypto
+      .createHmac("sha256", capabilitySecret)
+      .update(`bootstrap:${nonce}.${expStr}`)
+      .digest("base64url");
+    if (!constantTimeEquals(sig, expectedSig)) return false;
+    const storedExp = pendingBootstrapTickets.get(nonce);
+    if (storedExp === undefined || storedExp < now) {
+      pendingBootstrapTickets.delete(nonce);
+      return false;
+    }
+    pendingBootstrapTickets.delete(nonce);
+    return true;
+  };
+
+  const hasValidHumanSession = (req: express.Request): boolean => {
+    if (!bridgeToken) return false;
+    const headerTok = req.header("x-orca-bridge-token")?.trim();
+    if (headerTok && constantTimeEquals(headerTok, bridgeToken)) return true;
+    const queryTok = typeof req.query.token === "string" ? req.query.token.trim() : "";
+    if (queryTok && constantTimeEquals(queryTok, bridgeToken)) return true;
+    const cookieTok = parseCookieHeader(req.header("cookie"), ORCA_SESSION_COOKIE_NAME);
+    if (cookieTok && constantTimeEquals(cookieTok, bridgeToken)) return true;
+    return false;
+  };
+
+  const signInternalPreviewUrl = (targetUrl: string, boardId: string, nodeId: string): string => {
+    try {
+      const parsed = new URL(targetUrl);
+      const h = parsed.hostname.toLowerCase();
+      const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+      if (!isLoopback || !parsed.pathname.startsWith("/previews/")) return targetUrl;
+      if (parsed.searchParams.has("cap")) return targetUrl;
+      const previewCap = issueCapabilityToken(capabilitySecret, {
+        role: "agent",
+        boardId,
+        nodeId,
+        agentName: "snapshot-baker",
+        exp: Math.floor(Date.now() / 1000) + 60,
+      });
+      parsed.searchParams.set("cap", previewCap);
+      return parsed.toString();
+    } catch {
+      return targetUrl;
+    }
+  };
+
+  const managedBoards = new Set<ManagedBoard>();
+  const trackBoard = (managed: ManagedBoard | null | undefined) => {
+    if (!managed) return;
+    if (!managedBoards.has(managed)) {
+      managed.snapshotCache.setPreviewUrlSigner((url, node) =>
+        signInternalPreviewUrl(url, managed.id, node.id),
+      );
+      managedBoards.add(managed);
+    }
+  };
+  trackBoard(defaultBoard);
 
   const allowViteDev = options?.serveStaticDist === false;
 
@@ -187,14 +275,14 @@ export function createCanvasApp(options?: {
 
   const extractOptionalScopedActor = (
     req: express.Request,
-  ): { actor?: ActorContext; invalidCapability?: boolean } => {
+  ): { actor?: ActorContext; claims?: CapabilityClaims; invalidCapability?: boolean } => {
     const rawCap = extractRawCap(req);
     if (rawCap) {
       const claims = verifyCapabilityToken(capabilitySecret, rawCap);
       if (!claims) {
         return { invalidCapability: true };
       }
-      return { actor: actorFromCapabilityClaims(claims) };
+      return { actor: actorFromCapabilityClaims(claims), claims };
     }
     const focusHeader = req.header("x-canvas-focus")?.trim() || undefined;
     const focusQuery = typeof req.query.focus === "string" ? req.query.focus.trim() || undefined : undefined;
@@ -254,9 +342,7 @@ export function createCanvasApp(options?: {
         trackBoard(envMatch);
         return { board: envMatch };
       }
-      if (!boardManager.isSingleStoreMode()) {
-        return { board: null, errorStatus: 404, errorMessage: `Board not found: ${envBoard}` };
-      }
+      return { board: null, errorStatus: 404, errorMessage: `Board not found: ${envBoard}` };
     }
     const resolved = boardManager.resolveBoard();
     trackBoard(resolved);
@@ -305,12 +391,60 @@ export function createCanvasApp(options?: {
     ".avi",
   ]);
 
+  const ASSET_EXT_MIME_TYPES: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".m4v": "video/mp4",
+    ".ogv": "video/ogg",
+    ".avi": "video/x-msvideo",
+  };
+
+  const staticDistDirResolved =
+    options?.serveStaticDist !== false
+      ? path.resolve(options?.staticDistDir ?? path.join(process.cwd(), "dist"))
+      : null;
+
+  const isExistingStaticDistAsset = (safeFile: string): boolean => {
+    if (!staticDistDirResolved) return false;
+    const distAssetsDir = path.join(staticDistDirResolved, "assets");
+    const candidate = path.join(distAssetsDir, safeFile);
+    try {
+      if (!fs.existsSync(candidate)) return false;
+      const realDistAssets = fs.realpathSync(distAssetsDir);
+      const realCandidate = fs.realpathSync(candidate);
+      const rel = path.relative(realDistAssets, realCandidate);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+      return fs.statSync(realCandidate).isFile();
+    } catch {
+      return false;
+    }
+  };
+
   const isAssetReadableByActor = (
     targetStore: CanvasStore,
     safeFile: string,
     actor?: ActorContext,
   ): "allowed" | "forbidden" => {
     if (!actor || actor.role === "human") return "allowed";
+    if (actor.boundNodeId) {
+      const boundNode = targetStore.getNode(actor.boundNodeId);
+      if (!boundNode) return "forbidden";
+      if (boundNode.type === "web-preview" && boundNode.source.kind === "html") {
+        const needle = `/assets/${safeFile}`;
+        return boundNode.source.html.includes(needle) || Boolean(boundNode.source.css?.includes(needle))
+          ? "allowed"
+          : "forbidden";
+      }
+      return "forbidden";
+    }
     let scopedDoc;
     try {
       scopedDoc = targetStore.getScopedCanvas(actor);
@@ -350,23 +484,129 @@ export function createCanvasApp(options?: {
   // built frontend bundles under /assets/*.js and /assets/*.css.
   app.get("/assets/:filename", (req, res, next) => {
     const safeFile = path.basename(req.params.filename);
-    const { actor, invalidCapability } = extractOptionalScopedActor(req);
+    const { actor, claims, invalidCapability } = extractOptionalScopedActor(req);
     if (invalidCapability) {
       res.status(401).send("Invalid or expired capability token");
       return;
     }
 
-    const sendSafeAsset = (diskPath: string) => {
-      const ext = path.extname(diskPath).toLowerCase();
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      if (ext === ".svg") {
-        res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
-      } else if (!SAFE_MEDIA_ASSET_EXTS.has(ext)) {
-        res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
-        const safeDispositionName = path.basename(diskPath).replace(/["\r\n\\]/g, "_");
-        res.setHeader("Content-Disposition", `attachment; filename="${safeDispositionName}"`);
+    const hasHumanSession = hasValidHumanSession(req);
+    if (bridgeToken && !claims && !hasHumanSession) {
+      if (isExistingStaticDistAsset(safeFile)) {
+        next();
+        return;
       }
-      res.sendFile(diskPath);
+      res.status(401).send("Authentication required");
+      return;
+    }
+
+    const streamVerifiedFd = (opened: { fd: number; diskPath: string; stat: fs.Stats; fileKey: string }) => {
+      let fdOwnedByStream = false;
+      const closeFdSafely = () => {
+        if (fdOwnedByStream) return;
+        try {
+          fs.closeSync(opened.fd);
+        } catch {
+          // Ignore close failure
+        }
+      };
+
+      try {
+        const ext = path.extname(opened.diskPath).toLowerCase();
+        const contentType = ASSET_EXT_MIME_TYPES[ext] || "application/octet-stream";
+        const totalSize = opened.stat.size;
+        const etag = `W/"${totalSize.toString(16)}-${Math.floor(opened.stat.mtimeMs).toString(16)}"`;
+
+        res.setHeader("Content-Type", contentType);
+        res.setHeader("Accept-Ranges", "bytes");
+        res.setHeader("ETag", etag);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        if (ext === ".svg") {
+          res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+        } else if (!SAFE_MEDIA_ASSET_EXTS.has(ext)) {
+          res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+          const safeDispositionName = path.basename(opened.diskPath).replace(/["\r\n\\]/g, "_");
+          res.setHeader("Content-Disposition", `attachment; filename="${safeDispositionName}"`);
+        }
+
+        const rangeHeader = req.header("range")?.trim();
+        let start = 0;
+        let end = totalSize > 0 ? totalSize - 1 : -1;
+        let statusCode = 200;
+
+        if (rangeHeader) {
+          if (totalSize === 0) {
+            closeFdSafely();
+            res.setHeader("Content-Range", "bytes */0");
+            res.status(416).end();
+            return;
+          }
+          const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+          if (!match || (!match[1] && !match[2])) {
+            closeFdSafely();
+            res.setHeader("Content-Range", `bytes */${totalSize}`);
+            res.status(416).end();
+            return;
+          }
+          if (!match[1] && match[2]) {
+            const suffixLength = Number(match[2]);
+            if (!Number.isInteger(suffixLength) || suffixLength <= 0) {
+              closeFdSafely();
+              res.setHeader("Content-Range", `bytes */${totalSize}`);
+              res.status(416).end();
+              return;
+            }
+            start = Math.max(0, totalSize - suffixLength);
+            end = totalSize - 1;
+          } else {
+            start = Number(match[1]);
+            end = match[2] ? Math.min(totalSize - 1, Number(match[2])) : totalSize - 1;
+            if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= totalSize || end < start) {
+              closeFdSafely();
+              res.setHeader("Content-Range", `bytes */${totalSize}`);
+              res.status(416).end();
+              return;
+            }
+          }
+          statusCode = 206;
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+          res.setHeader("Content-Length", String(end - start + 1));
+        } else {
+          res.setHeader("Content-Length", String(totalSize));
+        }
+
+        if (req.method === "HEAD" || totalSize === 0) {
+          closeFdSafely();
+          res.status(statusCode).end();
+          return;
+        }
+
+        res.status(statusCode);
+        const stream = fs.createReadStream("", {
+          fd: opened.fd,
+          start,
+          end,
+          autoClose: true,
+        });
+        fdOwnedByStream = true;
+        stream.on("error", () => {
+          stream.destroy();
+          if (!res.headersSent) {
+            res.status(500).end();
+          } else {
+            res.end();
+          }
+        });
+        res.on("close", () => {
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+        });
+        stream.pipe(res);
+      } catch (err) {
+        closeFdSafely();
+        throw err;
+      }
     };
 
     const tryServeFromStore = (targetStore: CanvasStore): "served" | "missing" | "forbidden" => {
@@ -375,20 +615,8 @@ export function createCanvasApp(options?: {
       }
       try {
         const opened = targetStore.openContainedAssetFd(safeFile);
-        try {
-          // Descriptor verified containment + isFile + dev/ino; close before Range-capable sendFile
-          const diskPath = opened.diskPath;
-          fs.closeSync(opened.fd);
-          sendSafeAsset(diskPath);
-          return "served";
-        } catch (err) {
-          try {
-            fs.closeSync(opened.fd);
-          } catch {
-            // Ignore close failure
-          }
-          throw err;
-        }
+        streamVerifiedFd(opened);
+        return "served";
       } catch (err) {
         const statusCode =
           err && typeof err === "object" && "statusCode" in err
@@ -400,7 +628,7 @@ export function createCanvasApp(options?: {
     };
 
     const explicitBoardRef = extractExplicitBoardRef(req);
-    const isScopedRequest = Boolean(actor?.boundBoardId || actor?.isHardBound);
+    const isScopedRequest = Boolean(actor?.boundBoardId || actor?.isHardBound || actor?.boundNodeId);
     const resolved = resolveRequestBoardDetailed(req, actor?.boundBoardId);
 
     if (explicitBoardRef || isScopedRequest) {
@@ -453,9 +681,18 @@ export function createCanvasApp(options?: {
   // so neither embedded iframes nor top-level navigation can read `/` bridge tokens or call same-origin APIs.
   app.get("/previews/:id", (req, res) => {
     res.setHeader("Referrer-Policy", "no-referrer");
-    const { actor, invalidCapability } = extractOptionalScopedActor(req);
+    const { actor, claims, invalidCapability } = extractOptionalScopedActor(req);
     if (invalidCapability) {
       res.status(401).send("Invalid or expired capability token");
+      return;
+    }
+    const hasHumanSession = hasValidHumanSession(req);
+    if (bridgeToken && !claims && !hasHumanSession) {
+      res.status(401).send("Authentication required");
+      return;
+    }
+    if (actor?.boundNodeId && actor.boundNodeId !== req.params.id) {
+      res.status(403).send("Access denied: capability is restricted to another preview node.");
       return;
     }
     const resolved = resolveRequestBoardDetailed(req, actor?.boundBoardId);
@@ -498,8 +735,7 @@ export function createCanvasApp(options?: {
         res.status(403).json({ error: "Forbidden host" });
         return;
       }
-      const token = req.header("x-orca-bridge-token") || (typeof req.query.token === "string" ? req.query.token : "");
-      if (token !== bridgeToken) {
+      if (!hasValidHumanSession(req)) {
         res.status(401).json({ error: "Invalid Orca bridge token" });
         return;
       }
@@ -663,7 +899,7 @@ export function createCanvasApp(options?: {
     let verifiedClaims: CapabilityClaims | null = null;
     if (rawCap) {
       verifiedClaims = verifyCapabilityToken(capabilitySecret, rawCap);
-      if (!verifiedClaims) {
+      if (!verifiedClaims || verifiedClaims.nodeId) {
         res.status(401).json({
           jsonrpc: "2.0",
           error: {
@@ -686,17 +922,40 @@ export function createCanvasApp(options?: {
     const queryAgent = typeof req.query.agent === "string" ? req.query.agent : undefined;
     const headerAgent = req.header("x-canvas-agent") ?? undefined;
     const agentName = verifiedClaims
-      ? verifiedClaims.agentName || (queryAgent || headerAgent)?.trim() || undefined
+      ? verifiedClaims.agentName || (verifiedClaims.role === "human" ? "You" : "Design Agent")
       : (queryAgent || headerAgent)?.trim() || undefined;
 
     const explicitBoardRef = extractExplicitBoardRef(req);
     const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
+    const isOrcaLegacyUnsigned = Boolean(bridgeToken && !verifiedClaims);
     const boundBoardId = verifiedClaims?.boardId;
     const isBoardHardBound = Boolean(
-      boundBoardId || explicitBoardRef || (envBoard && !boardManager.isSingleStoreMode()),
+      boundBoardId || explicitBoardRef || envBoard || isOrcaLegacyUnsigned,
     );
 
-    const resolved = resolveRequestBoardDetailed(req, boundBoardId);
+    let resolved:
+      | { board: ManagedBoard; errorStatus?: undefined; errorMessage?: undefined }
+      | { board: null; errorStatus: 403 | 404; errorMessage: string };
+
+    if (isOrcaLegacyUnsigned) {
+      // Legacy unsigned loopback MCP in Orca mode: bind strictly to active board (or configured DESIGN_CANVAS_BOARD)
+      if (envBoard) {
+        const envMatch = boardManager.findBoard(envBoard);
+        if (!envMatch) {
+          resolved = { board: null, errorStatus: 404, errorMessage: `Board not found: ${envBoard}` };
+        } else {
+          trackBoard(envMatch);
+          resolved = { board: envMatch };
+        }
+      } else {
+        const active = boardManager.resolveBoard();
+        trackBoard(active);
+        resolved = { board: active };
+      }
+    } else {
+      resolved = resolveRequestBoardDetailed(req, boundBoardId);
+    }
+
     if (!resolved.board) {
       res.status(resolved.errorStatus).json({
         jsonrpc: "2.0",
@@ -710,12 +969,7 @@ export function createCanvasApp(options?: {
     }
     const managed = resolved.board;
     const actor: ActorContext = verifiedClaims
-      ? {
-          ...actorFromCapabilityClaims(verifiedClaims),
-          role: "agent",
-          agentName,
-          isHardBound: Boolean(boundFocusSession),
-        }
+      ? actorFromCapabilityClaims(verifiedClaims)
       : {
           role: "agent",
           agentName,
@@ -778,9 +1032,9 @@ export function createCanvasApp(options?: {
     const distDir = path.resolve(options?.staticDistDir ?? path.join(process.cwd(), "dist"));
     const indexPath = path.join(distDir, "index.html");
     if (fs.existsSync(indexPath)) {
-      const renderIndexHtml = () => {
+      const renderIndexHtml = (injectOrcaBridgeMeta: boolean) => {
         const raw = fs.readFileSync(indexPath, "utf-8");
-        if (!bridgeToken) return raw;
+        if (!bridgeToken || !injectOrcaBridgeMeta) return raw;
         const metaTags = [
           `<meta name="orca-bridge-token" content="${bridgeToken}" />`,
           `<meta name="orca-canvas-mode" content="orca-browser" />`,
@@ -796,10 +1050,28 @@ export function createCanvasApp(options?: {
         res.setHeader("Referrer-Policy", "no-referrer");
       };
 
-      app.get("/", (_req, res) => {
+      const serveAppShell = (req: express.Request, res: express.Response) => {
         setAppShellSecurityHeaders(res);
-        res.send(renderIndexHtml());
-      });
+        let authorizedForBridge = false;
+        if (bridgeToken) {
+          const rawTicket = typeof req.query.bootstrap === "string" ? req.query.bootstrap : undefined;
+          if (rawTicket && consumeBootstrapTicket(rawTicket)) {
+            res.setHeader(
+              "Set-Cookie",
+              `${ORCA_SESSION_COOKIE_NAME}=${encodeURIComponent(bridgeToken)}; HttpOnly; SameSite=Strict; Path=/`,
+            );
+            authorizedForBridge = true;
+          } else {
+            const cookieTok = parseCookieHeader(req.header("cookie"), ORCA_SESSION_COOKIE_NAME);
+            if (cookieTok && constantTimeEquals(cookieTok, bridgeToken)) {
+              authorizedForBridge = true;
+            }
+          }
+        }
+        res.send(renderIndexHtml(authorizedForBridge));
+      };
+
+      app.get("/", serveAppShell);
       app.use(express.static(distDir, { index: false }));
       app.use("/assets", (_req, res) => {
         res.status(404).send("Asset not found");
@@ -814,8 +1086,7 @@ export function createCanvasApp(options?: {
           next();
           return;
         }
-        setAppShellSecurityHeaders(res);
-        res.send(renderIndexHtml());
+        serveAppShell(req, res);
       });
     }
   } else {
@@ -834,11 +1105,22 @@ export function createCanvasApp(options?: {
   });
 
   const close = async () => {
+    cancelAllScreenshots();
+    boardManager.disposeAll();
     for (const managed of managedBoards) {
       managed.snapshotCache.dispose();
       managed.store.dispose();
     }
-    await Promise.allSettled(Array.from(managedBoards).map((managed) => managed.snapshotCache.drain()));
+    const drainTasks: Array<Promise<unknown>> = Array.from(managedBoards).map((managed) =>
+      managed.snapshotCache.drain(2000),
+    );
+    const maybeDrainAll = (
+      boardManager as unknown as { drainAll?: (timeoutMs?: number) => Promise<void> }
+    ).drainAll;
+    if (typeof maybeDrainAll === "function") {
+      drainTasks.push(maybeDrainAll.call(boardManager, 2000));
+    }
+    await Promise.allSettled(drainTasks);
     await wsHub.close();
     await new Promise<void>((resolve) => {
       if (!httpServer.listening) {
@@ -858,6 +1140,7 @@ export function createCanvasApp(options?: {
     boardManager,
     bridgeToken,
     capabilitySecret,
+    issueBootstrapTicket,
     issueScopedCapability,
     broadcastTheme: wsHub.broadcastTheme,
     broadcastContext: wsHub.broadcastContext,

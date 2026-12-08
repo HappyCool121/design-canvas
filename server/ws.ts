@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import type {
@@ -14,10 +13,13 @@ import type {
 import type { CanvasStore } from "./store.js";
 import type { BoardManager, ManagedBoard } from "./board-manager.js";
 import {
+  ORCA_SESSION_COOKIE_NAME,
   actorFromCapabilityClaims,
+  constantTimeEquals,
   filterDocumentForActor,
   filterHistorySummariesForActor,
   getSessionScope,
+  parseCookieHeader,
   resolveEffectiveFocusSession,
   verifyCapabilityToken,
   type ActorContext,
@@ -71,13 +73,6 @@ function firstHeaderString(value: string | string[] | undefined): string | undef
   return undefined;
 }
 
-function constantTimeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf-8");
-  const bufB = Buffer.from(b, "utf-8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
 function extractWsCapability(req: IncomingMessage, url: URL | null): string | undefined {
   const headerCap = firstHeaderString(req.headers["x-canvas-capability"]);
   if (headerCap) return headerCap;
@@ -94,7 +89,9 @@ function extractWsBridgeToken(req: IncomingMessage, url: URL | null): string | u
   const headerTok = firstHeaderString(req.headers["x-orca-bridge-token"]);
   if (headerTok) return headerTok;
   const queryTok = url?.searchParams.get("token")?.trim();
-  return queryTok || undefined;
+  if (queryTok) return queryTok;
+  const cookieTok = parseCookieHeader(firstHeaderString(req.headers.cookie), ORCA_SESSION_COOKIE_NAME);
+  return cookieTok || undefined;
 }
 
 export function attachWebSocketHub(
@@ -137,7 +134,7 @@ export function attachWebSocketHub(
       const rawCap = extractWsCapability(info.req, parsedUrl);
       if (rawCap) {
         const claims = verifyCapabilityToken(options?.capabilitySecret, rawCap);
-        if (!claims) {
+        if (!claims || claims.nodeId) {
           done(false, 401, "Invalid or expired capability token");
           return;
         }
@@ -420,16 +417,29 @@ export function attachWebSocketHub(
         followActive = false;
       } else if (envBoard) {
         const envMatch = source.findBoard(envBoard);
-        if (!envMatch && !source.isSingleStoreMode()) {
+        if (!envMatch) {
           socket.close(4004, `Board not found: ${envBoard}`);
           return;
         }
-        managed = envMatch ?? source.resolveBoard();
-        followActive = source.isSingleStoreMode();
+        managed = envMatch;
+        followActive = false;
       } else {
         managed = source.resolveBoard();
       }
       options?.onBoardAccessed?.(managed);
+    } else {
+      const configuredRef = explicitBoardRef || envBoard;
+      if (configuredRef) {
+        const singleDoc = source.getCanvas();
+        const matchesSingle =
+          configuredRef === source.boardId ||
+          configuredRef === singleDoc.id ||
+          configuredRef.toLowerCase() === singleDoc.name.trim().toLowerCase();
+        if (!matchesSingle) {
+          socket.close(4004, `Board not found: ${configuredRef}`);
+          return;
+        }
+      }
     }
 
     const targetStore = managed ? managed.store : (source as CanvasStore);
