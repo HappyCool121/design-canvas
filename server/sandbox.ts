@@ -50,6 +50,8 @@ export class SandboxError extends Error {
 export interface ActorContext {
   role: AuthorRole;
   agentName?: string;
+  /** Optional stable principal identifier (derived from verified capability token or agent session) */
+  principalId?: string;
   /** Hard-bound focus session from transport (URL query, HTTP header, signed capability, or stdio env/flag) */
   boundFocusSession?: string;
   /** Soft/cooperative focus session passed via tool arguments */
@@ -58,6 +60,8 @@ export interface ActorContext {
   isHardBound: boolean;
   /** Optional board ID cryptographically bound via signed capability token */
   boundBoardId?: string;
+  /** Optional single-node restriction (e.g. short-lived internal preview capture capability) */
+  boundNodeId?: string;
   /** True when the actor identity was derived from a verified signed capability token */
   authenticatedByCapability?: boolean;
 }
@@ -67,8 +71,38 @@ export interface CapabilityClaims {
   boardId?: string;
   focusSessionId?: string;
   agentName?: string;
+  principalId?: string;
+  nodeId?: string;
   iat: number;
   exp?: number;
+}
+
+export const ORCA_SESSION_COOKIE_NAME = "dc_orca_session";
+
+export function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf-8");
+  const bufB = Buffer.from(b, "utf-8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function parseCookieHeader(cookieHeader: string | undefined, name: string): string | undefined {
+  if (!cookieHeader) return undefined;
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key !== name) continue;
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!rawVal) return undefined;
+    try {
+      return decodeURIComponent(rawVal);
+    } catch {
+      return rawVal;
+    }
+  }
+  return undefined;
 }
 
 const CAPABILITY_PREFIX = "dc1";
@@ -89,6 +123,8 @@ export function issueCapabilityToken(
     ...(claims.boardId ? { boardId: claims.boardId.trim() } : {}),
     ...(claims.focusSessionId ? { focusSessionId: claims.focusSessionId.trim() } : {}),
     ...(claims.agentName ? { agentName: claims.agentName.trim() } : {}),
+    ...(claims.principalId ? { principalId: claims.principalId.trim() } : {}),
+    ...(claims.nodeId ? { nodeId: claims.nodeId.trim() } : {}),
     iat: typeof claims.iat === "number" && Number.isFinite(claims.iat) ? claims.iat : Math.floor(Date.now() / 1000),
     ...(typeof claims.exp === "number" && Number.isFinite(claims.exp) ? { exp: claims.exp } : {}),
   };
@@ -134,12 +170,16 @@ export function verifyCapabilityToken(
   if (obj.boardId !== undefined && typeof obj.boardId !== "string") return null;
   if (obj.focusSessionId !== undefined && typeof obj.focusSessionId !== "string") return null;
   if (obj.agentName !== undefined && typeof obj.agentName !== "string") return null;
+  if (obj.principalId !== undefined && typeof obj.principalId !== "string") return null;
+  if (obj.nodeId !== undefined && typeof obj.nodeId !== "string") return null;
 
   return {
     role: obj.role,
     ...(obj.boardId?.trim() ? { boardId: obj.boardId.trim() } : {}),
     ...(obj.focusSessionId?.trim() ? { focusSessionId: obj.focusSessionId.trim() } : {}),
     ...(obj.agentName?.trim() ? { agentName: obj.agentName.trim() } : {}),
+    ...(obj.principalId?.trim() ? { principalId: obj.principalId.trim() } : {}),
+    ...(obj.nodeId?.trim() ? { nodeId: obj.nodeId.trim() } : {}),
     iat: obj.iat,
     ...(typeof obj.exp === "number" ? { exp: obj.exp } : {}),
   };
@@ -147,12 +187,31 @@ export function verifyCapabilityToken(
 
 export function actorFromCapabilityClaims(claims: CapabilityClaims): ActorContext {
   const isAgent = claims.role === "agent";
+  const principalId =
+    claims.principalId?.trim() ||
+    `cap:${claims.role}:${crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          role: claims.role,
+          boardId: claims.boardId ?? null,
+          focusSessionId: claims.focusSessionId ?? null,
+          agentName: claims.agentName ?? null,
+          nodeId: claims.nodeId ?? null,
+          iat: claims.iat,
+          exp: claims.exp ?? null,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 16)}`;
   return {
     role: claims.role,
     agentName: claims.agentName || (isAgent ? "Design Agent" : "You"),
+    principalId,
     boundFocusSession: claims.focusSessionId,
     isHardBound: isAgent && Boolean(claims.focusSessionId),
     boundBoardId: claims.boardId,
+    boundNodeId: claims.nodeId,
     authenticatedByCapability: true,
   };
 }
@@ -186,10 +245,12 @@ export function normalizeAgentActor(
   return {
     role,
     agentName,
+    principalId: baseActor?.principalId,
     boundFocusSession: baseActor?.boundFocusSession,
     requestedFocusSession: overrides?.focusSession?.trim() || baseActor?.requestedFocusSession,
     isHardBound,
     boundBoardId: baseActor?.boundBoardId,
+    boundNodeId: baseActor?.boundNodeId,
     authenticatedByCapability: baseActor?.authenticatedByCapability,
   };
 }

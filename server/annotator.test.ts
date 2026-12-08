@@ -169,6 +169,45 @@ describe("renderAnnotatedImage", () => {
       expect(rawSvgRes.status).toBe(200);
       expect(rawSvgRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect(rawSvgRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+      expect(rawSvgRes.headers.get("accept-ranges")).toBe("bytes");
+
+      // P1-06: HTTP /assets/:filename streams from verified FD with working Range (206) and invalid Range (416)
+      const rangeRes = await fetch(`${baseUrl}${svgNode.assetUrl}`, {
+        headers: { Range: "bytes=0-15" },
+      });
+      expect(rangeRes.status).toBe(206);
+      expect(rangeRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(rangeRes.headers.get("content-range")).toBe(`bytes 0-15/${svgPayload.length}`);
+      expect(rangeRes.headers.get("content-length")).toBe("16");
+      const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+      expect(rangeBuf.equals(svgPayload.subarray(0, 16))).toBe(true);
+
+      const badRangeRes = await fetch(`${baseUrl}${svgNode.assetUrl}`, {
+        headers: { Range: "bytes=99999-100000" },
+      });
+      expect(badRangeRes.status).toBe(416);
+
+      // P1-06: renderAnnotatedImage accepts verified rawBuffer directly without reopening by pathname
+      const fdRead = appInstance.store.readContainedAssetBuffer(path.basename(svgNode.assetUrl));
+      const directFromBuf = await renderAnnotatedImage({
+        rawBuffer: fdRead.buffer,
+        node: svgNode,
+        threads: [],
+        includePins: false,
+      });
+      expect(directFromBuf.mimeType).toBe("image/png");
+      expect((await sharp(directFromBuf.buffer).metadata()).format).toBe("png");
+
+      // P1-06: Escaping symlink in assetsDir is rejected on /api/nodes/:id/annotated
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-annotator-out-"));
+      tempDirs.push(outsideDir);
+      const outsideFile = path.join(outsideDir, "secret.png");
+      fs.writeFileSync(outsideFile, bodyBuf);
+      const assetDiskPath = appInstance.store.getAssetDiskPath(svgNode);
+      fs.unlinkSync(assetDiskPath);
+      fs.symlinkSync(outsideFile, assetDiskPath);
+      const escapedAnnotated = await fetch(`${baseUrl}/api/nodes/${svgNode.id}/annotated?pins=false`);
+      expect(escapedAnnotated.status).toBe(403);
     } finally {
       await appInstance.close();
     }

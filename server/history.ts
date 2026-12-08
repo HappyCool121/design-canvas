@@ -1653,7 +1653,24 @@ export function buildSurgicalRevertDocument(
           const addedMembers = nextDoc.nodes.filter(
             (n) => n.groupId === ch.entityId && !initialMemberIds.has(n.id),
           );
-          if (changedFields.length > 0 || addedMembers.length > 0) {
+          const initialFocusSessionIdsForGroup = new Set<string>(
+            targetDetail.snapshot
+              ? targetDetail.snapshot.focusSessions
+                  .filter((s) => s.groupIds.includes(ch.entityId))
+                  .map((s) => s.id)
+              : targetDetail.changes
+                  .filter(
+                    (c) =>
+                      c.entityKind === "focus" &&
+                      Array.isArray((c.after as FocusSession | null)?.groupIds) &&
+                      (c.after as FocusSession).groupIds.includes(ch.entityId),
+                  )
+                  .map((c) => c.entityId),
+          );
+          const laterFocusSessionsForGroup = nextDoc.focusSessions.filter(
+            (s) => s.groupIds.includes(ch.entityId) && !initialFocusSessionIdsForGroup.has(s.id),
+          );
+          if (changedFields.length > 0 || addedMembers.length > 0 || laterFocusSessionsForGroup.length > 0) {
             preservedCreatedGroupIds.add(liveGroup.id);
             if (changedFields.length > 0) {
               skippedConflicts.push({
@@ -1671,6 +1688,15 @@ export function buildSurgicalRevertDocument(
                 entityTitle: liveGroup.title,
                 field: "members",
                 reason: `Group "${liveGroup.title}" contains ${addedMembers.length} member node(s) added after creation and was preserved instead of deleted.`,
+              });
+            }
+            for (const laterSession of laterFocusSessionsForGroup) {
+              skippedConflicts.push({
+                entityKind: "group",
+                entityId: liveGroup.id,
+                entityTitle: liveGroup.title,
+                field: "focusSessions",
+                reason: `Group "${liveGroup.title}" was added to Focus Session "${laterSession.name}" after creation and was preserved instead of deleted.`,
               });
             }
           } else {
@@ -1717,7 +1743,24 @@ export function buildSurgicalRevertDocument(
               t.anchor.nodeId === ch.entityId &&
               !sameVersionCreatedThreadIds.has(t.id),
           );
-          if (changedFields.length > 0 || laterThreads.length > 0) {
+          const initialFocusSessionIdsForNode = new Set<string>(
+            targetDetail.snapshot
+              ? targetDetail.snapshot.focusSessions
+                  .filter((s) => s.nodeIds.includes(ch.entityId))
+                  .map((s) => s.id)
+              : targetDetail.changes
+                  .filter(
+                    (c) =>
+                      c.entityKind === "focus" &&
+                      Array.isArray((c.after as FocusSession | null)?.nodeIds) &&
+                      (c.after as FocusSession).nodeIds.includes(ch.entityId),
+                  )
+                  .map((c) => c.entityId),
+          );
+          const laterFocusSessionsForNode = nextDoc.focusSessions.filter(
+            (s) => s.nodeIds.includes(ch.entityId) && !initialFocusSessionIdsForNode.has(s.id),
+          );
+          if (changedFields.length > 0 || laterThreads.length > 0 || laterFocusSessionsForNode.length > 0) {
             if (changedFields.length > 0) {
               skippedConflicts.push({
                 entityKind: "node",
@@ -1734,6 +1777,15 @@ export function buildSurgicalRevertDocument(
                 entityTitle: existing.title,
                 field: "threads",
                 reason: `Node "${existing.title}" has ${laterThreads.length} comment thread(s) anchored after creation and was preserved instead of deleted.`,
+              });
+            }
+            for (const laterSession of laterFocusSessionsForNode) {
+              skippedConflicts.push({
+                entityKind: "node",
+                entityId: existing.id,
+                entityTitle: existing.title,
+                field: "focusSessions",
+                reason: `Node "${existing.title}" was added to Focus Session "${laterSession.name}" after creation and was preserved instead of deleted.`,
               });
             }
           } else {

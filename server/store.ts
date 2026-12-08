@@ -191,6 +191,7 @@ export function createEmptyCanvasDocument(id = "default", name = "Untitled Desig
     focusSessions: [defaultSession],
     activeFocusSessionId: defaultSession.id,
     currentVersion: 1,
+    stateRevision: 1,
     updatedAt: defaultSession.updatedAt,
   };
 }
@@ -256,6 +257,12 @@ export function normalizeCanvasDocument(
       ? parsed.activeFocusSessionId
       : focusSessions[0].id;
 
+  const currentVersion = typeof parsed.currentVersion === "number" ? parsed.currentVersion : 1;
+  const parsedStateRev =
+    typeof parsed.stateRevision === "number" && Number.isFinite(parsed.stateRevision) && parsed.stateRevision >= 1
+      ? Math.floor(parsed.stateRevision)
+      : 1;
+
   const doc: CanvasDocument = {
     id: typeof parsed.id === "string" && parsed.id.trim() && parsed.id !== "__new__" ? parsed.id.trim() : fallbackId,
     name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : fallbackName,
@@ -267,7 +274,8 @@ export function normalizeCanvasDocument(
     focus: createEmptyFocus(),
     focusSessions,
     activeFocusSessionId: activeId,
-    currentVersion: typeof parsed.currentVersion === "number" ? parsed.currentVersion : 1,
+    currentVersion,
+    stateRevision: Math.max(1, currentVersion, parsedStateRev),
     updatedAt: now,
   };
   syncLegacyFocusProjection(doc);
@@ -306,7 +314,8 @@ export class CanvasStore {
   private readonly revertIdempotencyCache = new Map<
     string,
     {
-      document: CanvasDocument;
+      mode: "full" | "surgical";
+      targets: RevertTargetCheck[];
       version: CanvasVersionSummary;
       affectedWebPreviewIds: string[];
       skippedConflicts: RevertSkippedConflict[];
@@ -347,6 +356,10 @@ export class CanvasStore {
     const baseline = this.history.ensureBaseline(this.doc);
     if (this.doc.currentVersion !== baseline.version) {
       this.doc.currentVersion = baseline.version;
+      this.doc.stateRevision = Math.max(1, this.doc.stateRevision ?? 1, baseline.version);
+      this.saveToDisk(this.doc);
+    } else if (typeof this.doc.stateRevision !== "number" || this.doc.stateRevision < this.doc.currentVersion) {
+      this.doc.stateRevision = Math.max(1, this.doc.currentVersion);
       this.saveToDisk(this.doc);
     }
   }
@@ -385,9 +398,12 @@ export class CanvasStore {
       return this.getCanvas();
     }
     const floorVersion = Math.max(this.doc.currentVersion, normalized.currentVersion || 1);
+    const prevStateRevision = Math.max(1, this.doc.stateRevision ?? this.doc.currentVersion ?? 1);
+    const incomingStateRevision = Math.max(1, normalized.stateRevision ?? normalized.currentVersion ?? 1);
     this.doc = normalized;
     this.doc.currentVersion = floorVersion;
     if (options?.recordHistory === false) {
+      this.doc.stateRevision = Math.max(prevStateRevision, incomingStateRevision, floorVersion) + 1;
       this.doc.updatedAt = normalized.updatedAt || new Date().toISOString();
       syncLegacyFocusProjection(this.doc);
       this.saveToDisk(this.doc);
@@ -395,6 +411,7 @@ export class CanvasStore {
       this.events.emit("change", snapshot);
       return snapshot;
     }
+    this.doc.stateRevision = Math.max(prevStateRevision, incomingStateRevision);
     return this.commit(beforeDoc, {
       action: "node:updated",
       actor: HUMAN_ACTOR,
@@ -467,6 +484,12 @@ export class CanvasStore {
     if (recorded) {
       this.doc.currentVersion = recorded.version;
     }
+    const prevStateRevision = Math.max(
+      1,
+      beforeDoc.stateRevision ?? beforeDoc.currentVersion ?? 1,
+      this.doc.stateRevision ?? 1,
+    );
+    this.doc.stateRevision = Math.max(prevStateRevision + 1, this.doc.currentVersion);
 
     this.saveToDisk(this.doc);
     const snapshot = structuredClone(this.doc);
@@ -505,11 +528,14 @@ export class CanvasStore {
       groupId?: string;
       threadId?: string;
       agentName?: string;
+      actorId?: string;
+      actor?: ActorContext;
       focusSessionId?: string;
       focusSessionName?: string;
       version?: number;
     },
   ): AgentActivityEvent {
+    const actorId = extra?.actorId ?? extra?.actor?.principalId;
     const activity: AgentActivityEvent = {
       id: nanoid(10),
       action,
@@ -517,7 +543,8 @@ export class CanvasStore {
       nodeId: extra?.nodeId,
       groupId: extra?.groupId,
       threadId: extra?.threadId,
-      agentName: extra?.agentName,
+      agentName: extra?.agentName ?? extra?.actor?.agentName,
+      ...(actorId ? { actorId } : {}),
       focusSessionId: extra?.focusSessionId,
       focusSessionName: extra?.focusSessionName,
       version: extra?.version ?? this.doc.currentVersion,
@@ -715,6 +742,37 @@ export class CanvasStore {
     }
   }
 
+  public readContainedAssetBuffer(filename: string): {
+    buffer: Buffer;
+    diskPath: string;
+    stat: fs.Stats;
+    fileKey: string;
+  } {
+    const opened = this.openContainedAssetFd(filename);
+    try {
+      const size = opened.stat.size;
+      const buf = Buffer.allocUnsafe(size);
+      let offset = 0;
+      while (offset < size) {
+        const bytesRead = fs.readSync(opened.fd, buf, offset, size - offset, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      return {
+        buffer: offset === size ? buf : buf.subarray(0, offset),
+        diskPath: opened.diskPath,
+        stat: opened.stat,
+        fileKey: opened.fileKey,
+      };
+    } finally {
+      try {
+        fs.closeSync(opened.fd);
+      } catch {
+        // Ignore close failure
+      }
+    }
+  }
+
   public getAssetDiskPath(node: ImageNode | VideoNode): string {
     const fileName = path.basename(node.assetUrl);
     return this.resolveContainedAssetPath(fileName);
@@ -881,8 +939,9 @@ export class CanvasStore {
     };
   }
 
-  public renameCanvas(name: string, actor?: ActorContext): CanvasDocument {
+  public renameCanvas(name: string, actor?: ActorContext, expectedVersion?: number): CanvasDocument {
     assertCanRenameCanvas(this.doc, actor);
+    this.assertExpectedVersion(expectedVersion);
     const beforeDoc = structuredClone(this.doc);
     this.doc.name = name.trim();
     return this.commit(beforeDoc, { action: "canvas:renamed", actor }).doc;
@@ -1065,9 +1124,15 @@ export class CanvasStore {
       groupId?: string | null;
       createdBy?: AuthorRole;
       createdByName?: string;
+      isCancelled?: () => boolean;
     },
     actor?: ActorContext,
+    options?: { isCancelled?: () => boolean },
   ): Promise<VideoNode> {
+    const isCancelled = params.isCancelled ?? options?.isCancelled;
+    if (isCancelled?.()) {
+      throw createHttpError("Upload cancelled", 499);
+    }
     if (this.disposed) {
       throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
     }
@@ -1127,6 +1192,7 @@ export class CanvasStore {
         groupId: params.groupId,
         createdBy: params.createdBy,
         createdByName: params.createdByName,
+        isCancelled,
       },
       effectiveActor,
       autoAddToSessionId,
@@ -1152,9 +1218,15 @@ export class CanvasStore {
       groupId?: string | null;
       createdBy?: AuthorRole;
       createdByName?: string;
+      isCancelled?: () => boolean;
     },
     actor?: ActorContext,
+    options?: { isCancelled?: () => boolean },
   ): Promise<VideoNode> {
+    const isCancelled = params.isCancelled ?? options?.isCancelled;
+    if (isCancelled?.()) {
+      throw createHttpError("Upload cancelled", 499);
+    }
     if (this.disposed) {
       throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
     }
@@ -1206,6 +1278,7 @@ export class CanvasStore {
         groupId: params.groupId,
         createdBy: params.createdBy,
         createdByName: params.createdByName,
+        isCancelled,
       },
       effectiveActor,
       autoAddToSessionId,
@@ -1233,6 +1306,7 @@ export class CanvasStore {
       groupId?: string | null;
       createdBy?: AuthorRole;
       createdByName?: string;
+      isCancelled?: () => boolean;
     },
     actor: ActorContext,
     _initialAutoAddToSessionId: string | null,
@@ -1250,9 +1324,19 @@ export class CanvasStore {
         }
       }
     };
+    const checkCancelled = () => {
+      if (params.isCancelled?.()) {
+        throw createHttpError("Upload cancelled", 499);
+      }
+    };
 
     try {
+      checkCancelled();
       const probed = await probeVideoMetadata(params.fullPath);
+      checkCancelled();
+      if (probed.probeStatus === "invalid_media") {
+        throw createHttpError("Invalid or corrupt video file: no decodable video stream found.", 400);
+      }
       const naturalWidth = probed.width ?? params.naturalWidth ?? 1280;
       const naturalHeight = probed.height ?? params.naturalHeight ?? 720;
       const duration = probed.duration ?? params.duration ?? 0;
@@ -1262,6 +1346,7 @@ export class CanvasStore {
         posterPath,
         duration > 1 ? Math.min(1, duration * 0.15) : 0,
       );
+      checkCancelled();
 
       // Revalidate liveness, target group existence, and live focus/lock authorization
       // immediately before mutating the document or committing history.
@@ -1288,6 +1373,7 @@ export class CanvasStore {
       const baseName = path.basename(params.filename, path.extname(params.filename)) || "Video";
       const createdBy = params.createdBy ?? actor.role;
 
+      checkCancelled();
       const beforeDoc = structuredClone(this.doc);
       const node: VideoNode = {
         id: nanoid(10),
@@ -1340,9 +1426,15 @@ export class CanvasStore {
       groupId?: string | null;
       createdBy?: AuthorRole;
       createdByName?: string;
+      isCancelled?: () => boolean;
     },
     actor?: ActorContext,
+    options?: { isCancelled?: () => boolean },
   ): Promise<VideoNode> {
+    const isCancelled = params.isCancelled ?? options?.isCancelled;
+    if (isCancelled?.()) {
+      throw createHttpError("Upload cancelled", 499);
+    }
     const { realPath, stat } = this.resolveValidatedImportFile(params.filePath, "Video");
     if (stat.size > 250 * 1024 * 1024) {
       throw createHttpError(`Video file exceeds maximum allowed size of 250 MiB`, 400);
@@ -1380,6 +1472,7 @@ export class CanvasStore {
         groupId: params.groupId,
         createdBy: params.createdBy ?? "agent",
         createdByName: params.createdByName,
+        isCancelled,
       },
       actor,
     );
@@ -2073,6 +2166,7 @@ export class CanvasStore {
     if (!session) return null;
 
     assertCanManageFocusSession(this.doc, actor, "update", session, patch);
+    this.assertExpectedVersion(patch.expectedVersion);
 
     if (patch.name !== undefined) {
       const trimmed = patch.name.trim();
@@ -2601,14 +2695,47 @@ export class CanvasStore {
     skippedConflicts: RevertSkippedConflict[];
     conflicts: RevertSkippedConflict[];
   } {
+    const mode = input.mode ?? "full";
+    const restoreMode = input.restoreMode ?? "undo-change";
+    const includeFocus = Boolean(input.includeFocus);
+    const principalKey =
+      actor?.principalId ||
+      `${actor?.role ?? "human"}:${actor?.agentName ?? ""}:${actor?.boundFocusSession ?? ""}:${actor?.boundBoardId ?? ""}`;
+    const requestFingerprint = JSON.stringify({
+      targetVersion,
+      mode,
+      entityKind: input.entityKind ?? null,
+      entityId: input.entityId ?? null,
+      restoreMode,
+      includeFocus,
+    });
     const idempotencyKey = input.idempotencyKey?.trim();
-    const scopedIdemKey = idempotencyKey
-      ? `${actor?.role ?? "human"}:${actor?.boundFocusSession ?? ""}:${targetVersion}:${idempotencyKey}`
-      : null;
+    const scopedIdemKey = idempotencyKey ? `${principalKey}|${requestFingerprint}|${idempotencyKey}` : null;
+
     if (scopedIdemKey) {
       const cached = this.revertIdempotencyCache.get(scopedIdemKey);
       if (cached) {
-        return structuredClone(cached);
+        const currentSession =
+          actor && actor.role === "agent" ? resolveEffectiveFocusSession(this.doc, actor) : null;
+        const replayTargets =
+          cached.mode === "full"
+            ? cached.targets
+            : cached.targets.filter((t) => {
+                if (t.operation === "created" && currentSession && t.sourceVersionFocusSessionId === currentSession.id) {
+                  if (t.entityKind === "node" && !this.doc.nodes.some((n) => n.id === t.entityId)) return false;
+                  if (t.entityKind === "group" && !this.doc.groups.some((g) => g.id === t.entityId)) return false;
+                  if (t.entityKind === "thread" && !this.doc.threads.some((th) => th.id === t.entityId)) return false;
+                }
+                return true;
+              });
+        assertCanRevert(this.doc, actor, cached.mode, replayTargets);
+        return {
+          document: this.getScopedCanvas(actor),
+          version: structuredClone(cached.version),
+          affectedWebPreviewIds: [...cached.affectedWebPreviewIds],
+          skippedConflicts: structuredClone(cached.skippedConflicts),
+          conflicts: structuredClone(cached.conflicts),
+        };
       }
     }
 
@@ -2619,7 +2746,6 @@ export class CanvasStore {
       throw new Error(`Version v${targetVersion} not found`);
     }
 
-    const mode = input.mode ?? "full";
     const resolvedActorSession =
       actor && actor.role === "agent" ? resolveEffectiveFocusSession(this.doc, actor) : null;
 
@@ -2713,7 +2839,14 @@ export class CanvasStore {
         const oldestKey = this.revertIdempotencyCache.keys().next().value;
         if (oldestKey !== undefined) this.revertIdempotencyCache.delete(oldestKey);
       }
-      this.revertIdempotencyCache.set(scopedIdemKey, structuredClone(result));
+      this.revertIdempotencyCache.set(scopedIdemKey, {
+        mode,
+        targets: structuredClone(targets),
+        version: structuredClone(result.version),
+        affectedWebPreviewIds: [...result.affectedWebPreviewIds],
+        skippedConflicts: structuredClone(result.skippedConflicts),
+        conflicts: structuredClone(result.conflicts),
+      });
     }
 
     return result;

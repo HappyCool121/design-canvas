@@ -1,11 +1,43 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile, type ChildProcess } from "node:child_process";
 import { nanoid } from "nanoid";
 
-const execFileAsync = promisify(execFile);
+const activeChromeProcs = new Set<ChildProcess>();
+const cancelledChromeProcs = new WeakSet<ChildProcess>();
+
+export class ScreenshotCancelledError extends Error {
+  constructor(message = "Screenshot capture cancelled") {
+    super(message);
+    this.name = "ScreenshotCancelledError";
+  }
+}
+
+function terminateChromeProcess(proc: ChildProcess): void {
+  cancelledChromeProcs.add(proc);
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // Ignore already-exited process
+  }
+  const escalate = setTimeout(() => {
+    if (activeChromeProcs.has(proc)) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Ignore
+      }
+    }
+  }, 300);
+  escalate.unref?.();
+}
+
+export function cancelAllScreenshots(): void {
+  for (const proc of activeChromeProcs) {
+    terminateChromeProcess(proc);
+  }
+}
 
 const CANDIDATE_CHROME_PATHS = [
   process.env.CHROME_PATH,
@@ -42,7 +74,12 @@ async function runChromeScreenshot(params: {
   waitBudgetMs: number;
   timeoutMs: number;
   useSwiftShader: boolean;
+  signal?: AbortSignal;
 }): Promise<Buffer> {
+  if (params.signal?.aborted) {
+    throw new ScreenshotCancelledError();
+  }
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-shot-"));
   const outPng = path.join(tmpDir, `${nanoid(8)}.png`);
   const userDataDir = path.join(tmpDir, "profile");
@@ -57,9 +94,14 @@ async function runChromeScreenshot(params: {
     : ["--disable-gpu"];
 
   try {
-    await execFileAsync(
-      params.chromeBin,
-      [
+    await new Promise<void>((resolve, reject) => {
+      if (params.signal?.aborted) {
+        reject(new ScreenshotCancelledError());
+        return;
+      }
+
+      let settled = false;
+      const args = [
         "--headless=new",
         ...gpuFlags,
         "--no-first-run",
@@ -71,12 +113,59 @@ async function runChromeScreenshot(params: {
         `--virtual-time-budget=${params.waitBudgetMs}`,
         `--screenshot=${outPng}`,
         params.targetUrl,
-      ],
-      {
-        timeout: params.timeoutMs,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
+      ];
+
+      const child = execFile(
+        params.chromeBin,
+        args,
+        {
+          timeout: params.timeoutMs,
+          maxBuffer: 10 * 1024 * 1024,
+        },
+        (err) => {
+          cleanupTracking();
+          if (settled) return;
+          settled = true;
+          if (params.signal?.aborted || cancelledChromeProcs.has(child)) {
+            reject(new ScreenshotCancelledError());
+            return;
+          }
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve();
+        },
+      );
+
+      activeChromeProcs.add(child);
+
+      const onAbort = () => {
+        terminateChromeProcess(child);
+      };
+
+      const cleanupTracking = () => {
+        activeChromeProcs.delete(child);
+        if (params.signal) {
+          params.signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      child.once("exit", () => {
+        activeChromeProcs.delete(child);
+      });
+      child.once("close", () => {
+        activeChromeProcs.delete(child);
+      });
+
+      if (params.signal) {
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
+    if (params.signal?.aborted) {
+      throw new ScreenshotCancelledError();
+    }
 
     if (!fs.existsSync(outPng)) {
       throw new Error("Chrome exited without producing a screenshot");
@@ -94,7 +183,12 @@ export async function captureWebPreviewScreenshot(params: {
   height: number;
   timeoutMs?: number;
   waitBudgetMs?: number;
+  signal?: AbortSignal;
 }): Promise<WebScreenshotResult> {
+  if (params.signal?.aborted) {
+    throw new ScreenshotCancelledError();
+  }
+
   const parsed = new URL(params.targetUrl);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported protocol for screenshot: ${parsed.protocol}`);
@@ -122,9 +216,13 @@ export async function captureWebPreviewScreenshot(params: {
       waitBudgetMs,
       timeoutMs,
       useSwiftShader: true,
+      signal: params.signal,
     });
     return { buffer, width: safeW, height: safeH };
-  } catch {
+  } catch (err) {
+    if (err instanceof ScreenshotCancelledError || params.signal?.aborted) {
+      throw err;
+    }
     // Fallback to --disable-gpu if host Chromium rejects SwiftShader flags
     const buffer = await runChromeScreenshot({
       chromeBin,
@@ -134,6 +232,7 @@ export async function captureWebPreviewScreenshot(params: {
       waitBudgetMs,
       timeoutMs,
       useSwiftShader: false,
+      signal: params.signal,
     });
     return { buffer, width: safeW, height: safeH };
   }

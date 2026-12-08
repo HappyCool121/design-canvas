@@ -388,12 +388,16 @@ export async function renderAnnotatedBuffer(params: {
 }
 
 export async function renderAnnotatedImage(params: {
-  diskPath: string;
+  rawBuffer?: Buffer;
+  diskPath?: string;
   node: ImageNode;
   threads: CommentThread[];
   includePins?: boolean;
 }): Promise<AnnotatedImageResult> {
-  const rawBuffer = fs.readFileSync(params.diskPath);
+  const rawBuffer = params.rawBuffer ?? (params.diskPath ? fs.readFileSync(params.diskPath) : null);
+  if (!rawBuffer) {
+    throw new Error("renderAnnotatedImage requires rawBuffer or diskPath");
+  }
   return renderAnnotatedBuffer({
     rawBuffer,
     nodeId: params.node.id,
