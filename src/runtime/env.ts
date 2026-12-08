@@ -45,6 +45,14 @@ declare global {
 
 let activeBoardIdOverride: string | null = null;
 let cachedBridgeToken: string | null | undefined = undefined;
+const activeBoardIdListeners = new Set<() => void>();
+
+export function subscribeActiveBoardId(listener: () => void): () => void {
+  activeBoardIdListeners.add(listener);
+  return () => {
+    activeBoardIdListeners.delete(listener);
+  };
+}
 
 export function getOrcaFrame(): OrcaFrameBridge | null {
   if (typeof window === "undefined") return null;
@@ -114,6 +122,7 @@ export function getActiveBoardId(): string | null {
 }
 
 export function setActiveBoardId(boardId: string | null): void {
+  const prev = getActiveBoardId();
   activeBoardIdOverride = boardId?.trim() || null;
   if (typeof window !== "undefined" && !isOrcaIsolatedFrame()) {
     try {
@@ -126,6 +135,16 @@ export function setActiveBoardId(boardId: string | null): void {
       window.history.replaceState({}, "", url.toString());
     } catch {
       // Ignore history errors in restricted frames
+    }
+  }
+  const next = getActiveBoardId();
+  if (prev !== next) {
+    for (const listener of activeBoardIdListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber errors
+      }
     }
   }
 }
