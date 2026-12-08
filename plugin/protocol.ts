@@ -276,6 +276,7 @@ declare module "orca" {
         boardId: string;
         document: Record<string, unknown>;
         fileBacked: boolean;
+        attachStatus?: "attached" | "hydrated" | "stale_rejected" | "detached_conflict";
         readOnly?: boolean;
         fileWriteError?: string | null;
         serverPort: number;
@@ -307,7 +308,7 @@ declare module "orca" {
       output: AssetChunkResponse;
     };
     "canvas.preview.srcdoc": {
-      input: { boardId?: string; nodeId: string };
+      input: { boardId?: string; nodeId: string; expectedRevision?: number };
       output: { html: string; revision: number; totalBytes?: number; omittedAssets?: number };
     };
     "canvas.upload.start": {

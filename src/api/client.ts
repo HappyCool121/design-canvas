@@ -372,7 +372,8 @@ export function getNodeSnapshotUrl(
 export async function fetchPreviewSrcDoc(
   nodeId: string,
   boardId?: string,
-): Promise<{ html: string; revision: number }> {
+  expectedRevision?: number,
+): Promise<{ html: string; revision: number; totalBytes?: number; omittedAssets?: number }> {
   const orca = getOrcaFrame();
   if (!orca?.plugin) {
     throw new Error("Orca plugin bridge is unavailable");
@@ -382,8 +383,9 @@ export async function fetchPreviewSrcDoc(
     stripUndefinedDeep({
       boardId: boardId ?? getActiveBoardId() ?? undefined,
       nodeId,
+      expectedRevision,
     }),
-  )) as { html: string; revision: number };
+  )) as { html: string; revision: number; totalBytes?: number; omittedAssets?: number };
 }
 
 export function createGroup(

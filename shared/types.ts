@@ -215,6 +215,8 @@ export interface CanvasDocument {
   activeFocusSessionId: string | null;
   /** Latest persisted version number in Version History */
   currentVersion: number;
+  /** Monotonic state revision incremented on every store mutation including z-order */
+  stateRevision?: number;
   updatedAt: string;
 }
 
@@ -330,6 +332,7 @@ export interface AgentActivityEvent {
   groupId?: string;
   threadId?: string;
   agentName?: string;
+  actorId?: string;
   focusSessionId?: string;
   focusSessionName?: string;
   version?: number;

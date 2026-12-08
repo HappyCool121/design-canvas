@@ -182,7 +182,7 @@ interface CanvasStoreState {
   clearError: () => void;
 
   // Mutations — Nodes
-  renameBoard: (name: string) => Promise<boolean>;
+  renameBoard: (name: string, expectedVersion?: number) => Promise<boolean>;
   uploadMedia: (file: File, worldPos?: { x: number; y: number }) => Promise<CanvasNode | null>;
   uploadImage: (file: File, worldPos?: { x: number; y: number }) => Promise<CanvasNode | null>;
   addNote: (worldPos: { x: number; y: number }, color?: NoteColor) => Promise<CanvasNode | null>;
@@ -1734,7 +1734,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     })),
   clearError: () => set({ errorMessage: null }),
 
-  renameBoard: async (name) => {
+  renameBoard: async (name, _expectedVersion) => {
     if (!guardWritable()) return false;
     const trimmed = name.trim();
     if (!trimmed) return false;

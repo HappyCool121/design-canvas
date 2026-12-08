@@ -258,6 +258,7 @@ export const updateFocusSessionSchema = z.object({
   exclusiveWriteLock: z.boolean().optional(),
   assignedAgent: z.string().trim().max(80).nullable().optional(),
   setActive: z.boolean().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
 });
 
 export const toggleFocusSessionSchema = z.object({
