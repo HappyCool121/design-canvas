@@ -42,6 +42,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
     message: string;
   } | null>(null);
   const [srcDocRetryNonce, setSrcDocRetryNonce] = useState(0);
+  const srcDocMismatchRetryRef = useRef<{ key: string; count: number }>({ key: "", count: 0 });
 
   const isolated = isOrcaIsolatedFrame();
   // In Orca's zero-network Custom Editor frame, external/localhost URLs cannot load in live iframes;
@@ -91,19 +92,44 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
       return;
     }
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     const requestKey = expectedSrcDocKey;
     const requestBoardId = activeBoardId ?? undefined;
+    const expectedRevision = node.revision;
+    if (srcDocMismatchRetryRef.current.key !== requestKey) {
+      srcDocMismatchRetryRef.current = { key: requestKey, count: 0 };
+    }
     setSrcDocErrorState((prev) => (prev?.key === requestKey ? null : prev));
-    fetchPreviewSrcDoc(node.id, requestBoardId)
+    fetchPreviewSrcDoc(node.id, requestBoardId, expectedRevision)
       .then((res) => {
-        if (!cancelled) {
-          const omitted =
-            typeof (res as { omittedAssets?: unknown }).omittedAssets === "number"
-              ? ((res as { omittedAssets?: number }).omittedAssets ?? 0)
-              : 0;
-          setSrcDocState({ key: requestKey, html: res.html, omittedAssets: omitted });
-          setSrcDocErrorState(null);
+        if (cancelled) return;
+        if (res.revision !== expectedRevision) {
+          // Never cache or render HTML for a mismatched revision under expectedSrcDocKey
+          setSrcDocState((prev) => (prev?.key === requestKey ? null : prev));
+          if (
+            srcDocMismatchRetryRef.current.key === requestKey &&
+            srcDocMismatchRetryRef.current.count < 1
+          ) {
+            srcDocMismatchRetryRef.current.count += 1;
+            retryTimer = setTimeout(() => {
+              if (!cancelled) {
+                setSrcDocRetryNonce((n) => n + 1);
+              }
+            }, 350);
+          } else {
+            setSrcDocErrorState({
+              key: requestKey,
+              message: `Preview revision mismatch (expected r${expectedRevision}, got r${res.revision})`,
+            });
+          }
+          return;
         }
+        const omitted =
+          typeof (res as { omittedAssets?: unknown }).omittedAssets === "number"
+            ? ((res as { omittedAssets?: number }).omittedAssets ?? 0)
+            : 0;
+        setSrcDocState({ key: requestKey, html: res.html, omittedAssets: omitted });
+        setSrcDocErrorState(null);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -119,6 +145,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
       });
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [
     isHtmlInIsolatedFrame,
@@ -147,6 +174,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   };
 
   const handleRetrySrcDoc = () => {
+    srcDocMismatchRetryRef.current = { key: expectedSrcDocKey, count: 0 };
     setSrcDocErrorState(null);
     setSrcDocRetryNonce((n) => n + 1);
   };

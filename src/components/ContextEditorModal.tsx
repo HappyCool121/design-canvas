@@ -32,35 +32,48 @@ export function ContextEditorModal() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const lastTargetKeyRef = useRef<string | null>(null);
   const dirtyRef = useRef(false);
+  const editStartVersionRef = useRef<number | undefined>(undefined);
   const editGenRef = useRef(0);
 
   useEffect(() => {
     if (targetKey !== lastTargetKeyRef.current) {
       lastTargetKeyRef.current = targetKey;
       dirtyRef.current = false;
+      editStartVersionRef.current = targetKey ? document?.currentVersion : undefined;
       setSaving(false);
       setSaveError(null);
       setDraft(activeItem?.description ?? "");
       return;
     }
     if (!dirtyRef.current) {
+      editStartVersionRef.current = document?.currentVersion;
       setDraft(activeItem?.description ?? "");
     }
-  }, [targetKey, activeItem?.description]);
+  }, [targetKey, activeItem?.description, document?.currentVersion]);
 
   if (!activeItem || !contextEditorTarget) return null;
 
   const discardAndClose = () => {
     dirtyRef.current = false;
+    editStartVersionRef.current = undefined;
     setSaveError(null);
     setSaving(false);
     setContextEditorTarget(null);
   };
 
-  const saveAndClose = async () => {
+  const reloadLatest = () => {
+    dirtyRef.current = false;
+    editStartVersionRef.current =
+      useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+    setSaveError(null);
+    setDraft(activeItem.description ?? "");
+  };
+
+  const saveAndClose = async (options?: { forceLatest?: boolean }) => {
     if (saving) return;
     if (draft === activeItem.description) {
       dirtyRef.current = false;
+      editStartVersionRef.current = undefined;
       setSaveError(null);
       setContextEditorTarget(null);
       return;
@@ -68,15 +81,27 @@ export function ContextEditorModal() {
 
     const currentTargetKey = targetKey;
     const commitGen = editGenRef.current;
+    const latestVersion =
+      useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+    const expectedVersion = options?.forceLatest
+      ? latestVersion
+      : (editStartVersionRef.current ?? latestVersion);
+
     setSaving(true);
     setSaveError(null);
 
     let ok = false;
     try {
       if (targetGroup) {
-        ok = await persistGroupPatch(targetGroup.id, { description: draft });
+        ok = await persistGroupPatch(targetGroup.id, {
+          description: draft,
+          expectedVersion,
+        });
       } else if (targetNode) {
-        ok = await persistNodePatch(targetNode.id, { description: draft });
+        ok = await persistNodePatch(targetNode.id, {
+          description: draft,
+          expectedVersion,
+        });
       }
     } finally {
       setSaving(false);
@@ -87,13 +112,20 @@ export function ContextEditorModal() {
     if (ok) {
       if (editGenRef.current === commitGen) {
         dirtyRef.current = false;
+        editStartVersionRef.current = undefined;
         setSaveError(null);
         setContextEditorTarget(null);
+      } else {
+        editStartVersionRef.current =
+          useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+        setSaveError(null);
       }
     } else {
+      dirtyRef.current = true;
       const storeErr = useCanvasStore.getState().errorMessage;
       setSaveError(
-        storeErr || "Could not save context — your draft is preserved. Try again or discard.",
+        storeErr ||
+          "Could not save context — a newer edit arrived while you were typing. Your draft is preserved.",
       );
     }
   };
@@ -146,9 +178,11 @@ export function ContextEditorModal() {
             rows={11}
             value={draft}
             onChange={(e) => {
+              if (!dirtyRef.current && editStartVersionRef.current === undefined) {
+                editStartVersionRef.current = document?.currentVersion;
+              }
               dirtyRef.current = true;
               editGenRef.current += 1;
-              if (saveError) setSaveError(null);
               setDraft(e.target.value);
             }}
             onKeyDown={(e) => {
@@ -171,10 +205,30 @@ export function ContextEditorModal() {
           {saveError && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+              className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900"
             >
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
-              <span className="min-w-0 flex-1 leading-relaxed">{saveError}</span>
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span className="min-w-0 flex-1 leading-relaxed">{saveError}</span>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={reloadLatest}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300/80 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/60 disabled:opacity-50 cursor-pointer"
+                >
+                  <span>Reload Latest</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void saveAndClose({ forceLatest: true })}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <span>Force Save</span>
+                </button>
+              </div>
             </div>
           )}
         </div>

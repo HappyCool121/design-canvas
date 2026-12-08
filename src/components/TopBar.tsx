@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   Crosshair,
   Eye,
@@ -69,8 +70,11 @@ export function TopBar({ containerRef }: TopBarProps) {
   const containerWidth = useContainerWidth(containerRef);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(document?.name ?? "Untitled Design Board");
+  const [nameConflict, setNameConflict] = useState<string | null>(null);
   const nameDirtyRef = useRef(false);
+  const editStartVersionRef = useRef<number | undefined>(undefined);
   const nameEditGenRef = useRef(0);
+  const failedNameGenRef = useRef<number | null>(null);
   const renamingRef = useRef(false);
   const cancelledNameEditRef = useRef(false);
   const lastBoardIdRef = useRef<string | null>(document?.id ?? null);
@@ -80,8 +84,11 @@ export function TopBar({ containerRef }: TopBarProps) {
     if (nextBoardId !== lastBoardIdRef.current) {
       lastBoardIdRef.current = nextBoardId;
       nameDirtyRef.current = false;
+      editStartVersionRef.current = undefined;
+      failedNameGenRef.current = null;
       renamingRef.current = false;
       cancelledNameEditRef.current = false;
+      setNameConflict(null);
       setEditingName(false);
       setNameDraft(document?.name ?? "Untitled Design Board");
       return;
@@ -91,7 +98,17 @@ export function TopBar({ containerRef }: TopBarProps) {
     }
   }, [document?.id, document?.name, editingName]);
 
-  const commitName = async () => {
+  const discardNameEdit = () => {
+    cancelledNameEditRef.current = true;
+    nameDirtyRef.current = false;
+    editStartVersionRef.current = undefined;
+    failedNameGenRef.current = null;
+    setNameConflict(null);
+    setNameDraft(document?.name ?? "Untitled Design Board");
+    setEditingName(false);
+  };
+
+  const commitName = async (options?: { forceLatest?: boolean }) => {
     if (cancelledNameEditRef.current) {
       cancelledNameEditRef.current = false;
       return;
@@ -99,6 +116,9 @@ export function TopBar({ containerRef }: TopBarProps) {
     if (renamingRef.current) return;
     if (isReadOnlyEditor) {
       nameDirtyRef.current = false;
+      editStartVersionRef.current = undefined;
+      failedNameGenRef.current = null;
+      setNameConflict(null);
       setEditingName(false);
       if (document?.name) setNameDraft(document.name);
       return;
@@ -106,17 +126,30 @@ export function TopBar({ containerRef }: TopBarProps) {
     const trimmed = nameDraft.trim();
     if (!trimmed || trimmed === document?.name) {
       nameDirtyRef.current = false;
+      editStartVersionRef.current = undefined;
+      failedNameGenRef.current = null;
+      setNameConflict(null);
       setEditingName(false);
       if (document?.name) setNameDraft(document.name);
       return;
     }
 
-    const targetBoardId = document?.id ?? null;
     const commitGen = nameEditGenRef.current;
+    if (!options?.forceLatest && failedNameGenRef.current === commitGen) {
+      return;
+    }
+
+    const targetBoardId = document?.id ?? null;
+    const latestVersion =
+      useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+    const expectedVersion = options?.forceLatest
+      ? latestVersion
+      : (editStartVersionRef.current ?? latestVersion);
+
     renamingRef.current = true;
     let ok = false;
     try {
-      ok = await renameBoard(trimmed);
+      ok = await renameBoard(trimmed, expectedVersion);
     } finally {
       renamingRef.current = false;
     }
@@ -124,14 +157,25 @@ export function TopBar({ containerRef }: TopBarProps) {
     if (lastBoardIdRef.current !== targetBoardId) return;
 
     if (ok) {
+      failedNameGenRef.current = null;
+      setNameConflict(null);
       if (nameEditGenRef.current === commitGen) {
         nameDirtyRef.current = false;
+        editStartVersionRef.current = undefined;
         setNameDraft(trimmed);
         setEditingName(false);
+      } else {
+        editStartVersionRef.current =
+          useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
       }
     } else {
       nameDirtyRef.current = true;
+      failedNameGenRef.current = commitGen;
       setEditingName(true);
+      const storeErr = useCanvasStore.getState().errorMessage;
+      setNameConflict(
+        storeErr || "Board changed while renaming — save anyway or reload latest.",
+      );
     }
   };
 
@@ -242,6 +286,7 @@ export function TopBar({ containerRef }: TopBarProps) {
             <input
               autoFocus
               value={nameDraft}
+              title={nameConflict ?? undefined}
               onChange={(e) => {
                 cancelledNameEditRef.current = false;
                 nameDirtyRef.current = true;
@@ -252,17 +297,16 @@ export function TopBar({ containerRef }: TopBarProps) {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  void commitName();
+                  void commitName(nameConflict ? { forceLatest: true } : undefined);
                 }
                 if (e.key === "Escape") {
                   e.preventDefault();
-                  cancelledNameEditRef.current = true;
-                  nameDirtyRef.current = false;
-                  setNameDraft(document?.name ?? "Untitled Design Board");
-                  setEditingName(false);
+                  discardNameEdit();
                 }
               }}
-              className="w-40 min-w-0 rounded-lg border border-indigo-400 bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none"
+              className={`w-40 min-w-0 rounded-lg border bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none ${
+                nameConflict ? "border-amber-400 ring-1 ring-amber-200" : "border-indigo-400"
+              }`}
             />
           ) : (
             <button
@@ -272,6 +316,9 @@ export function TopBar({ containerRef }: TopBarProps) {
                 if (!isReadOnlyEditor) {
                   cancelledNameEditRef.current = false;
                   nameDirtyRef.current = false;
+                  editStartVersionRef.current = document?.currentVersion;
+                  failedNameGenRef.current = null;
+                  setNameConflict(null);
                   setNameDraft(document?.name ?? "Untitled Design Board");
                   setEditingName(true);
                 }
@@ -653,6 +700,38 @@ export function TopBar({ containerRef }: TopBarProps) {
         </div>
         </div>
       </header>
+
+      {/* Board Rename Conflict Recovery Banner (floats below TopBar left pill so it is never clipped) */}
+      {editingName && !isReadOnlyEditor && nameConflict && (
+        <div
+          role="alert"
+          data-testid="board-rename-conflict"
+          className="fixed left-3 top-15 z-40 max-w-sm rounded-xl border border-amber-200 bg-amber-50/98 px-3 py-2 text-[11px] text-amber-900 shadow-md backdrop-blur-md"
+        >
+          <div className="flex items-start gap-1.5">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <span className="min-w-0 flex-1 leading-snug">{nameConflict}</span>
+          </div>
+          <div className="mt-1.5 flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={discardNameEdit}
+              className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/60 cursor-pointer"
+            >
+              Reload Latest
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void commitName({ forceLatest: true })}
+              className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700 cursor-pointer"
+            >
+              Save Anyway
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Live Agent Activity Toast (floats below TopBar so it never steals horizontal space or hides on narrow panes) */}
       {recentActivity && (
