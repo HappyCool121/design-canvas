@@ -24,8 +24,10 @@ import {
   constantTimeEquals,
   createCapabilitySecret,
   issueCapabilityToken,
+  issueOrcaSessionCookie,
   parseCookieHeader,
   verifyCapabilityToken,
+  verifyOrcaSessionCookie,
   type ActorContext,
   type CapabilityClaims,
 } from "./sandbox.js";
@@ -190,6 +192,14 @@ export function createCanvasApp(options?: {
     return true;
   };
 
+  const getActualPort = (): number => {
+    const addr = httpServer.address();
+    if (addr && typeof addr === "object") {
+      return addr.port;
+    }
+    return Number(process.env.CANVAS_PORT || 4310);
+  };
+
   const hasValidHumanSession = (req: express.Request): boolean => {
     if (!bridgeToken) return false;
     const headerTok = req.header("x-orca-bridge-token")?.trim();
@@ -197,7 +207,7 @@ export function createCanvasApp(options?: {
     const queryTok = typeof req.query.token === "string" ? req.query.token.trim() : "";
     if (queryTok && constantTimeEquals(queryTok, bridgeToken)) return true;
     const cookieTok = parseCookieHeader(req.header("cookie"), ORCA_SESSION_COOKIE_NAME);
-    if (cookieTok && constantTimeEquals(cookieTok, bridgeToken)) return true;
+    if (cookieTok && verifyOrcaSessionCookie(capabilitySecret, cookieTok, getActualPort())) return true;
     return false;
   };
 
@@ -236,14 +246,6 @@ export function createCanvasApp(options?: {
 
   const allowViteDev = options?.serveStaticDist === false;
 
-  const getActualPort = (): number => {
-    const addr = httpServer.address();
-    if (addr && typeof addr === "object") {
-      return addr.port;
-    }
-    return Number(process.env.CANVAS_PORT || 4310);
-  };
-
   const checkAllowedOrigin = (origin: string | undefined): boolean =>
     isAllowedBrowserOrigin(origin, { actualPort: getActualPort(), allowViteDev });
 
@@ -279,7 +281,7 @@ export function createCanvasApp(options?: {
     const rawCap = extractRawCap(req);
     if (rawCap) {
       const claims = verifyCapabilityToken(capabilitySecret, rawCap);
-      if (!claims) {
+      if (!claims || claims.sessionCookie) {
         return { invalidCapability: true };
       }
       return { actor: actorFromCapabilityClaims(claims), claims };
@@ -348,6 +350,22 @@ export function createCanvasApp(options?: {
     trackBoard(resolved);
     return { board: resolved };
   };
+
+  // P2-10: Close request admission immediately once shutdown begins
+  let closing = false;
+  app.use((req, res, next) => {
+    if (
+      closing &&
+      (req.path.startsWith("/api") ||
+        req.path.startsWith("/mcp") ||
+        req.path.startsWith("/previews") ||
+        req.path.startsWith("/assets"))
+    ) {
+      res.status(503).json({ error: "Server is shutting down" });
+      return;
+    }
+    next();
+  });
 
   // Defense-in-depth: block DNS rebinding & cross-origin browser attacks from other origins/ports
   app.use((req, res, next) => {
@@ -439,7 +457,11 @@ export function createCanvasApp(options?: {
       if (!boundNode) return "forbidden";
       if (boundNode.type === "web-preview" && boundNode.source.kind === "html") {
         const needle = `/assets/${safeFile}`;
-        return boundNode.source.html.includes(needle) || Boolean(boundNode.source.css?.includes(needle))
+        const encodedNeedle = `/assets/${encodeURIComponent(safeFile)}`;
+        return boundNode.source.html.includes(needle) ||
+          Boolean(boundNode.source.css?.includes(needle)) ||
+          boundNode.source.html.includes(encodedNeedle) ||
+          Boolean(boundNode.source.css?.includes(encodedNeedle))
           ? "allowed"
           : "forbidden";
       }
@@ -715,7 +737,35 @@ export function createCanvasApp(options?: {
       res.status(404).send("Preview not found");
       return;
     }
-    const html = resolved.board.store.renderPreviewHtmlDocument(node);
+    if (req.query.rev !== undefined && String(req.query.rev).trim() !== "") {
+      const requestedRev = Number(req.query.rev);
+      if (!Number.isFinite(requestedRev) || requestedRev !== node.revision) {
+        res.setHeader("Cache-Control", "no-store");
+        res
+          .status(409)
+          .send(`Preview revision mismatch: requested rev ${String(req.query.rev)}, current rev ${node.revision}`);
+        return;
+      }
+    }
+    let html = resolved.board.store.renderPreviewHtmlDocument(node);
+    if (bridgeToken || claims) {
+      const assetCap = issueCapabilityToken(capabilitySecret, {
+        role: "agent",
+        boardId: resolved.board.id,
+        nodeId: node.id,
+        agentName: "snapshot-baker",
+        exp: Math.floor(Date.now() / 1000) + 60,
+      });
+      html = html.replace(
+        /(["'(])\/assets\/([a-zA-Z0-9._%-]+)(\?[^"')]*)?(["')])/g,
+        (_full, open: string, fileName: string, existingQuery: string | undefined, close: string) => {
+          const qs = new URLSearchParams(existingQuery ? existingQuery.slice(1) : "");
+          qs.set("board", resolved.board!.id);
+          qs.set("cap", assetCap);
+          return `${open}/assets/${fileName}?${qs.toString()}${close}`;
+        },
+      );
+    }
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -887,6 +937,7 @@ export function createCanvasApp(options?: {
     "/api",
     createApiRouter(boardManager, {
       getBaseUrl,
+      getActualPort,
       bridgeToken,
       capabilitySecret,
       onBoardAccessed: trackBoard,
@@ -899,7 +950,7 @@ export function createCanvasApp(options?: {
     let verifiedClaims: CapabilityClaims | null = null;
     if (rawCap) {
       verifiedClaims = verifyCapabilityToken(capabilitySecret, rawCap);
-      if (!verifiedClaims || verifiedClaims.nodeId) {
+      if (!verifiedClaims || verifiedClaims.nodeId || verifiedClaims.sessionCookie) {
         res.status(401).json({
           jsonrpc: "2.0",
           error: {
@@ -1064,14 +1115,15 @@ export function createCanvasApp(options?: {
         if (bridgeToken) {
           const rawTicket = typeof req.query.bootstrap === "string" ? req.query.bootstrap : undefined;
           if (rawTicket && consumeBootstrapTicket(rawTicket)) {
+            const sessionCookieToken = issueOrcaSessionCookie(capabilitySecret, getActualPort());
             res.setHeader(
               "Set-Cookie",
-              `${ORCA_SESSION_COOKIE_NAME}=${encodeURIComponent(bridgeToken)}; HttpOnly; SameSite=Strict; Path=/`,
+              `${ORCA_SESSION_COOKIE_NAME}=${encodeURIComponent(sessionCookieToken)}; HttpOnly; SameSite=Strict; Path=/`,
             );
             authorizedForBridge = true;
           } else {
             const cookieTok = parseCookieHeader(req.header("cookie"), ORCA_SESSION_COOKIE_NAME);
-            if (cookieTok && constantTimeEquals(cookieTok, bridgeToken)) {
+            if (cookieTok && verifyOrcaSessionCookie(capabilitySecret, cookieTok, getActualPort())) {
               authorizedForBridge = true;
             }
           }
@@ -1112,31 +1164,53 @@ export function createCanvasApp(options?: {
     onBoardAccessed: trackBoard,
   });
 
+  let closePromise: Promise<void> | null = null;
   const close = async () => {
-    cancelAllScreenshots();
-    boardManager.disposeAll();
-    for (const managed of managedBoards) {
-      managed.snapshotCache.dispose();
-      managed.store.dispose();
-    }
-    const drainTasks: Array<Promise<unknown>> = Array.from(managedBoards).map((managed) =>
-      managed.snapshotCache.drain(2000),
-    );
-    const maybeDrainAll = (
-      boardManager as unknown as { drainAll?: (timeoutMs?: number) => Promise<void> }
-    ).drainAll;
-    if (typeof maybeDrainAll === "function") {
-      drainTasks.push(maybeDrainAll.call(boardManager, 2000));
-    }
-    await Promise.allSettled(drainTasks);
-    await wsHub.close();
-    await new Promise<void>((resolve) => {
-      if (!httpServer.listening) {
-        resolve();
-        return;
+    if (closePromise) return closePromise;
+    closing = true;
+    closePromise = (async () => {
+      cancelAllScreenshots();
+      await boardManager.drainAllCaches(2000);
+      const extraDrains: Array<Promise<unknown>> = [];
+      for (const managed of managedBoards) {
+        try {
+          managed.snapshotCache.dispose();
+        } catch {
+          // Best-effort disposal
+        }
+        try {
+          managed.store.dispose();
+        } catch {
+          // Best-effort disposal
+        }
+        try {
+          extraDrains.push(managed.snapshotCache.drain(2000));
+        } catch {
+          // Best-effort drain
+        }
       }
-      httpServer.close(() => resolve());
-    });
+      if (extraDrains.length > 0) {
+        await Promise.allSettled(extraDrains);
+      }
+      await wsHub.close();
+      await new Promise<void>((resolve) => {
+        if (!httpServer.listening) {
+          resolve();
+          return;
+        }
+        httpServer.closeIdleConnections?.();
+        const closeTimer = setTimeout(() => {
+          httpServer.closeAllConnections?.();
+          resolve();
+        }, 2000);
+        closeTimer.unref?.();
+        httpServer.close(() => {
+          clearTimeout(closeTimer);
+          resolve();
+        });
+      });
+    })();
+    return closePromise;
   };
 
   return {
