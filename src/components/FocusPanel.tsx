@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Check,
@@ -102,6 +102,8 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
   const [nameDraft, setNameDraft] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
   const [agentDraft, setAgentDraft] = useState("");
+  const lastSessionIdRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<"name" | "note" | "agent">>(new Set());
   const [copiedMcp, setCopiedMcp] = useState(false);
   const [launchAgentKind, setLaunchAgentKind] = useState<string>(orcaContext?.defaultAgent || "claude");
   const [orcaInstruction, setOrcaInstruction] = useState("");
@@ -115,9 +117,24 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
   }, [orcaContext?.defaultAgent]);
 
   useEffect(() => {
-    setNameDraft(activeSession?.name ?? "");
-    setNoteDraft(activeSession?.note ?? "");
-    setAgentDraft(activeSession?.assignedAgent ?? "");
+    const nextId = activeSession?.id ?? null;
+    if (nextId !== lastSessionIdRef.current) {
+      lastSessionIdRef.current = nextId;
+      dirtyFieldsRef.current.clear();
+      setNameDraft(activeSession?.name ?? "");
+      setNoteDraft(activeSession?.note ?? "");
+      setAgentDraft(activeSession?.assignedAgent ?? "");
+      return;
+    }
+    if (!dirtyFieldsRef.current.has("name")) {
+      setNameDraft(activeSession?.name ?? "");
+    }
+    if (!dirtyFieldsRef.current.has("note")) {
+      setNoteDraft(activeSession?.note ?? "");
+    }
+    if (!dirtyFieldsRef.current.has("agent")) {
+      setAgentDraft(activeSession?.assignedAgent ?? "");
+    }
   }, [activeSession?.id, activeSession?.name, activeSession?.note, activeSession?.assignedAgent]);
 
   const focusedGroups = (activeSession?.groupIds ?? [])
@@ -154,6 +171,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
 
   const commitSessionName = () => {
     if (!activeSession) return;
+    dirtyFieldsRef.current.delete("name");
     const trimmed = nameDraft.trim();
     if (trimmed && trimmed !== activeSession.name) {
       void updateFocusSession(activeSession.id, { name: trimmed });
@@ -164,6 +182,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
 
   const commitSessionNote = () => {
     if (!activeSession) return;
+    dirtyFieldsRef.current.delete("note");
     if (noteDraft !== activeSession.note) {
       void updateFocusSession(activeSession.id, { note: noteDraft });
     }
@@ -171,6 +190,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
 
   const commitAssignedAgent = () => {
     if (!activeSession) return;
+    dirtyFieldsRef.current.delete("agent");
     const trimmed = agentDraft.trim() || null;
     if (trimmed !== (activeSession.assignedAgent ?? null)) {
       void updateFocusSession(activeSession.id, { assignedAgent: trimmed });
@@ -405,7 +425,10 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
 
             <input
               value={nameDraft}
-              onChange={(e) => setNameDraft(e.target.value)}
+              onChange={(e) => {
+                dirtyFieldsRef.current.add("name");
+                setNameDraft(e.target.value);
+              }}
               onBlur={commitSessionName}
               onKeyDown={(e) => e.key === "Enter" && commitSessionName()}
               placeholder="Focus session name"
@@ -430,7 +453,10 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 <Bot className="h-3 w-3 shrink-0 text-emerald-600" />
                 <input
                   value={agentDraft}
-                  onChange={(e) => setAgentDraft(e.target.value)}
+                  onChange={(e) => {
+                    dirtyFieldsRef.current.add("agent");
+                    setAgentDraft(e.target.value);
+                  }}
                   onBlur={commitAssignedAgent}
                   onKeyDown={(e) => e.key === "Enter" && commitAssignedAgent()}
                   placeholder="Assign agent…"
@@ -466,6 +492,10 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 )}
               </button>
             </div>
+
+            <p className="text-[10px] leading-snug text-slate-500">
+              Write &amp; isolation rules are enforced on scoped MCP and WebSocket agent connections; the human canvas UI remains unrestricted.
+            </p>
 
             <div className="grid grid-cols-3 gap-1">
               {RESTRICTION_OPTIONS.map((opt) => {
@@ -854,7 +884,10 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
             <textarea
               rows={3}
               value={noteDraft}
-              onChange={(e) => setNoteDraft(e.target.value)}
+              onChange={(e) => {
+                dirtyFieldsRef.current.add("note");
+                setNoteDraft(e.target.value);
+              }}
               onBlur={commitSessionNote}
               placeholder="Optional instructions for agents working in this focus session…"
               className="mt-1 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"

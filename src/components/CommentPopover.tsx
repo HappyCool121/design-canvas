@@ -12,7 +12,7 @@ interface CommentPopoverProps {
   draftAnchor?: CommentAnchor;
   targetNode?: CanvasNode;
   onClose: () => void;
-  onSubmitNew?: (body: string) => Promise<void>;
+  onSubmitNew?: (body: string) => Promise<boolean | void>;
   onReply?: (threadId: string, body: string) => Promise<boolean | void>;
   onToggleStatus?: (threadId: string, nextStatus: "open" | "resolved") => Promise<void>;
   onDelete?: (threadId: string) => Promise<void>;
@@ -48,20 +48,24 @@ export function CommentPopover({
     inputRef.current?.focus();
   }, [thread?.id, draftAnchor]);
 
-  const popoverW = 320;
-  const popoverH = thread ? 340 : 185;
-  const margin = 16;
+  const margin = 12;
+  const popoverW = Math.min(320, Math.max(220, containerWidth - 24));
+  const maxPopoverH = Math.min(420, Math.max(160, containerHeight - 96));
+  const popoverH = Math.min(maxPopoverH, thread ? 340 : 195);
 
-  // Prefer placing to the right of the pin; flip left if near right edge
+  // Prefer placing to the right of the pin; flip left if near right edge; clamp inside container
   let left = screenX + 22;
   if (left + popoverW > containerWidth - margin) {
-    left = Math.max(margin, screenX - popoverW - 22);
+    left = screenX - popoverW - 22;
   }
+  left = Math.max(margin, Math.min(left, Math.max(margin, containerWidth - popoverW - margin)));
+
+  const minTop = Math.min(72, Math.max(margin, containerHeight - popoverH - margin));
   let top = screenY - 24;
   if (top + popoverH > containerHeight - margin) {
-    top = Math.max(margin, containerHeight - popoverH - margin);
+    top = containerHeight - popoverH - margin;
   }
-  top = Math.max(72, top);
+  top = Math.max(minTop, Math.min(top, Math.max(margin, containerHeight - popoverH - margin)));
 
   const anchor = thread?.anchor ?? draftAnchor;
   const anchorLabel = (() => {
@@ -80,12 +84,17 @@ export function CommentPopover({
     if (!trimmed || submitting) return;
     setSubmitting(true);
     try {
+      let ok: boolean | void = false;
       if (thread && onReply) {
-        await onReply(thread.id, trimmed);
+        ok = await onReply(thread.id, trimmed);
       } else if (!thread && onSubmitNew) {
-        await onSubmitNew(trimmed);
+        ok = await onSubmitNew(trimmed);
       }
-      setText("");
+      if (ok !== false) {
+        setText("");
+      }
+    } catch {
+      // Preserve unsent draft text on failure
     } finally {
       setSubmitting(false);
     }
@@ -94,13 +103,13 @@ export function CommentPopover({
   return (
     <div
       data-popover="comment"
-      style={{ left, top, width: popoverW }}
+      style={{ left, top }}
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
-      className="absolute z-40 rounded-2xl border border-slate-200/90 bg-white/95 shadow-2xl shadow-slate-900/12 backdrop-blur-md overflow-hidden"
+      className="absolute z-40 flex max-h-[min(420px,calc(100%-96px))] w-[min(320px,calc(100%-24px))] flex-col overflow-y-auto rounded-2xl border border-slate-200/90 bg-white/95 shadow-2xl shadow-slate-900/12 backdrop-blur-md"
     >
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2.5">
         <div className="min-w-0 flex items-center gap-2">
           <span
             className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-bold text-white ${
@@ -158,7 +167,7 @@ export function CommentPopover({
 
       {/* Existing Messages */}
       {thread && (
-        <div className="max-h-56 overflow-y-auto px-3.5 py-2.5 space-y-2.5">
+        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2.5">
           {thread.messages.map((msg) => {
             const isAgent = msg.author === "agent";
             return (
@@ -192,7 +201,7 @@ export function CommentPopover({
       )}
 
       {/* Composer */}
-      <form onSubmit={handleSubmit} className="border-t border-slate-100 bg-slate-50/70 p-2.5">
+      <form onSubmit={handleSubmit} className="shrink-0 border-t border-slate-100 bg-slate-50/70 p-2.5">
         <textarea
           ref={inputRef}
           rows={thread ? 2 : 3}

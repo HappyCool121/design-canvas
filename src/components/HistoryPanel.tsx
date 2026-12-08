@@ -31,6 +31,7 @@ function ChangeDiffBlock({
   change,
   version,
   showRevertButtons,
+  disabled,
   busyKey,
   onUndoEntity,
   onRestoreEntity,
@@ -38,6 +39,7 @@ function ChangeDiffBlock({
   change: EntityChange;
   version?: number;
   showRevertButtons?: boolean;
+  disabled?: boolean;
   busyKey?: string | null;
   onUndoEntity?: (change: EntityChange) => void;
   onRestoreEntity?: (change: EntityChange) => void;
@@ -69,10 +71,14 @@ function ChangeDiffBlock({
             {onUndoEntity && (
               <button
                 type="button"
-                disabled={busyKey === entityKey}
+                disabled={disabled || busyKey === entityKey}
                 onClick={() => onUndoEntity(change)}
-                title={`Surgically undo this v${version} change on "${change.entityTitle}"`}
-                className="inline-flex items-center gap-0.5 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-amber-100 hover:text-amber-900 disabled:opacity-50 cursor-pointer"
+                title={
+                  disabled
+                    ? "Read-only canvas"
+                    : `Surgically undo this v${version} change on "${change.entityTitle}"`
+                }
+                className="inline-flex items-center gap-0.5 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-amber-100 hover:text-amber-900 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Undo2 className="h-2.5 w-2.5" />
                 <span>Undo</span>
@@ -81,10 +87,14 @@ function ChangeDiffBlock({
             {onRestoreEntity && change.entityKind !== "focus" && (
               <button
                 type="button"
-                disabled={busyKey === entityKey}
+                disabled={disabled || busyKey === entityKey}
                 onClick={() => onRestoreEntity(change)}
-                title={`Reset "${change.entityTitle}" to its exact state at v${version}`}
-                className="inline-flex items-center gap-0.5 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-indigo-100 hover:text-indigo-800 disabled:opacity-50 cursor-pointer"
+                title={
+                  disabled
+                    ? "Read-only canvas"
+                    : `Reset "${change.entityTitle}" to its exact state at v${version}`
+                }
+                className="inline-flex items-center gap-0.5 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-indigo-100 hover:text-indigo-800 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 <RotateCcw className="h-2.5 w-2.5" />
                 <span>v{version}</span>
@@ -136,6 +146,7 @@ export function HistoryPanel() {
     historyLoading,
     historyEntityFilterId,
     versionDetailsByNumber,
+    isReadOnlyEditor,
     setHistoryEntityFilterId,
     loadHistory,
     loadVersionDetail,
@@ -202,7 +213,7 @@ export function HistoryPanel() {
 
   const handleSaveCheckpoint = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cpLabel.trim()) return;
+    if (isReadOnlyEditor || !cpLabel.trim()) return;
     const cp = await createCheckpoint(cpLabel.trim(), cpNote.trim() || undefined);
     if (cp) {
       setCreatingCheckpoint(false);
@@ -256,9 +267,12 @@ export function HistoryPanel() {
             </button>
             <button
               type="button"
-              onClick={() => setCreatingCheckpoint((v) => !v)}
-              title="Save a named checkpoint"
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              disabled={isReadOnlyEditor}
+              onClick={() => {
+                if (!isReadOnlyEditor) setCreatingCheckpoint((v) => !v);
+              }}
+              title={isReadOnlyEditor ? "Read-only canvas" : "Save a named checkpoint"}
+              className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
             >
               <Bookmark className="h-3 w-3 text-amber-400" />
               <span>Checkpoint</span>
@@ -295,8 +309,8 @@ export function HistoryPanel() {
               </button>
               <button
                 type="submit"
-                disabled={!cpLabel.trim()}
-                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-600 disabled:opacity-45 cursor-pointer"
+                disabled={isReadOnlyEditor || !cpLabel.trim()}
+                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-600 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               >
                 Save Checkpoint
               </button>
@@ -569,6 +583,7 @@ export function HistoryPanel() {
                                 change={ch}
                                 version={entry.version}
                                 showRevertButtons
+                                disabled={isReadOnlyEditor}
                                 busyKey={busyKey}
                                 onUndoEntity={async (target) => {
                                   const key = `${entry.version}-${target.entityKind}-${target.entityId}`;
@@ -600,13 +615,15 @@ export function HistoryPanel() {
                           {detail.changes.length > 0 && (
                             <button
                               type="button"
-                              disabled={busyKey === `undo-${entry.version}`}
+                              disabled={isReadOnlyEditor || busyKey === `undo-${entry.version}`}
+                              title={isReadOnlyEditor ? "Read-only canvas" : undefined}
                               onClick={async () => {
+                                if (isReadOnlyEditor) return;
                                 setBusyKey(`undo-${entry.version}`);
                                 await revertChange(entry.version, { restoreMode: "undo-change" });
                                 setBusyKey(null);
                               }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                             >
                               <Undo2 className="h-3 w-3" />
                               <span>Undo This Change</span>
@@ -618,14 +635,16 @@ export function HistoryPanel() {
                               <div className="flex flex-1 items-center justify-end gap-1">
                                 <button
                                   type="button"
-                                  disabled={busyKey === `full-${entry.version}`}
+                                  disabled={isReadOnlyEditor || busyKey === `full-${entry.version}`}
+                                  title={isReadOnlyEditor ? "Read-only canvas" : undefined}
                                   onClick={async () => {
+                                    if (isReadOnlyEditor) return;
                                     setBusyKey(`full-${entry.version}`);
                                     await revertToVersion(entry.version, false);
                                     setConfirmFullVersion(null);
                                     setBusyKey(null);
                                   }}
-                                  className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                                  className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                                 >
                                   Confirm Restore v{entry.version}
                                 </button>
@@ -640,8 +659,12 @@ export function HistoryPanel() {
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => setConfirmFullVersion(entry.version)}
-                                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
+                                disabled={isReadOnlyEditor}
+                                title={isReadOnlyEditor ? "Read-only canvas" : undefined}
+                                onClick={() => {
+                                  if (!isReadOnlyEditor) setConfirmFullVersion(entry.version);
+                                }}
+                                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 <RotateCcw className="h-3 w-3" />
                                 <span>Restore Board to v{entry.version}</span>

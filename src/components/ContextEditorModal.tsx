@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, FileText, FolderOpen, X } from "lucide-react";
 import { useCanvasStore } from "../store/useCanvasStore";
 
@@ -25,16 +25,28 @@ export function ContextEditorModal() {
 
   const activeItem = targetNode ?? targetGroup;
   const isGroup = Boolean(targetGroup);
+  const targetKey = contextEditorTarget ? `${contextEditorTarget.kind}:${contextEditorTarget.id}` : null;
 
   const [draft, setDraft] = useState("");
+  const lastTargetKeyRef = useRef<string | null>(null);
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
-    setDraft(activeItem?.description ?? "");
-  }, [activeItem?.id, activeItem?.description]);
+    if (targetKey !== lastTargetKeyRef.current) {
+      lastTargetKeyRef.current = targetKey;
+      dirtyRef.current = false;
+      setDraft(activeItem?.description ?? "");
+      return;
+    }
+    if (!dirtyRef.current) {
+      setDraft(activeItem?.description ?? "");
+    }
+  }, [targetKey, activeItem?.description]);
 
   if (!activeItem || !contextEditorTarget) return null;
 
   const saveAndClose = () => {
+    dirtyRef.current = false;
     if (draft !== activeItem.description) {
       if (targetGroup) {
         updateGroupLocal(targetGroup.id, { description: draft });
@@ -53,6 +65,8 @@ export function ContextEditorModal() {
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl"
       >
@@ -91,7 +105,10 @@ export function ContextEditorModal() {
             autoFocus
             rows={11}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              dirtyRef.current = true;
+              setDraft(e.target.value);
+            }}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();

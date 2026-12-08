@@ -189,10 +189,17 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
   onInteractionChange,
 }: CanvasGroupBoxProps) {
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(group.title);
   const [descDraft, setDescDraft] = useState(group.description);
   const [contextExpanded, setContextExpanded] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      activeGestureCleanupRef.current?.();
+    };
+  }, []);
 
   const startEditingTitle = () => {
     setTitleDraft(group.title);
@@ -237,6 +244,16 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
     onSelect();
     onBringToFront();
 
+    activeGestureCleanupRef.current?.();
+
+    const activePointerId = e.pointerId;
+    const captureTarget = e.currentTarget as HTMLElement | null;
+    try {
+      captureTarget?.setPointerCapture?.(activePointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
+
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = group.x;
@@ -246,8 +263,10 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
     let totalDx = 0;
     let totalDy = 0;
     let moved = false;
+    let finished = false;
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const dx = Math.round((ev.clientX - startX) / zoom);
       const dy = Math.round((ev.clientY - startY) / zoom);
       if (!moved && Math.hypot(dx, dy) < 2) return;
@@ -265,28 +284,79 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
       onLocalMoveWithMembers(origX + dx, origY + dy, stepDx, stepDy);
     };
 
-    const onUp = () => {
+    const finishGesture = (commit: boolean, isUnmount = false) => {
+      if (finished) return;
+      finished = true;
+      activeGestureCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+      captureTarget?.removeEventListener("lostpointercapture", onLostCapture);
+      try {
+        if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+          captureTarget.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore
+      }
       if (moved) {
         onInteractionChange(false);
-        onPersistPatch({
-          x: origX + totalDx,
-          y: origY + totalDy,
-          moveMembersDelta: { dx: totalDx, dy: totalDy },
-          bringToFront: true,
-        });
+        if (commit) {
+          onPersistPatch({
+            x: origX + totalDx,
+            y: origY + totalDy,
+            moveMembersDelta: { dx: totalDx, dy: totalDy },
+            bringToFront: true,
+          });
+        } else if (!isUnmount && (totalDx !== 0 || totalDy !== 0)) {
+          onLocalMoveWithMembers(origX, origY, -totalDx, -totalDy);
+        }
       }
     };
 
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(true);
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onLostCapture = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onBlur = () => {
+      finishGesture(false);
+    };
+
+    activeGestureCleanupRef.current = () => finishGesture(false, true);
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
+    captureTarget?.addEventListener("lostpointercapture", onLostCapture);
   };
 
   const startResize = (handle: ResizeHandle, e: React.PointerEvent) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     onSelect();
+
+    activeGestureCleanupRef.current?.();
+
+    const activePointerId = e.pointerId;
+    const captureTarget = e.currentTarget as HTMLElement | null;
+    try {
+      captureTarget?.setPointerCapture?.(activePointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -297,10 +367,12 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
     const clampMinW = Math.max(260, minWidth);
     const clampMinH = Math.max(180, minHeight);
     let latest = { x: origX, y: origY, width: origW, height: origH };
+    let finished = false;
 
     onInteractionChange(true);
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const dx = (ev.clientX - startX) / zoom;
       const dy = (ev.clientY - startY) / zoom;
       let nextW = origW;
@@ -324,21 +396,62 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
       onLocalPatch(latest);
     };
 
-    const onUp = () => {
+    const finishGesture = (commit: boolean, isUnmount = false) => {
+      if (finished) return;
+      finished = true;
+      activeGestureCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+      captureTarget?.removeEventListener("lostpointercapture", onLostCapture);
+      try {
+        if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+          captureTarget.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore
+      }
       onInteractionChange(false);
-      const finalLayout = computeGroupLayout(latest, members);
-      const delta = finalLayout.anchorDelta;
-      if (finalLayout.stackFactor === 0 && (delta.dx !== 0 || delta.dy !== 0)) {
-        onPersistPatch({ ...latest, moveMembersDelta: delta });
-      } else {
-        onPersistPatch(latest);
+      if (commit) {
+        const finalLayout = computeGroupLayout(latest, members);
+        const delta = finalLayout.anchorDelta;
+        if (finalLayout.stackFactor === 0 && (delta.dx !== 0 || delta.dy !== 0)) {
+          onPersistPatch({ ...latest, moveMembersDelta: delta });
+        } else {
+          onPersistPatch(latest);
+        }
+      } else if (!isUnmount) {
+        onLocalPatch({ x: origX, y: origY, width: origW, height: origH });
       }
     };
 
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(true);
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onLostCapture = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onBlur = () => {
+      finishGesture(false);
+    };
+
+    activeGestureCleanupRef.current = () => finishGesture(false, true);
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
+    captureTarget?.addEventListener("lostpointercapture", onLostCapture);
   };
 
   const imageCount = members.filter((m) => m.type === "image").length;

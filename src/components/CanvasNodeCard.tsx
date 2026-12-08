@@ -78,6 +78,7 @@ interface CanvasNodeCardProps {
   onPersistPatch: (patch: Record<string, unknown>) => void;
   onDragMove?: (nodeId: string, nextX: number, nextY: number, dx: number, dy: number) => void;
   onDragEnd?: (nodeId: string, finalX: number, finalY: number, dx: number, dy: number) => void;
+  onDragCancel?: (nodeId: string, origX: number, origY: number) => void;
   onDelete: () => void;
   onToggleFocus: () => void;
   onInteractiveChange?: (nodeId: string, active: boolean) => void;
@@ -159,6 +160,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   onPersistPatch,
   onDragMove,
   onDragEnd,
+  onDragCancel,
   onDelete,
   onToggleFocus,
   onInteractiveChange,
@@ -172,7 +174,14 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
 }: CanvasNodeCardProps) {
   const contentRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      activeGestureCleanupRef.current?.();
+    };
+  }, []);
   const [titleDraft, setTitleDraft] = useState(node.title);
   const [descDraft, setDescDraft] = useState(node.description);
   const [noteDraft, setNoteDraft] = useState(node.type === "note" ? node.content : "");
@@ -275,6 +284,16 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
     onBringToFront();
     if (additive) return;
 
+    activeGestureCleanupRef.current?.();
+
+    const activePointerId = e.pointerId;
+    const captureTarget = e.currentTarget as HTMLElement | null;
+    try {
+      captureTarget?.setPointerCapture?.(activePointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
+
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = displayX;
@@ -284,8 +303,10 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
     let latestY = origY;
     let totalDx = 0;
     let totalDy = 0;
+    let finished = false;
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const dx = (ev.clientX - startX) / zoom;
       const dy = (ev.clientY - startY) / zoom;
       if (!moved && Math.hypot(dx, dy) < 3) return;
@@ -304,21 +325,64 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
       }
     };
 
-    const onUp = () => {
+    const finishGesture = (commit: boolean, isUnmount = false) => {
+      if (finished) return;
+      finished = true;
+      activeGestureCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+      captureTarget?.removeEventListener("lostpointercapture", onLostCapture);
+      try {
+        if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+          captureTarget.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore
+      }
       if (moved) {
         onInteractionChange(false);
-        if (onDragEnd) {
-          onDragEnd(node.id, latestX, latestY, totalDx, totalDy);
-        } else {
-          onPersistPatch({ x: latestX, y: latestY, bringToFront: true });
+        if (commit) {
+          if (onDragEnd) {
+            onDragEnd(node.id, latestX, latestY, totalDx, totalDy);
+          } else {
+            onPersistPatch({ x: latestX, y: latestY, bringToFront: true });
+          }
+        } else if (onDragCancel) {
+          onDragCancel(node.id, origX, origY);
+        } else if (!isUnmount) {
+          onLocalPatch({ x: origX, y: origY });
         }
       }
     };
 
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(true);
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onLostCapture = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onBlur = () => {
+      finishGesture(false);
+    };
+
+    activeGestureCleanupRef.current = () => finishGesture(false, true);
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
+    captureTarget?.addEventListener("lostpointercapture", onLostCapture);
   };
 
   const startResize = (handle: ResizeHandle, e: React.PointerEvent) => {
@@ -326,12 +390,30 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
     e.stopPropagation();
     onSelect(false);
 
+    activeGestureCleanupRef.current?.();
+
+    const activePointerId = e.pointerId;
+    const captureTarget = e.currentTarget as HTMLElement | null;
+    try {
+      captureTarget?.setPointerCapture?.(activePointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
+
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = node.x;
     const origY = node.y;
     const origW = node.width;
     const origH = node.height;
+    const origWebPreviewPatch: Partial<CanvasNode> =
+      node.type === "web-preview"
+        ? {
+            viewportWidth: node.viewportWidth,
+            viewportHeight: node.viewportHeight,
+            viewportPreset: node.viewportPreset,
+          }
+        : {};
 
     const isCorner = handle.length === 2;
     const isResponsivePreview = node.type === "web-preview" && node.viewportPreset === "responsive";
@@ -358,9 +440,11 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             : origW / Math.max(1, origH);
 
     let latest: Record<string, unknown> = { x: origX, y: origY, width: origW, height: origH };
+    let finished = false;
     onInteractionChange(true);
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const dx = (ev.clientX - startX) / zoom;
       const dy = (ev.clientY - startY) / zoom;
 
@@ -437,15 +521,62 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
       onLocalPatch(latest as Partial<CanvasNode>);
     };
 
-    const onUp = () => {
+    const finishGesture = (commit: boolean, isUnmount = false) => {
+      if (finished) return;
+      finished = true;
+      activeGestureCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+      captureTarget?.removeEventListener("lostpointercapture", onLostCapture);
+      try {
+        if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+          captureTarget.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore
+      }
       onInteractionChange(false);
-      onPersistPatch(latest);
+      if (commit) {
+        onPersistPatch(latest);
+      } else if (!isUnmount) {
+        onLocalPatch({
+          x: origX,
+          y: origY,
+          width: origW,
+          height: origH,
+          ...origWebPreviewPatch,
+        });
+      }
     };
+
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(true);
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onLostCapture = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onBlur = () => {
+      finishGesture(false);
+    };
+
+    activeGestureCleanupRef.current = () => finishGesture(false, true);
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
+    captureTarget?.addEventListener("lostpointercapture", onLostCapture);
   };
 
   const handleContentClick = (e: React.MouseEvent) => {

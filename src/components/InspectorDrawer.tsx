@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Check,
@@ -221,21 +221,80 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
   const [vpWDraft, setVpWDraft] = useState(1440);
   const [vpHDraft, setVpHDraft] = useState(900);
 
+  const lastNodeIdRef = useRef<string | null>(null);
+  const lastGroupIdRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<
+    Set<"title" | "description" | "url" | "html" | "css" | "vpW" | "vpH" | "groupTitle" | "groupDesc">
+  >(new Set());
+
   useEffect(() => {
-    setTitleDraft(selectedNode?.title ?? "");
-    setDescDraft(selectedNode?.description ?? "");
+    const nextId = selectedNode?.id ?? null;
+    if (nextId !== lastNodeIdRef.current) {
+      lastNodeIdRef.current = nextId;
+      dirtyFieldsRef.current.delete("title");
+      dirtyFieldsRef.current.delete("description");
+      dirtyFieldsRef.current.delete("url");
+      dirtyFieldsRef.current.delete("html");
+      dirtyFieldsRef.current.delete("css");
+      dirtyFieldsRef.current.delete("vpW");
+      dirtyFieldsRef.current.delete("vpH");
+      setTitleDraft(selectedNode?.title ?? "");
+      setDescDraft(selectedNode?.description ?? "");
+      if (selectedNode?.type === "web-preview") {
+        setUrlDraft(selectedNode.source.kind === "url" ? selectedNode.source.url : "");
+        setHtmlDraft(selectedNode.source.kind === "html" ? selectedNode.source.html : "");
+        setCssDraft(selectedNode.source.kind === "html" ? (selectedNode.source.css ?? "") : "");
+        setVpWDraft(selectedNode.viewportWidth);
+        setVpHDraft(selectedNode.viewportHeight);
+      } else {
+        setUrlDraft("");
+        setHtmlDraft("");
+        setCssDraft("");
+      }
+      return;
+    }
+
+    if (!dirtyFieldsRef.current.has("title")) {
+      setTitleDraft(selectedNode?.title ?? "");
+    }
+    if (!dirtyFieldsRef.current.has("description")) {
+      setDescDraft(selectedNode?.description ?? "");
+    }
     if (selectedNode?.type === "web-preview") {
-      setUrlDraft(selectedNode.source.kind === "url" ? selectedNode.source.url : "");
-      setHtmlDraft(selectedNode.source.kind === "html" ? selectedNode.source.html : "");
-      setCssDraft(selectedNode.source.kind === "html" ? (selectedNode.source.css ?? "") : "");
-      setVpWDraft(selectedNode.viewportWidth);
-      setVpHDraft(selectedNode.viewportHeight);
+      if (!dirtyFieldsRef.current.has("url")) {
+        setUrlDraft(selectedNode.source.kind === "url" ? selectedNode.source.url : "");
+      }
+      if (!dirtyFieldsRef.current.has("html")) {
+        setHtmlDraft(selectedNode.source.kind === "html" ? selectedNode.source.html : "");
+      }
+      if (!dirtyFieldsRef.current.has("css")) {
+        setCssDraft(selectedNode.source.kind === "html" ? (selectedNode.source.css ?? "") : "");
+      }
+      if (!dirtyFieldsRef.current.has("vpW")) {
+        setVpWDraft(selectedNode.viewportWidth);
+      }
+      if (!dirtyFieldsRef.current.has("vpH")) {
+        setVpHDraft(selectedNode.viewportHeight);
+      }
     }
   }, [selectedNode]);
 
   useEffect(() => {
-    setGroupTitleDraft(selectedGroup?.title ?? "");
-    setGroupDescDraft(selectedGroup?.description ?? "");
+    const nextGroupId = selectedGroup?.id ?? null;
+    if (nextGroupId !== lastGroupIdRef.current) {
+      lastGroupIdRef.current = nextGroupId;
+      dirtyFieldsRef.current.delete("groupTitle");
+      dirtyFieldsRef.current.delete("groupDesc");
+      setGroupTitleDraft(selectedGroup?.title ?? "");
+      setGroupDescDraft(selectedGroup?.description ?? "");
+      return;
+    }
+    if (!dirtyFieldsRef.current.has("groupTitle")) {
+      setGroupTitleDraft(selectedGroup?.title ?? "");
+    }
+    if (!dirtyFieldsRef.current.has("groupDesc")) {
+      setGroupDescDraft(selectedGroup?.description ?? "");
+    }
   }, [selectedGroup]);
 
   const isSelectedNodeFocused = Boolean(
@@ -256,15 +315,23 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
   const openThreadCount = (document?.threads ?? []).filter((t) => t.status === "open").length;
   const nodeTitleById = new Map((document?.nodes ?? []).map((n) => [n.id, n.title]));
 
-  const commitSelectedMeta = () => {
+  const commitSelectedMeta = (field?: "title" | "description") => {
     if (!selectedNode) return;
     const patch: Record<string, unknown> = {};
-    const trimmedTitle = titleDraft.trim();
-    if (trimmedTitle && trimmedTitle !== selectedNode.title) {
-      patch.title = trimmedTitle;
+    if (!field || field === "title") {
+      dirtyFieldsRef.current.delete("title");
+      const trimmedTitle = titleDraft.trim();
+      if (trimmedTitle && trimmedTitle !== selectedNode.title) {
+        patch.title = trimmedTitle;
+      } else if (!trimmedTitle) {
+        setTitleDraft(selectedNode.title);
+      }
     }
-    if (descDraft !== selectedNode.description) {
-      patch.description = descDraft;
+    if (!field || field === "description") {
+      dirtyFieldsRef.current.delete("description");
+      if (descDraft !== selectedNode.description) {
+        patch.description = descDraft;
+      }
     }
     if (Object.keys(patch).length > 0) {
       updateNodeLocal(selectedNode.id, patch);
@@ -272,12 +339,24 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
     }
   };
 
-  const commitGroupMeta = () => {
+  const commitGroupMeta = (field?: "groupTitle" | "groupDesc") => {
     if (!selectedGroup) return;
     const patch: Record<string, unknown> = {};
-    const trimmed = groupTitleDraft.trim();
-    if (trimmed && trimmed !== selectedGroup.title) patch.title = trimmed;
-    if (groupDescDraft !== selectedGroup.description) patch.description = groupDescDraft;
+    if (!field || field === "groupTitle") {
+      dirtyFieldsRef.current.delete("groupTitle");
+      const trimmed = groupTitleDraft.trim();
+      if (trimmed && trimmed !== selectedGroup.title) {
+        patch.title = trimmed;
+      } else if (!trimmed) {
+        setGroupTitleDraft(selectedGroup.title);
+      }
+    }
+    if (!field || field === "groupDesc") {
+      dirtyFieldsRef.current.delete("groupDesc");
+      if (groupDescDraft !== selectedGroup.description) {
+        patch.description = groupDescDraft;
+      }
+    }
     if (Object.keys(patch).length > 0) {
       updateGroupLocal(selectedGroup.id, patch);
       void persistGroupPatch(selectedGroup.id, patch);
@@ -286,6 +365,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
 
   const applyPreset = (preset: ViewportPreset) => {
     if (!selectedNode || selectedNode.type !== "web-preview") return;
+    dirtyFieldsRef.current.delete("vpW");
+    dirtyFieldsRef.current.delete("vpH");
     if (preset === "responsive") {
       const patch = {
         viewportPreset: "responsive" as const,
@@ -322,6 +403,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
 
   const commitCustomViewport = () => {
     if (!selectedNode || selectedNode.type !== "web-preview") return;
+    dirtyFieldsRef.current.delete("vpW");
+    dirtyFieldsRef.current.delete("vpH");
     const nextW = Math.max(240, Math.min(3840, Math.round(vpWDraft || 1280)));
     const nextH = Math.max(200, Math.min(3840, Math.round(vpHDraft || 800)));
     const currentScale = selectedNode.width / Math.max(1, selectedNode.viewportWidth);
@@ -353,28 +436,35 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
     void persistNodePatch(selectedNode.id, { aspectLocked: nextLocked });
   };
 
-  const commitPreviewSource = () => {
+  const commitPreviewSource = (field?: "url" | "html" | "css") => {
     if (!selectedNode || selectedNode.type !== "web-preview") return;
     if (selectedNode.source.kind === "url") {
+      dirtyFieldsRef.current.delete("url");
       const trimmed = urlDraft.trim();
       if (/^https?:\/\//i.test(trimmed) && trimmed !== selectedNode.source.url) {
         void persistNodePatch(selectedNode.id, {
           source: { kind: "url", url: trimmed },
           bumpRevision: true,
         });
+      } else if (!/^https?:\/\//i.test(trimmed)) {
+        setUrlDraft(selectedNode.source.url);
       }
-    } else if (
-      htmlDraft !== selectedNode.source.html ||
-      cssDraft !== (selectedNode.source.css ?? "")
-    ) {
-      void persistNodePatch(selectedNode.id, {
-        source: {
-          kind: "html",
-          html: htmlDraft,
-          ...(cssDraft.length > 0 ? { css: cssDraft } : {}),
-        },
-        bumpRevision: true,
-      });
+    } else {
+      if (!field || field === "html") dirtyFieldsRef.current.delete("html");
+      if (!field || field === "css") dirtyFieldsRef.current.delete("css");
+      if (
+        htmlDraft !== selectedNode.source.html ||
+        cssDraft !== (selectedNode.source.css ?? "")
+      ) {
+        void persistNodePatch(selectedNode.id, {
+          source: {
+            kind: "html",
+            html: htmlDraft,
+            ...(cssDraft.length > 0 ? { css: cssDraft } : {}),
+          },
+          bumpRevision: true,
+        });
+      }
     }
   };
 
@@ -620,9 +710,12 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
 
                 <input
                   value={groupTitleDraft}
-                  onChange={(e) => setGroupTitleDraft(e.target.value)}
-                  onBlur={commitGroupMeta}
-                  onKeyDown={(e) => e.key === "Enter" && commitGroupMeta()}
+                  onChange={(e) => {
+                    dirtyFieldsRef.current.add("groupTitle");
+                    setGroupTitleDraft(e.target.value);
+                  }}
+                  onBlur={() => commitGroupMeta("groupTitle")}
+                  onKeyDown={(e) => e.key === "Enter" && commitGroupMeta("groupTitle")}
                   placeholder="Group title"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
                 />
@@ -661,8 +754,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <textarea
                     rows={4}
                     value={groupDescDraft}
-                    onChange={(e) => setGroupDescDraft(e.target.value)}
-                    onBlur={commitGroupMeta}
+                    onChange={(e) => {
+                      dirtyFieldsRef.current.add("groupDesc");
+                      setGroupDescDraft(e.target.value);
+                    }}
+                    onBlur={() => commitGroupMeta("groupDesc")}
                     placeholder="Shared context so the agent interprets every element in this box together…"
                     className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
                   />
@@ -814,10 +910,13 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
 
                 <input
                   value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
-                  onBlur={commitSelectedMeta}
+                  onChange={(e) => {
+                    dirtyFieldsRef.current.add("title");
+                    setTitleDraft(e.target.value);
+                  }}
+                  onBlur={() => commitSelectedMeta("title")}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") commitSelectedMeta();
+                    if (e.key === "Enter") commitSelectedMeta("title");
                   }}
                   placeholder="Item title"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
@@ -1085,7 +1184,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             min={240}
                             max={3840}
                             value={vpWDraft}
-                            onChange={(e) => setVpWDraft(Number(e.target.value))}
+                            onChange={(e) => {
+                              dirtyFieldsRef.current.add("vpW");
+                              setVpWDraft(Number(e.target.value));
+                            }}
                             onBlur={commitCustomViewport}
                             onKeyDown={(e) => e.key === "Enter" && commitCustomViewport()}
                             aria-label="Viewport width"
@@ -1097,7 +1199,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             min={200}
                             max={3840}
                             value={vpHDraft}
-                            onChange={(e) => setVpHDraft(Number(e.target.value))}
+                            onChange={(e) => {
+                              dirtyFieldsRef.current.add("vpH");
+                              setVpHDraft(Number(e.target.value));
+                            }}
                             onBlur={commitCustomViewport}
                             onKeyDown={(e) => e.key === "Enter" && commitCustomViewport()}
                             aria-label="Viewport height"
@@ -1131,9 +1236,12 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                         <div className="mt-1 flex gap-1">
                           <input
                             value={urlDraft}
-                            onChange={(e) => setUrlDraft(e.target.value)}
-                            onBlur={commitPreviewSource}
-                            onKeyDown={(e) => e.key === "Enter" && commitPreviewSource()}
+                            onChange={(e) => {
+                              dirtyFieldsRef.current.add("url");
+                              setUrlDraft(e.target.value);
+                            }}
+                            onBlur={() => commitPreviewSource("url")}
+                            onKeyDown={(e) => e.key === "Enter" && commitPreviewSource("url")}
                             className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800"
                           />
                           <button
@@ -1157,7 +1265,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             </label>
                             <button
                               type="button"
-                              onClick={commitPreviewSource}
+                              onClick={() => commitPreviewSource()}
                               className="text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
                             >
                               Apply &amp; Reload
@@ -1166,8 +1274,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           <textarea
                             rows={4}
                             value={htmlDraft}
-                            onChange={(e) => setHtmlDraft(e.target.value)}
-                            onBlur={commitPreviewSource}
+                            onChange={(e) => {
+                              dirtyFieldsRef.current.add("html");
+                              setHtmlDraft(e.target.value);
+                            }}
+                            onBlur={() => commitPreviewSource("html")}
                             className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-100 focus:outline-none"
                           />
                         </div>
@@ -1178,8 +1289,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           <textarea
                             rows={3}
                             value={cssDraft}
-                            onChange={(e) => setCssDraft(e.target.value)}
-                            onBlur={commitPreviewSource}
+                            onChange={(e) => {
+                              dirtyFieldsRef.current.add("css");
+                              setCssDraft(e.target.value);
+                            }}
+                            onBlur={() => commitPreviewSource("css")}
                             placeholder="/* Additional styles injected into <style> */"
                             className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
                           />
@@ -1249,8 +1363,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <textarea
                     rows={4}
                     value={descDraft}
-                    onChange={(e) => setDescDraft(e.target.value)}
-                    onBlur={commitSelectedMeta}
+                    onChange={(e) => {
+                      dirtyFieldsRef.current.add("description");
+                      setDescDraft(e.target.value);
+                    }}
+                    onBlur={() => commitSelectedMeta("description")}
                     placeholder="Describe what the agent should take from this item…"
                     className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
                   />
@@ -1728,7 +1845,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
         aria-hidden={!inspectorOpen}
         data-testid="right-side-panel"
         data-active-tab={activePanelTab}
-        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[376px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out ${
+        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[min(376px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out ${
           inspectorOpen
             ? "translate-x-0 opacity-100 pointer-events-auto"
             : "translate-x-[calc(100%+24px)] opacity-0 pointer-events-none"

@@ -58,7 +58,10 @@ export function SidebarApp() {
   const hasCurrentInList = boards.some((b) => b.id === currentBoardId);
   const mcpUrl = orcaContext?.mcpUrl ?? "http://127.0.0.1:4310/mcp";
   const serverPort = orcaContext?.serverPort ?? 4310;
-  const portConflict = Boolean(orcaContext?.portConflict);
+  const manifestMcpPort = orcaContext?.manifestMcpPort;
+  const portConflict = Boolean(
+    orcaContext?.portConflict || (manifestMcpPort && serverPort !== manifestMcpPort),
+  );
   const configuredPort = orcaContext?.configuredPort ?? serverPort;
   const webBoardUrl = currentBoardId
     ? `http://127.0.0.1:${serverPort}/?board=${encodeURIComponent(currentBoardId)}`
@@ -154,7 +157,9 @@ export function SidebarApp() {
             onClick={() => void handleCopyMcp()}
             title={
               portConflict
-                ? `Configured port ${configuredPort} was busy; running on ${serverPort}. MCP: ${mcpUrl} (click to copy)`
+                ? orcaContext?.portConflict
+                  ? `Configured port ${configuredPort} was busy; running on :${serverPort} (manifest expects :${manifestMcpPort ?? 4310}). MCP: ${mcpUrl} (click to copy)`
+                  : `Static Orca manifest advertises :${manifestMcpPort}, while live worker is serving on :${serverPort}. MCP: ${mcpUrl} (click to copy)`
                 : connectionStatus === "connected"
                   ? `Auto-wired MCP: ${mcpUrl} (click to copy)`
                   : "Reconnecting to Design Canvas worker…"
