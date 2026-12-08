@@ -44,6 +44,30 @@ interface InfiniteCanvasProps {
 const MAX_AUTO_LIVE_PREVIEWS = 4;
 const LOD_MIN_SCREEN_WIDTH = 220;
 
+function findTopmostExpandedGroupAtPoint(
+  groups: CanvasGroup[],
+  x: number,
+  y: number,
+  excludeGroupId?: string | null,
+): CanvasGroup | undefined {
+  let winner: CanvasGroup | undefined;
+  let winnerIndex = -1;
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (g.collapsed || g.id === excludeGroupId) continue;
+    if (!pointInRect(x, y, g)) continue;
+    if (
+      !winner ||
+      g.zIndex > winner.zIndex ||
+      (g.zIndex === winner.zIndex && i > winnerIndex)
+    ) {
+      winner = g;
+      winnerIndex = i;
+    }
+  }
+  return winner;
+}
+
 export function InfiniteCanvas({
   onRequestFileUpload,
   onRequestVideoUpload,
@@ -64,6 +88,7 @@ export function InfiniteCanvas({
     focusSpotlightDim,
     focusDimMode,
     activeAgentPresence,
+    isReadOnlyEditor,
     setViewport,
     setLivePreviewCount,
     setTool,
@@ -131,6 +156,7 @@ export function InfiniteCanvas({
 
   const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const multiDragOriginsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
 
   // Apply viewport transform directly to DOM for silky 60fps gestures without React tree diffing
   const applyDomTransform = useCallback(
@@ -172,6 +198,7 @@ export function InfiniteCanvas({
 
   useEffect(() => {
     return () => {
+      activeGestureCleanupRef.current?.();
       if (rafIdRef.current !== null) window.cancelAnimationFrame(rafIdRef.current);
       if (wheelSettleTimerRef.current !== null) clearTimeout(wheelSettleTimerRef.current);
     };
@@ -192,14 +219,36 @@ export function InfiniteCanvas({
 
   // Keyboard shortcuts (V, H, C, N, W, I, G, Cmd+G, Shift+Cmd+G, F, Delete, Escape, Shift+1)
   useEffect(() => {
-    const isTypingTarget = (target: EventTarget | null): boolean => {
+    const isInteractiveOrModalTarget = (target: EventTarget | null): boolean => {
+      const state = useCanvasStore.getState();
+      if (state.agentModalOpen || state.webPreviewModalOpen || state.contextEditorTarget) {
+        return true;
+      }
+      if (typeof window !== "undefined" && window.document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+        return true;
+      }
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
-      return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        tag === "BUTTON" ||
+        tag === "A" ||
+        tag === "SUMMARY" ||
+        target.isContentEditable
+      ) {
+        return true;
+      }
+      return Boolean(
+        target.closest(
+          'button, a, select, summary, input, textarea, [contenteditable="true"], [role="button"], [role="menuitem"], [role="tab"], [role="dialog"], [aria-modal="true"]',
+        ),
+      );
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target)) return;
+      if (isInteractiveOrModalTarget(e.target)) return;
 
       if (e.code === "Space") {
         e.preventDefault();
@@ -217,6 +266,7 @@ export function InfiniteCanvas({
 
       if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z")) {
         e.preventDefault();
+        if (e.repeat || isReadOnlyEditor) return;
         if (e.shiftKey) {
           void redoLastVersion();
         } else {
@@ -227,12 +277,14 @@ export function InfiniteCanvas({
 
       if ((e.metaKey || e.ctrlKey) && (e.key === "y" || e.key === "Y") && !e.shiftKey) {
         e.preventDefault();
+        if (e.repeat || isReadOnlyEditor) return;
         void redoLastVersion();
         return;
       }
 
       if ((e.metaKey || e.ctrlKey) && (e.key === "g" || e.key === "G")) {
         e.preventDefault();
+        if (isReadOnlyEditor) return;
         if (e.shiftKey) {
           if (selectedGroupId) {
             void deleteGroup(selectedGroupId, false);
@@ -250,14 +302,15 @@ export function InfiniteCanvas({
       } else if (e.key === "h" || e.key === "H") {
         setTool("hand");
       } else if (e.key === "c" || e.key === "C") {
-        setTool("comment");
+        if (!isReadOnlyEditor) setTool("comment");
       } else if (e.key === "n" || e.key === "N") {
-        setTool("note");
+        if (!isReadOnlyEditor) setTool("note");
       } else if (e.key === "w" || e.key === "W") {
-        setWebPreviewModalOpen(true);
+        if (!isReadOnlyEditor) setWebPreviewModalOpen(true);
       } else if (e.key === "i" || e.key === "I") {
-        onRequestFileUpload();
+        if (!isReadOnlyEditor) onRequestFileUpload();
       } else if (e.key === "g" || e.key === "G") {
+        if (isReadOnlyEditor) return;
         if (selectedNodeIds.length > 0) {
           void createGroupFromSelection();
         } else {
@@ -280,6 +333,7 @@ export function InfiniteCanvas({
         clearSelection();
         setTool("select");
       } else if (e.key === "Backspace" || e.key === "Delete") {
+        if (isReadOnlyEditor) return;
         if (selectedNodeIds.length > 0) {
           e.preventDefault();
           void deleteSelectedNodes();
@@ -301,11 +355,17 @@ export function InfiniteCanvas({
       }
     };
 
+    const onWindowBlur = () => {
+      setSpacePressed(false);
+    };
+
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, [
     clearSelection,
@@ -316,6 +376,7 @@ export function InfiniteCanvas({
     deleteGroup,
     deleteSelectedNodes,
     focusCurrentSelection,
+    isReadOnlyEditor,
     onRequestFileUpload,
     selectedGroupId,
     selectedNodeIds,
@@ -409,6 +470,16 @@ export function InfiniteCanvas({
     const isMiddleMouse = e.button === 1;
     if (effectiveHand || isMiddleMouse) {
       e.preventDefault();
+      activeGestureCleanupRef.current?.();
+
+      const activePointerId = e.pointerId;
+      const captureTarget = e.currentTarget as HTMLElement | null;
+      try {
+        captureTarget?.setPointerCapture?.(activePointerId);
+      } catch {
+        // Ignore synthetic/unsupported pointer capture
+      }
+
       setIsPanning(true);
       setIsNavigating(true);
       const startVp = liveViewportRef.current;
@@ -419,8 +490,10 @@ export function InfiniteCanvas({
         panY: startVp.panY,
       };
 
+      let finished = false;
+
       const onMove = (ev: PointerEvent) => {
-        if (!panStartRef.current) return;
+        if (ev.pointerId !== activePointerId || !panStartRef.current) return;
         const dx = ev.clientX - panStartRef.current.x;
         const dy = ev.clientY - panStartRef.current.y;
         scheduleDomTransform({
@@ -430,17 +503,56 @@ export function InfiniteCanvas({
         });
       };
 
-      const onUp = () => {
+      const finishPan = (isUnmount = false) => {
+        if (finished) return;
+        finished = true;
+        activeGestureCleanupRef.current = null;
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
-        setIsPanning(false);
-        setIsNavigating(false);
-        setViewport(liveViewportRef.current);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onBlur);
+        captureTarget?.removeEventListener("lostpointercapture", onLostCapture);
+        try {
+          if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+            captureTarget.releasePointerCapture(activePointerId);
+          }
+        } catch {
+          // Ignore
+        }
         panStartRef.current = null;
+        if (!isUnmount) {
+          setIsPanning(false);
+          setIsNavigating(false);
+          setViewport(liveViewportRef.current);
+        }
       };
+
+      const onUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== activePointerId) return;
+        finishPan();
+      };
+
+      const onCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== activePointerId) return;
+        finishPan();
+      };
+
+      const onLostCapture = (ev: PointerEvent) => {
+        if (ev.pointerId !== activePointerId) return;
+        finishPan();
+      };
+
+      const onBlur = () => {
+        finishPan();
+      };
+
+      activeGestureCleanupRef.current = () => finishPan(true);
 
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onBlur);
+      captureTarget?.addEventListener("lostpointercapture", onLostCapture);
       return;
     }
 
@@ -453,27 +565,41 @@ export function InfiniteCanvas({
     const worldPt = screenToWorld(startSx, startSy, liveViewportRef.current);
 
     if (tool === "note") {
-      void addNote({ x: worldPt.x - 140, y: worldPt.y - 40 });
+      if (!isReadOnlyEditor) void addNote({ x: worldPt.x - 140, y: worldPt.y - 40 });
       return;
     }
 
     if (tool === "comment") {
-      setDraftPin({
-        anchor: {
-          kind: "canvas-point",
-          x: Math.round(worldPt.x),
-          y: Math.round(worldPt.y),
-        },
-      });
+      if (!isReadOnlyEditor) {
+        setDraftPin({
+          anchor: {
+            kind: "canvas-point",
+            x: Math.round(worldPt.x),
+            y: Math.round(worldPt.y),
+          },
+        });
+      }
       return;
     }
 
     // Select tool on empty canvas: start marquee rubber-band multi-select
+    activeGestureCleanupRef.current?.();
     setActiveThread(null);
     setDraftPin(null);
 
+    const activePointerId = e.pointerId;
+    const captureTarget = e.currentTarget as HTMLElement | null;
+    try {
+      captureTarget?.setPointerCapture?.(activePointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
+
     let dragged = false;
+    let finished = false;
+
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const curSx = ev.clientX - rect.left;
       const curSy = ev.clientY - rect.top;
       if (!dragged && Math.hypot(curSx - startSx, curSy - startSy) < 5) return;
@@ -481,10 +607,31 @@ export function InfiniteCanvas({
       setMarqueeRect({ startX: startSx, startY: startSy, endX: curSx, endY: curSy });
     };
 
-    const onUp = (ev: PointerEvent) => {
+    const cleanupMarquee = (isUnmount = false) => {
+      if (finished) return false;
+      finished = true;
+      activeGestureCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      setMarqueeRect(null);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+      captureTarget?.removeEventListener("lostpointercapture", onLostCapture);
+      try {
+        if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+          captureTarget.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      if (!isUnmount) {
+        setMarqueeRect(null);
+      }
+      return true;
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      if (!cleanupMarquee()) return;
 
       if (!dragged) {
         clearSelection();
@@ -531,8 +678,29 @@ export function InfiniteCanvas({
       }
     };
 
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      cleanupMarquee();
+    };
+
+    const onLostCapture = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      cleanupMarquee();
+    };
+
+    const onBlur = () => {
+      cleanupMarquee();
+    };
+
+    activeGestureCleanupRef.current = () => {
+      cleanupMarquee(true);
+    };
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
+    captureTarget?.addEventListener("lostpointercapture", onLostCapture);
   };
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -866,8 +1034,11 @@ export function InfiniteCanvas({
         const cy = nextY + draggedNode.height / 2;
         const stillInsideParent = parentGroup ? pointInRect(cx, cy, parentGroup) : false;
         if (!stillInsideParent) {
-          const hitOtherGroup = doc.groups.find(
-            (g) => g.id !== draggedNode.groupId && !g.collapsed && pointInRect(cx, cy, g),
+          const hitOtherGroup = findTopmostExpandedGroupAtPoint(
+            doc.groups,
+            cx,
+            cy,
+            draggedNode.groupId,
           );
           setDropTargetGroupId(hitOtherGroup?.id ?? null);
         } else {
@@ -889,7 +1060,7 @@ export function InfiniteCanvas({
       if (draggedNode && !draggedNode.groupId) {
         const cx = nextX + draggedNode.width / 2;
         const cy = nextY + draggedNode.height / 2;
-        const hitGroup = doc.groups.find((g) => !g.collapsed && pointInRect(cx, cy, g));
+        const hitGroup = findTopmostExpandedGroupAtPoint(doc.groups, cx, cy);
         setDropTargetGroupId(hitGroup?.id ?? null);
       } else {
         setDropTargetGroupId(null);
@@ -927,8 +1098,11 @@ export function InfiniteCanvas({
 
         if (!stillInsideParent) {
           // Dragged past the group border: detach onto canvas or move into another group
-          const targetGroup = doc.groups.find(
-            (g) => g.id !== draggedNode.groupId && !g.collapsed && pointInRect(cx, cy, g),
+          const targetGroup = findTopmostExpandedGroupAtPoint(
+            doc.groups,
+            cx,
+            cy,
+            draggedNode.groupId,
           );
           const nextGroupId = targetGroup?.id ?? null;
           updateNodeLocal(draggedId, { x: finalX, y: finalY, groupId: nextGroupId });
@@ -984,7 +1158,7 @@ export function InfiniteCanvas({
       if (doc && draggedNode && !draggedNode.groupId) {
         const cx = finalX + draggedNode.width / 2;
         const cy = finalY + draggedNode.height / 2;
-        adoptGroup = doc.groups.find((g) => !g.collapsed && pointInRect(cx, cy, g));
+        adoptGroup = findTopmostExpandedGroupAtPoint(doc.groups, cx, cy);
       }
 
       void persistNodePatch(draggedId, {
@@ -1015,6 +1189,28 @@ export function InfiniteCanvas({
       updateGroupLocal,
       updateNodeLocal,
     ],
+  );
+
+  const handleNodeDragCancel = useCallback(
+    (draggedId: string, origX: number, origY: number) => {
+      setDropTargetGroupId(null);
+      setDraggingMember(null);
+      if (multiDragOriginsRef.current.size > 0) {
+        const restores: Array<{ id: string; x: number; y: number }> = [];
+        for (const [id, orig] of multiDragOriginsRef.current.entries()) {
+          restores.push({ id, x: orig.x, y: orig.y });
+        }
+        multiDragOriginsRef.current.clear();
+        moveNodesLocal(restores);
+        return;
+      }
+      const doc = useCanvasStore.getState().document;
+      const draggedNode = doc?.nodes.find((n) => n.id === draggedId);
+      if (draggedNode && !draggedNode.groupId) {
+        updateNodeLocal(draggedId, { x: origX, y: origY });
+      }
+    },
+    [moveNodesLocal, updateNodeLocal],
   );
 
   const canvasThreads = useMemo(
@@ -1279,6 +1475,7 @@ export function InfiniteCanvas({
               }}
               onDragMove={handleNodeDragMove}
               onDragEnd={handleNodeDragEnd}
+              onDragCancel={handleNodeDragCancel}
               onDelete={() => void deleteNode(node.id)}
               onToggleFocus={() => void toggleFocusItems({ nodeIds: [node.id], mode: "toggle" })}
               onInteractiveChange={handleInteractiveChange}
@@ -1347,7 +1544,7 @@ export function InfiniteCanvas({
         <div
           data-testid="multi-select-bar"
           onPointerDown={(e) => e.stopPropagation()}
-          className="fixed bottom-20 left-1/2 z-35 flex -translate-x-1/2 items-center gap-1.5 rounded-2xl border border-slate-200/90 bg-slate-900/95 px-3 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-md"
+          className="fixed bottom-20 left-1/2 z-35 flex max-w-[calc(100%-16px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-slate-200/90 bg-slate-900/95 px-3 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-md"
         >
           <span className="px-1.5 text-[11px] font-semibold text-slate-300">
             {selectedNodeIds.length} selected
@@ -1468,9 +1665,7 @@ export function InfiniteCanvas({
             setActiveThread(null);
             setDraftPin(null);
           }}
-          onSubmitNew={async (body) => {
-            await submitDraftPin(body);
-          }}
+          onSubmitNew={async (body) => Boolean(await submitDraftPin(body))}
           onReply={replyThread}
           onToggleStatus={setThreadStatus}
           onDelete={deleteThread}

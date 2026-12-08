@@ -33,6 +33,7 @@ export function Toolbar({
   const {
     tool,
     selectedNodeIds,
+    isReadOnlyEditor,
     setTool,
     setWebPreviewModalOpen,
     createGroupFromSelection,
@@ -43,6 +44,7 @@ export function Toolbar({
   const showShortcuts = containerWidth >= 820;
   const showLabels = containerWidth >= 640;
   const isUltraNarrow = containerWidth < 380;
+  const shouldWrap = containerWidth < 320;
 
   const btnPad = showShortcuts
     ? "px-3 py-2"
@@ -53,6 +55,7 @@ export function Toolbar({
         : "px-2.5 py-2";
 
   const handleGroupClick = () => {
+    if (isReadOnlyEditor) return;
     if (selectedNodeIds.length > 0) {
       void createGroupFromSelection();
       return;
@@ -67,25 +70,30 @@ export function Toolbar({
   };
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-5 z-30 flex justify-center px-3">
+    <div className="pointer-events-none fixed inset-x-0 bottom-5 z-30 flex justify-center px-2">
       <div
         data-testid="canvas-toolbar"
         data-toolbar-density={showShortcuts ? "full" : showLabels ? "compact" : "icons"}
-        className={`pointer-events-auto flex max-w-full items-center rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/8 backdrop-blur-md ${
-          showLabels ? "gap-1 p-1.5" : "gap-0.5 p-1"
-        }`}
+        className={`pointer-events-auto flex max-w-[calc(100%-16px)] items-center rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/8 backdrop-blur-md ${
+          shouldWrap ? "flex-wrap justify-center gap-0.5 p-1" : "overflow-x-auto no-scrollbar"
+        } ${showLabels ? "gap-1 p-1.5" : shouldWrap ? "" : "gap-0.5 p-1"}`}
       >
         {TOOL_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = tool === item.id;
+          const isMutatingTool = item.id === "comment" || item.id === "note";
+          const disabled = isReadOnlyEditor && isMutatingTool;
           return (
             <button
               key={item.id}
               type="button"
-              onClick={() => setTool(item.id)}
-              title={`${item.label} (${item.shortcut})`}
-              aria-label={`${item.label} (${item.shortcut})`}
-              className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl text-xs font-medium transition-all cursor-pointer ${btnPad} ${
+              disabled={disabled}
+              onClick={() => {
+                if (!disabled) setTool(item.id);
+              }}
+              title={disabled ? "Read-only canvas" : `${item.label} (${item.shortcut})`}
+              aria-label={disabled ? `${item.label} (read-only)` : `${item.label} (${item.shortcut})`}
+              className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl text-xs font-medium transition-all disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${btnPad} ${
                 active
                   ? "bg-indigo-600 text-white shadow-sm"
                   : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
@@ -106,18 +114,23 @@ export function Toolbar({
           );
         })}
 
-        <div className={`${showLabels ? "mx-1" : "mx-0.5"} h-6 w-px shrink-0 bg-slate-200`} />
+        {!shouldWrap && (
+          <div className={`${showLabels ? "mx-1" : "mx-0.5"} h-6 w-px shrink-0 bg-slate-200`} />
+        )}
 
         <button
           type="button"
+          disabled={isReadOnlyEditor}
           onClick={handleGroupClick}
           title={
-            selectedNodeIds.length > 0
-              ? `Group ${selectedNodeIds.length} selected items (⌘G)`
-              : "Add Group Bounding Box (G)"
+            isReadOnlyEditor
+              ? "Read-only canvas"
+              : selectedNodeIds.length > 0
+                ? `Group ${selectedNodeIds.length} selected items (⌘G)`
+                : "Add Group Bounding Box (G)"
           }
           aria-label="Group"
-          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors cursor-pointer ${btnPad}`}
+          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${btnPad}`}
         >
           <FolderPlus className="h-4 w-4 shrink-0 text-violet-600" />
           {showLabels && <span>Group</span>}
@@ -130,10 +143,13 @@ export function Toolbar({
 
         <button
           type="button"
-          onClick={onRequestFileUpload}
-          title="Upload Image (I) — or drag/paste anywhere"
+          disabled={isReadOnlyEditor}
+          onClick={() => {
+            if (!isReadOnlyEditor) onRequestFileUpload();
+          }}
+          title={isReadOnlyEditor ? "Read-only canvas" : "Upload Image (I) — or drag/paste anywhere"}
           aria-label="Upload Image (I)"
-          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors cursor-pointer ${btnPad}`}
+          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${btnPad}`}
         >
           <ImagePlus className="h-4 w-4 shrink-0 text-indigo-600" />
           {showLabels && <span>Image</span>}
@@ -141,10 +157,17 @@ export function Toolbar({
 
         <button
           type="button"
-          onClick={onRequestVideoUpload}
-          title="Upload Video — MP4, WebM, MOV (or drag & drop anywhere)"
+          disabled={isReadOnlyEditor}
+          onClick={() => {
+            if (!isReadOnlyEditor) onRequestVideoUpload();
+          }}
+          title={
+            isReadOnlyEditor
+              ? "Read-only canvas"
+              : "Upload Video — MP4, WebM, MOV (or drag & drop anywhere)"
+          }
           aria-label="Upload Video"
-          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors cursor-pointer ${btnPad}`}
+          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${btnPad}`}
         >
           <Film className="h-4 w-4 shrink-0 text-rose-600" />
           {showLabels && <span>Video</span>}
@@ -152,10 +175,17 @@ export function Toolbar({
 
         <button
           type="button"
-          onClick={() => setWebPreviewModalOpen(true)}
-          title="Add Website Preview (W) — live URL or HTML prototype"
+          disabled={isReadOnlyEditor}
+          onClick={() => {
+            if (!isReadOnlyEditor) setWebPreviewModalOpen(true);
+          }}
+          title={
+            isReadOnlyEditor
+              ? "Read-only canvas"
+              : "Add Website Preview (W) — live URL or HTML prototype"
+          }
           aria-label="Add Website Preview (W)"
-          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors cursor-pointer ${btnPad}`}
+          className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-100 text-xs font-medium text-slate-800 hover:bg-slate-200/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${btnPad}`}
         >
           <Globe className="h-4 w-4 shrink-0 text-emerald-600" />
           {showLabels && <span>Preview</span>}

@@ -9,6 +9,7 @@ import {
   Globe,
   History,
   Layers,
+  Lock,
   Maximize2,
   Minus,
   PanelRight,
@@ -40,9 +41,12 @@ export function TopBar({ containerRef }: TopBarProps) {
     inspectorOpen,
     recentActivity,
     historyEntries,
+    undoHistoryEntries,
     historyConflicts,
     undoneSourceVersions,
     redoStack,
+    undoRedoInFlight,
+    isReadOnlyEditor,
     runtimeMode,
     boards,
     orcaContext,
@@ -72,6 +76,10 @@ export function TopBar({ containerRef }: TopBarProps) {
 
   const commitName = () => {
     setEditingName(false);
+    if (isReadOnlyEditor) {
+      if (document?.name) setNameDraft(document.name);
+      return;
+    }
     const trimmed = nameDraft.trim();
     if (trimmed && trimmed !== document?.name) {
       void renameBoard(trimmed);
@@ -110,7 +118,8 @@ export function TopBar({ containerRef }: TopBarProps) {
   );
   const totalWebPreviews = (document?.nodes ?? []).filter((n) => n.type === "web-preview").length;
   const undoneSet = new Set(undoneSourceVersions);
-  const latestUndoable = historyEntries.find(
+  const undoSourceEntries = undoHistoryEntries.length > 0 ? undoHistoryEntries : historyEntries;
+  const latestUndoable = undoSourceEntries.find(
     (e) =>
       e.actor.role === "human" &&
       e.action !== "canvas:init" &&
@@ -121,7 +130,11 @@ export function TopBar({ containerRef }: TopBarProps) {
       !undoneSet.has(e.version),
   );
   const canRedo = redoStack.length > 0;
-  const portConflict = Boolean(orcaContext?.portConflict);
+  const manifestMcpPort = orcaContext?.manifestMcpPort;
+  const portConflict = Boolean(
+    orcaContext?.portConflict ||
+      (manifestMcpPort && orcaContext?.serverPort && orcaContext.serverPort !== manifestMcpPort),
+  );
 
   const perfOptions: { id: CanvasPerfMode; label: string; title: string }[] = [
     {
@@ -178,7 +191,7 @@ export function TopBar({ containerRef }: TopBarProps) {
             <Layers className="h-4 w-4" />
           </div>
 
-          {editingName ? (
+          {editingName && !isReadOnlyEditor ? (
             <input
               autoFocus
               value={nameDraft}
@@ -196,12 +209,30 @@ export function TopBar({ containerRef }: TopBarProps) {
           ) : (
             <button
               type="button"
-              onClick={() => setEditingName(true)}
-              title={`${document?.name ?? "Board"} — click to rename`}
-              className="min-w-[84px] max-w-48 truncate rounded-lg px-1.5 py-0.5 text-left text-sm font-semibold text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
+              disabled={isReadOnlyEditor}
+              onClick={() => {
+                if (!isReadOnlyEditor) setEditingName(true);
+              }}
+              title={
+                isReadOnlyEditor
+                  ? `${document?.name ?? "Board"} (read-only)`
+                  : `${document?.name ?? "Board"} — click to rename`
+              }
+              className="min-w-[84px] max-w-48 truncate rounded-lg px-1.5 py-0.5 text-left text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:hover:bg-transparent disabled:cursor-default transition-colors cursor-pointer"
             >
               {document?.name ?? "Loading…"}
             </button>
+          )}
+
+          {isReadOnlyEditor && (
+            <span
+              data-testid="readonly-badge"
+              title="This canvas tab is open in read-only mode"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800"
+            >
+              <Lock className="h-2.5 w-2.5" />
+              <span>Read-only</span>
+            </span>
           )}
 
           <div className="h-4 w-px shrink-0 bg-slate-200" />
@@ -332,11 +363,15 @@ export function TopBar({ containerRef }: TopBarProps) {
                   <button
                     type="button"
                     onClick={() => void undoLastVersion()}
-                    disabled={!latestUndoable}
+                    disabled={!latestUndoable || undoRedoInFlight || isReadOnlyEditor}
                     title={
-                      latestUndoable
-                        ? `Undo your v${latestUndoable.version}: ${latestUndoable.summary} (⌘Z)`
-                        : "No recent change to undo"
+                      isReadOnlyEditor
+                        ? "Read-only canvas"
+                        : undoRedoInFlight
+                          ? "Undo/redo in progress…"
+                          : latestUndoable
+                            ? `Undo your v${latestUndoable.version}: ${latestUndoable.summary} (⌘Z)`
+                            : "No recent change to undo"
                     }
                     className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                   >
@@ -346,8 +381,15 @@ export function TopBar({ containerRef }: TopBarProps) {
                     <button
                       type="button"
                       onClick={() => void redoLastVersion()}
-                      title="Redo undone change (⌘⇧Z)"
-                      className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                      disabled={undoRedoInFlight || isReadOnlyEditor}
+                      title={
+                        isReadOnlyEditor
+                          ? "Read-only canvas"
+                          : undoRedoInFlight
+                            ? "Undo/redo in progress…"
+                            : "Redo undone change (⌘⇧Z)"
+                      }
+                      className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <Redo2 className="h-3.5 w-3.5" />
                     </button>

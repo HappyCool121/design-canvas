@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   Check,
   Copy,
@@ -21,6 +22,7 @@ export function AgentConnectModal() {
   const {
     document,
     runtimeMode,
+    activeBoardId,
     orcaContext,
     agentModalOpen,
     setAgentModalOpen,
@@ -103,23 +105,38 @@ export function AgentConnectModal() {
     2,
   );
 
-  const stdioEnv: Record<string, string> = {};
+  const stdioEnv: Record<string, string> = {
+    DESIGN_CANVAS_URL: hostOrigin,
+  };
   if (chosenSession) stdioEnv.CANVAS_FOCUS = chosenSession.name;
   if (agentNameDraft.trim()) stdioEnv.CANVAS_AGENT = agentNameDraft.trim();
+
+  const stdioBoardId = activeBoardId || (document?.id && document.id !== "default" ? document.id : null);
+  const stdioArgs = stdioBoardId
+    ? ["--dir", projectRoot, "mcp", "--board", stdioBoardId]
+    : ["--dir", projectRoot, "mcp"];
 
   const stdioConfigSnippet = JSON.stringify(
     {
       mcpServers: {
         [serverKey]: {
           command: "pnpm",
-          args: ["--dir", projectRoot, "mcp"],
-          ...(Object.keys(stdioEnv).length > 0 ? { env: stdioEnv } : {}),
+          args: stdioArgs,
+          env: stdioEnv,
         },
       },
     },
     null,
     2,
   );
+
+  const manifestMcpPort = orcaContext?.manifestMcpPort ?? 4310;
+  const hasPortDrift = Boolean(
+    orcaContext &&
+      (orcaContext.portConflict ||
+        (orcaContext.manifestMcpPort && orcaContext.serverPort !== orcaContext.manifestMcpPort)),
+  );
+  const activeMcpUrl = orcaContext?.mcpUrl ?? httpEndpoint;
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -167,6 +184,8 @@ export function AgentConnectModal() {
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs"
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl"
       >
@@ -298,6 +317,39 @@ export function AgentConnectModal() {
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {hasPortDrift && orcaContext && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/85 px-4 py-3 text-xs text-amber-900">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div className="min-w-0">
+                  <p className="font-semibold">MCP Port Drift Detected</p>
+                  <p className="mt-0.5 text-amber-800">
+                    The static Orca manifest advertises <code>:{manifestMcpPort}</code>, while the live worker is
+                    serving on <code>:{orcaContext.serverPort}</code>. Use the active endpoint{" "}
+                    <code>{activeMcpUrl}</code> for manual MCP connections.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyText("active-mcp-url", activeMcpUrl)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-900 shadow-2xs hover:bg-amber-100/60 cursor-pointer"
+              >
+                {copiedKey === "active-mcp-url" ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>Copied URL</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Copy MCP URL</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
           {tab === "orca" && inOrca ? (
             <>
               {/* Auto-MCP Banner */}

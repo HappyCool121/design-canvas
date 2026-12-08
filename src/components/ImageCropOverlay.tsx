@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, RotateCcw, X } from "lucide-react";
 import type { ImageCrop, ImageNode } from "../../shared/types";
 import { useResolvedAssetUrl } from "../api/assetCache";
@@ -93,6 +93,13 @@ export function ImageCropOverlay({
   );
   const [draft, setDraft] = useState<ImageCrop>(initialCrop);
   const [aspectPreset, setAspectPreset] = useState<AspectPresetId>("free");
+  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeGestureCleanupRef.current?.();
+    };
+  }, []);
 
   // Full uncropped image world dimensions & offset relative to the current node frame (0, 0)
   const fullW = node.width / initialCrop.width;
@@ -130,6 +137,16 @@ export function ImageCropOverlay({
     e.preventDefault();
     e.stopPropagation();
 
+    activeGestureCleanupRef.current?.();
+
+    const activePointerId = e.pointerId;
+    const captureTarget = e.currentTarget as HTMLElement | null;
+    try {
+      captureTarget?.setPointerCapture?.(activePointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
+
     const startClientX = e.clientX;
     const startClientY = e.clientY;
     const orig = { ...draft };
@@ -139,7 +156,10 @@ export function ImageCropOverlay({
 
     onInteractionChange(true);
 
+    let finished = false;
+
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const dxNorm = (ev.clientX - startClientX) / (zoom * fullW);
       const dyNorm = (ev.clientY - startClientY) / (zoom * fullH);
 
@@ -231,14 +251,54 @@ export function ImageCropOverlay({
       });
     };
 
-    const onUp = () => {
+    const finishGesture = (canceled: boolean, isUnmount = false) => {
+      if (finished) return;
+      finished = true;
+      activeGestureCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+      captureTarget?.removeEventListener("lostpointercapture", onLostCapture);
+      try {
+        if (captureTarget?.hasPointerCapture?.(activePointerId)) {
+          captureTarget.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      if (canceled && !isUnmount) {
+        setDraft(orig);
+      }
       onInteractionChange(false);
     };
 
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(false);
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(true);
+    };
+
+    const onLostCapture = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finishGesture(true);
+    };
+
+    const onBlur = () => {
+      finishGesture(true);
+    };
+
+    activeGestureCleanupRef.current = () => finishGesture(true, true);
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
+    captureTarget?.addEventListener("lostpointercapture", onLostCapture);
   };
 
   const handleSelectAspect = (presetId: AspectPresetId) => {
