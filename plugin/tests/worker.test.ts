@@ -11,9 +11,13 @@ const TINY_PNG_BASE64 =
 test("worker activates, serves RPCs, handles workspace events & hooks, and cleans up cleanly", async () => {
   const prevDataDir = process.env.CANVAS_DATA_DIR;
   const prevSkipProbe = process.env.ORCA_PLUGIN_SKIP_CLI_PROBE;
+  const prevBoard = process.env.DESIGN_CANVAS_BOARD;
+  const prevUrl = process.env.DESIGN_CANVAS_URL;
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dc-plugin-worker-test-"));
   process.env.CANVAS_DATA_DIR = tempRoot;
   process.env.ORCA_PLUGIN_SKIP_CLI_PROBE = "1";
+  delete process.env.DESIGN_CANVAS_BOARD;
+  delete process.env.DESIGN_CANVAS_URL;
 
   const host = mockHost({
     settings: { port: 4480, defaultAgent: "claude", injectAgentEnv: true },
@@ -61,15 +65,17 @@ test("worker activates, serves RPCs, handles workspace events & hooks, and clean
     assert.ok(host.callsOf("statusBar.update").length >= 1);
     assert.deepEqual(worker.refusals, []);
 
-    // Summary RPC reflects active workspace, boards, and agents
+    // Summary RPC reflects active workspace, boards, manifestMcpPort, and agents
     const summary = (await worker.request("orca.getSummary")) as {
       activeBoardId: string;
       agents: Array<{ terminalId: string }>;
       serverPort: number;
+      manifestMcpPort?: number;
     };
     assert.ok(summary.activeBoardId);
     assert.equal(summary.agents.length, 1);
     assert.ok(summary.serverPort >= 4480);
+    assert.equal(summary.manifestMcpPort, 4310);
 
     // Canvas RPC creates a note & broadcasts canvas:sync post
     const note = (await worker.request("canvas.rpc", {
@@ -214,5 +220,297 @@ test("worker activates, serves RPCs, handles workspace events & hooks, and clean
     else process.env.CANVAS_DATA_DIR = prevDataDir;
     if (prevSkipProbe === undefined) delete process.env.ORCA_PLUGIN_SKIP_CLI_PROBE;
     else process.env.ORCA_PLUGIN_SKIP_CLI_PROBE = prevSkipProbe;
+    if (prevBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
+    else process.env.DESIGN_CANVAS_BOARD = prevBoard;
+    if (prevUrl === undefined) delete process.env.DESIGN_CANVAS_URL;
+    else process.env.DESIGN_CANVAS_URL = prevUrl;
+  }
+});
+
+test("enforces read-only attach, exact editor materialization, scoped launch & batch pins, and bounded upload limits/cancel", async () => {
+  const prevDataDir = process.env.CANVAS_DATA_DIR;
+  const prevSkipProbe = process.env.ORCA_PLUGIN_SKIP_CLI_PROBE;
+  const prevBoard = process.env.DESIGN_CANVAS_BOARD;
+  const prevUrl = process.env.DESIGN_CANVAS_URL;
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dc-plugin-worker-audit-"));
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-plugin-ws-audit-"));
+  process.env.CANVAS_DATA_DIR = tempRoot;
+  process.env.ORCA_PLUGIN_SKIP_CLI_PROBE = "1";
+  delete process.env.DESIGN_CANVAS_BOARD;
+  delete process.env.DESIGN_CANVAS_URL;
+
+  const host = mockHost({
+    settings: { port: 4490, defaultAgent: "claude", injectAgentEnv: true, defaultOpenMode: "custom-editor" },
+    results: {
+      "workspace.readContext": {
+        workspaceId: "ws-audit",
+        branch: "feat/audit",
+        displayName: "audit-repo",
+        terminals: [{ id: "term-1", title: "Claude" }],
+      },
+      "workspace.list": {
+        workspaces: [
+          {
+            id: "ws-audit",
+            kind: "worktree",
+            name: "audit-repo",
+            path: wsDir,
+            branch: "feat/audit",
+            hostId: "local",
+          },
+        ],
+        truncated: false,
+      },
+      "agents.list": {
+        agents: [
+          {
+            terminalId: "term-1",
+            title: "Claude",
+            agent: "claude",
+            state: "working",
+            stateStartedAt: Date.now() - 1000,
+          },
+        ],
+      },
+      "editor.open": { opened: true },
+      "agent.launch": { terminalId: "term-focus-1" },
+      "terminal.sendText": { accepted: true },
+      "statusBar.update": { ok: true },
+      "notifications.show": { delivered: true },
+    },
+  });
+
+  const worker = await mountWorker(workerMod, { host });
+  try {
+    const summary = (await worker.request("orca.getSummary")) as {
+      activeBoardId: string;
+      manifestMcpPort?: number;
+      serverPort: number;
+    };
+    assert.equal(summary.manifestMcpPort, 4310);
+
+    // P1-06: Read-only canvas.attach rejects mutating canvas.rpc actions
+    const attachedRO = (await worker.request("canvas.attach", {
+      boardId: "ro_board_1",
+      document: { id: "ro_board_1", name: "Read Only Spec", nodes: [], groups: [], threads: [] },
+      readOnly: true,
+    })) as { boardId: string; readOnly?: boolean; fileWriteError?: string | null };
+    assert.equal(attachedRO.readOnly, true);
+    assert.equal(attachedRO.fileWriteError, null);
+
+    let roError: string | null = null;
+    try {
+      await worker.request("canvas.rpc", {
+        boardId: "ro_board_1",
+        action: "createNote",
+        payload: { title: "Should Fail", content: "No writes", x: 0, y: 0 },
+      });
+    } catch (err) {
+      roError = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(roError && /read-only/i.test(roError), `Expected read-only error, got: ${roError}`);
+
+    // Re-attaching writable restores mutation capability
+    await worker.request("canvas.attach", {
+      boardId: "ro_board_1",
+      document: { id: "ro_board_1", name: "Read Only Spec", nodes: [], groups: [], threads: [] },
+      readOnly: false,
+    });
+    const noteWritable = (await worker.request("canvas.rpc", {
+      boardId: "ro_board_1",
+      action: "createNote",
+      payload: { title: "Now Writable", content: "Allowed", x: 0, y: 0 },
+    })) as { id: string; title: string };
+    assert.equal(noteWritable.title, "Now Writable");
+
+    // P2-02: Opening a storage-only board in custom-editor mode materializes THAT EXACT board
+    const createdStorage = (await worker.request("canvas.rpc", {
+      boardId: summary.activeBoardId,
+      action: "createBoard",
+      payload: { name: "Exact Spec Board", setActive: false },
+    })) as { id: string };
+    await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "createNote",
+      payload: { title: "Unique Materialized Note", content: "Preserve me", x: 10, y: 20 },
+    });
+    const openedEd = (await worker.request("orca.openBoard", {
+      boardId: createdStorage.id,
+      mode: "custom-editor",
+    })) as { ok: boolean; filePath?: string | null; boardId: string; reason?: string | null };
+    assert.equal(openedEd.ok, true, `openBoard failed: ${openedEd.reason}`);
+    assert.equal(openedEd.boardId, createdStorage.id);
+    assert.ok(openedEd.filePath && openedEd.filePath.includes("exact-spec-board.canvas.json"));
+    const materializedJson = JSON.parse(
+      fs.readFileSync(path.join(wsDir, openedEd.filePath!), "utf-8"),
+    ) as { nodes: Array<{ title: string }> };
+    assert.deepEqual(
+      materializedJson.nodes.map((n) => n.title),
+      ["Unique Materialized Note"],
+    );
+
+    // P2-07: Scoped allOpenPins with 0 matching pins MUST NOT leak another session's pins
+    const nodeSessionA = (await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "createNote",
+      payload: { title: "Session A Card", content: "A", x: 100, y: 100 },
+    })) as { id: string };
+    const nodeSessionB = (await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "createNote",
+      payload: { title: "Session B Card", content: "B", x: 300, y: 100 },
+    })) as { id: string };
+    await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "createFocusSession",
+      payload: { name: "Alpha", nodeIds: [nodeSessionA.id] },
+    });
+    await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "createFocusSession",
+      payload: { name: "Beta", nodeIds: [nodeSessionB.id] },
+    });
+    // Drop an open pin ONLY on Session A's node
+    await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "createThread",
+      payload: {
+        anchor: { kind: "node-point", nodeId: nodeSessionA.id, nx: 0.5, ny: 0.5 },
+        body: "Secret Alpha Feedback",
+      },
+    });
+
+    const sendCallsBefore = host.callsOf("terminal.sendText").length;
+    // Targeting Beta (0 open pins) must return accepted: false and send NOTHING
+    const emptyScopedSend = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-1",
+      boardId: createdStorage.id,
+      focusSessionRef: "Beta",
+      allOpenPins: true,
+    })) as { accepted: boolean };
+    assert.equal(emptyScopedSend.accepted, false);
+    assert.equal(host.callsOf("terminal.sendText").length, sendCallsBefore);
+
+    // Targeting a nonexistent focus session must also return accepted: false
+    const missingSessionSend = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-1",
+      boardId: createdStorage.id,
+      focusSessionRef: "DoesNotExist",
+      text: "Hello",
+    })) as { accepted: boolean };
+    assert.equal(missingSessionSend.accepted, false);
+    assert.equal(host.callsOf("terminal.sendText").length, sendCallsBefore);
+
+    // Targeting Alpha (1 matching pin) succeeds and includes Alpha's pin
+    const alphaSend = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-1",
+      boardId: createdStorage.id,
+      focusSessionRef: "Alpha",
+      allOpenPins: true,
+    })) as { accepted: boolean };
+    assert.equal(alphaSend.accepted, true);
+    assert.equal(host.callsOf("terminal.sendText").length, sendCallsBefore + 1);
+
+    // P2-07: launchOrcaAgent queues exact boardId & focusSessionRef for agent.launch.before and assigns after launch
+    await worker.request("orca.activateBoard", { boardId: summary.activeBoardId });
+    const launchRes = (await worker.request("orca.launchAgent", {
+      agent: "claude",
+      boardId: createdStorage.id,
+      focusSessionRef: "Beta",
+    })) as { terminalId: string };
+    assert.equal(launchRes.terminalId, "term-focus-1");
+
+    const launchDecision = await worker.hooks.fire("agent.launch.before", {
+      agent: "claude",
+      workspaceId: "ws-audit",
+      workspaceKind: "worktree",
+      command: "claude",
+      env: {},
+    });
+    assert.equal(launchDecision.kind, "continue");
+    if (launchDecision.kind === "continue") {
+      assert.equal(launchDecision.event.env.DESIGN_CANVAS_BOARD, createdStorage.id);
+      assert.ok(launchDecision.event.env.DESIGN_CANVAS_URL.includes(`board=${encodeURIComponent(createdStorage.id)}`));
+      assert.ok(launchDecision.event.env.DESIGN_CANVAS_URL.includes("focus=Beta"));
+    }
+
+    // P2-09: Bounded upload limit rejection & canvas.upload.cancel
+    let oversizedErr: string | null = null;
+    try {
+      await worker.request("canvas.upload.start", {
+        boardId: summary.activeBoardId,
+        filename: "huge.png",
+        mimeType: "image/png",
+        totalBytes: 60 * 1024 * 1024, // exceeds 50 MiB image cap
+        totalChunks: 30,
+      });
+    } catch (err) {
+      oversizedErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(oversizedErr && /limit/i.test(oversizedErr), `Expected upload size limit error, got: ${oversizedErr}`);
+
+    const cancelStart = (await worker.request("canvas.upload.start", {
+      boardId: summary.activeBoardId,
+      filename: "to-cancel.png",
+      mimeType: "image/png",
+      totalBytes: Buffer.from(TINY_PNG_BASE64, "base64").length,
+      totalChunks: 1,
+    })) as { uploadId: string };
+    await worker.request("canvas.upload.chunk", {
+      uploadId: cancelStart.uploadId,
+      index: 0,
+      base64: TINY_PNG_BASE64,
+    });
+    const cancelRes = (await worker.request("canvas.upload.cancel", {
+      uploadId: cancelStart.uploadId,
+    })) as { ok: boolean };
+    assert.equal(cancelRes.ok, true);
+
+    let finishAfterCancelErr: string | null = null;
+    try {
+      await worker.request("canvas.upload.finish", { uploadId: cancelStart.uploadId });
+    } catch (err) {
+      finishAfterCancelErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(
+      finishAfterCancelErr && /expired or not found/i.test(finishAfterCancelErr),
+      `Expected expired/not-found after cancel, got: ${finishAfterCancelErr}`,
+    );
+
+    // P2-09: Chunk exceeding declared totalBytes is rejected
+    const tinyLen = Buffer.from(TINY_PNG_BASE64, "base64").length;
+    const boundedStart = (await worker.request("canvas.upload.start", {
+      boardId: summary.activeBoardId,
+      filename: "tiny.png",
+      mimeType: "image/png",
+      totalBytes: 4, // smaller than TINY_PNG_BASE64
+      totalChunks: 1,
+    })) as { uploadId: string };
+    let overDeclaredErr: string | null = null;
+    try {
+      await worker.request("canvas.upload.chunk", {
+        uploadId: boundedStart.uploadId,
+        index: 0,
+        base64: TINY_PNG_BASE64,
+      });
+    } catch (err) {
+      overDeclaredErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(tinyLen > 4 && overDeclaredErr && /byte limit/i.test(overDeclaredErr));
+    await worker.request("canvas.upload.cancel", { uploadId: boundedStart.uploadId });
+
+    assert.deepEqual(worker.refusals, []);
+  } finally {
+    await worker.deactivate();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+    if (prevDataDir === undefined) delete process.env.CANVAS_DATA_DIR;
+    else process.env.CANVAS_DATA_DIR = prevDataDir;
+    if (prevSkipProbe === undefined) delete process.env.ORCA_PLUGIN_SKIP_CLI_PROBE;
+    else process.env.ORCA_PLUGIN_SKIP_CLI_PROBE = prevSkipProbe;
+    if (prevBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
+    else process.env.DESIGN_CANVAS_BOARD = prevBoard;
+    if (prevUrl === undefined) delete process.env.DESIGN_CANVAS_URL;
+    else process.env.DESIGN_CANVAS_URL = prevUrl;
   }
 });

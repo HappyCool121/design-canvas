@@ -91,9 +91,29 @@ export async function probeBrowserUseAvailability(workspacePath?: string | null)
   };
 }
 
+export function matchesOrcaCanvasTabUrl(
+  tabUrl: string | undefined,
+  targetUrl: string,
+  boardId: string,
+): boolean {
+  if (!tabUrl) return false;
+  try {
+    const parsedTab = new URL(tabUrl);
+    const parsedTarget = new URL(targetUrl);
+    if (parsedTab.origin !== parsedTarget.origin) return false;
+    const normPath = (p: string) => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
+    if (normPath(parsedTab.pathname) !== normPath(parsedTarget.pathname)) return false;
+    const tabBoard = parsedTab.searchParams.get("board")?.trim() || "";
+    const targetBoard = (parsedTarget.searchParams.get("board")?.trim() || boardId).trim();
+    return Boolean(tabBoard) && tabBoard === targetBoard;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Opens or focuses a Design Canvas tab in Orca's Embedded Browser for the given worktree.
- * Reuses an existing tab matching the local Canvas origin & boardId when found.
+ * Reuses an existing tab matching the exact parsed origin, pathname, and canonical boardId.
  */
 export async function openOrFocusOrcaBrowserTab(params: {
   url: string;
@@ -124,16 +144,7 @@ export async function openOrFocusOrcaBrowserTab(params: {
   }
 
   const tabs = listRes.result?.tabs ?? [];
-  const matchingTab = tabs.find((tab) => {
-    if (!tab.url || !tab.url.startsWith(params.originPrefix)) return false;
-    try {
-      const parsed = new URL(tab.url);
-      const tabBoard = parsed.searchParams.get("board");
-      return !tabBoard || tabBoard === params.boardId;
-    } catch {
-      return true;
-    }
-  });
+  const matchingTab = tabs.find((tab) => matchesOrcaCanvasTabUrl(tab.url, params.url, params.boardId));
 
   if (matchingTab?.browserPageId) {
     const switchRes = await runOrcaCliJson([

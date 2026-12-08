@@ -5,17 +5,31 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import sharp from "sharp";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createCanvasApp } from "./app.js";
 import { BoardManager } from "./board-manager.js";
+import { resolveStdioConfig } from "./mcp-stdio.js";
 import type { ServerWsMessage } from "../shared/types.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
+let savedDesignCanvasBoard: string | undefined;
+let savedDesignCanvasUrl: string | undefined;
+
+beforeEach(() => {
+  savedDesignCanvasBoard = process.env.DESIGN_CANVAS_BOARD;
+  savedDesignCanvasUrl = process.env.DESIGN_CANVAS_URL;
+  delete process.env.DESIGN_CANVAS_BOARD;
+  delete process.env.DESIGN_CANVAS_URL;
+});
 
 afterEach(async () => {
   while (cleanups.length > 0) {
     await cleanups.pop()!();
   }
+  if (savedDesignCanvasBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
+  else process.env.DESIGN_CANVAS_BOARD = savedDesignCanvasBoard;
+  if (savedDesignCanvasUrl === undefined) delete process.env.DESIGN_CANVAS_URL;
+  else process.env.DESIGN_CANVAS_URL = savedDesignCanvasUrl;
 });
 
 async function callMcp(baseUrl: string, method: string, params: Record<string, unknown>, id = 1) {
@@ -884,5 +898,152 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
 
     const missingRes = await fetch(`${baseUrl}/assets/does-not-exist.png`);
     expect(missingRes.status).toBe(404);
+  });
+
+  it("P2-01, P2-04, P2-05, P3-07: blocks phantom boards, scopes hard-bound list_boards, patches literally with version-first checks, emits canonical preview URLs, and parses stdio config", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-mcp-audit-test-"));
+    const boardManager = new BoardManager({ rootDir: dataDir });
+    const boardB = boardManager.createBoard({ name: "Board Beta", setActive: false });
+    const { httpServer, wss } = createCanvasApp({ boardManager, serveStaticDist: false });
+
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    cleanups.push(async () => {
+      wss.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const boardCountBefore = boardManager.listBoards().length;
+
+    // P2-01: Unknown boardId returns MCP error WITHOUT creating a phantom board
+    const unknownResp = await callMcp(baseUrl, "tools/call", {
+      name: "get_canvas",
+      arguments: { boardId: "ghost_board_does_not_exist" },
+    });
+    expect(unknownResp.result.isError).toBe(true);
+    expect(unknownResp.result.content[0].text).toMatch(/not found/i);
+    expect(boardManager.listBoards().length).toBe(boardCountBefore);
+
+    // P2-01: Hard-bound MCP endpoint (/mcp?board=boardB) rejects other boards without creating phantoms
+    // and list_boards only advertises the bound board
+    const boundMcpUrl = `${baseUrl}/mcp?board=${encodeURIComponent(boardB.id)}`;
+    const callBound = async (toolName: string, args: Record<string, unknown>, id: number) => {
+      const res = await fetch(boundMcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: toolName, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const ct = res.headers.get("content-type") || "";
+      const raw = await res.text();
+      if (ct.includes("text/event-stream")) {
+        const line = raw
+          .split("\n")
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trim())
+          .pop();
+        return JSON.parse(line || "{}");
+      }
+      return JSON.parse(raw);
+    };
+
+    const escapeResp = await callBound("get_canvas", { boardId: "phantom_escape_board" }, 1);
+    expect(escapeResp.result.isError).toBe(true);
+    expect(escapeResp.result.content[0].text).toContain("SANDBOX_ESCAPE_DENIED");
+    expect(boardManager.listBoards().length).toBe(boardCountBefore);
+
+    const boundListResp = await callBound("list_boards", {}, 2);
+    const boundList = JSON.parse(boundListResp.result.content[0].text) as {
+      isBoardHardBound: boolean;
+      boundBoardId: string;
+      boards: Array<{ id: string }>;
+    };
+    expect(boundList.isBoardHardBound).toBe(true);
+    expect(boundList.boundBoardId).toBe(boardB.id);
+    expect(boundList.boards.map((b) => b.id)).toEqual([boardB.id]);
+
+    // P2-05: patch_web_preview treats `$&`, `$1`, `$$` literally in single-match mode AND checks expectedVersion FIRST
+    const addPreviewResp = await callMcp(baseUrl, "tools/call", {
+      name: "add_web_preview",
+      arguments: {
+        boardId: boardB.id,
+        title: "Pricing Banner",
+        html: "<div class='price'>PRICE_TOKEN</div>",
+      },
+    });
+    const preview = JSON.parse(addPreviewResp.result.content[0].text) as { id: string; revision: number };
+
+    const literalPatchResp = await callMcp(baseUrl, "tools/call", {
+      name: "patch_web_preview",
+      arguments: {
+        boardId: boardB.id,
+        nodeId: preview.id,
+        target: "html",
+        find: "PRICE_TOKEN",
+        replace: "$& $1 $$99",
+        replaceAll: false,
+      },
+    });
+    expect(literalPatchResp.result.isError).toBeFalsy();
+    const patched = JSON.parse(literalPatchResp.result.content[0].text) as {
+      source: { html: string };
+      revision: number;
+    };
+    expect(patched.source.html).toBe("<div class='price'>$& $1 $$99</div>");
+
+    // Stale expectedVersion with a snippet that no longer exists must return VERSION_CONFLICT (not snippet-not-found)
+    const stalePatchResp = await callMcp(baseUrl, "tools/call", {
+      name: "patch_web_preview",
+      arguments: {
+        boardId: boardB.id,
+        nodeId: preview.id,
+        target: "html",
+        find: "PRICE_TOKEN",
+        replace: "New Price",
+        expectedVersion: 1,
+      },
+    });
+    expect(stalePatchResp.result.isError).toBe(true);
+    expect(stalePatchResp.result.content[0].text).toContain("VERSION_CONFLICT");
+
+    // P3-07: get_canvas preview URLs (both JSON and Markdown) include ?board= and &rev=
+    const canvasResp = await callMcp(baseUrl, "tools/call", {
+      name: "get_canvas",
+      arguments: { boardId: boardB.id },
+    });
+    const canvasText = String(canvasResp.result.content[0].text);
+    const expectedCanonicalUrl = `/previews/${encodeURIComponent(preview.id)}?board=${encodeURIComponent(boardB.id)}&rev=${patched.revision}`;
+    const [mdPart, jsonPart] = canvasText.split("\n\n---\nJSON Summary:\n");
+    expect(mdPart).toContain(expectedCanonicalUrl);
+    const parsedSummary = JSON.parse(jsonPart) as { nodes: Array<{ id: string; url?: string }> };
+    expect(parsedSummary.nodes.find((n) => n.id === preview.id)?.url).toBe(expectedCanonicalUrl);
+
+    // P2-04: resolveStdioConfig reads DESIGN_CANVAS_URL (stripping /mcp), falls back to CANVAS_SERVER_URL, and parses --offline
+    const cfgFromDesignUrl = resolveStdioConfig([], {
+      DESIGN_CANVAS_URL: "http://127.0.0.1:4555/mcp?board=board_xyz&focus=Hero&agent=codex",
+    });
+    expect(cfgFromDesignUrl.serverUrl).toBe("http://127.0.0.1:4555");
+    expect(cfgFromDesignUrl.boardId).toBe("board_xyz");
+    expect(cfgFromDesignUrl.actor.boundFocusSession).toBe("Hero");
+    expect(cfgFromDesignUrl.actor.agentName).toBe("codex");
+    expect(cfgFromDesignUrl.offline).toBe(false);
+
+    const cfgFallback = resolveStdioConfig(["--offline", "--board", "board_cli"], {
+      CANVAS_SERVER_URL: "http://127.0.0.1:4666/",
+    });
+    expect(cfgFallback.serverUrl).toBe("http://127.0.0.1:4666");
+    expect(cfgFallback.boardId).toBe("board_cli");
+    expect(cfgFallback.offline).toBe(true);
   });
 });

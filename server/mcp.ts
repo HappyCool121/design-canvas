@@ -24,6 +24,14 @@ import {
   type ActorContext,
 } from "./sandbox.js";
 
+function buildPreviewUrl(
+  node: Extract<CanvasNode, { type: "web-preview" }>,
+  store: CanvasStore,
+): string {
+  if (node.source.kind === "url") return node.source.url;
+  return `/previews/${encodeURIComponent(node.id)}?board=${encodeURIComponent(store.boardId)}&rev=${node.revision}`;
+}
+
 function mcpError(err: unknown) {
   if (err instanceof SandboxError) {
     return {
@@ -89,7 +97,7 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
       `Source: ${
         node.source.kind === "url"
           ? `Live URL ${node.source.url}`
-          : `Inline HTML prototype (/previews/${node.id}, rev ${node.revision})`
+          : `Inline HTML prototype (${buildPreviewUrl(node, store)}, rev ${node.revision})`
       }`,
     );
     lines.push(`Viewport: ${node.viewportWidth}x${node.viewportHeight} (${node.viewportPreset})`);
@@ -189,18 +197,25 @@ export function createCanvasMcpServer(
     if (!trimmed || !boardManager) {
       return { store: defaultStore, snapshotCache: defaultSnapshotCache };
     }
-    if (isBoardHardBound && trimmed !== defaultStore.boardId) {
-      const target = boardManager.resolveBoard(trimmed);
-      if (target.id !== defaultStore.boardId) {
+    if (isBoardHardBound) {
+      if (trimmed === defaultStore.boardId) {
+        return { store: defaultStore, snapshotCache: defaultSnapshotCache };
+      }
+      const found = boardManager.findBoard(trimmed);
+      if (!found || found.id !== defaultStore.boardId) {
         throw new SandboxError(
           `This MCP connection is bound to board "${defaultStore.boardId}" and cannot access board "${trimmed}".`,
           403,
           "SANDBOX_ESCAPE_DENIED",
         );
       }
+      return { store: defaultStore, snapshotCache: defaultSnapshotCache };
     }
-    const managed = boardManager.resolveBoard(trimmed);
-    return { store: managed.store, snapshotCache: managed.snapshotCache };
+    const found = boardManager.findBoard(trimmed);
+    if (!found) {
+      throw new Error(`Board "${trimmed}" not found`);
+    }
+    return { store: found.store, snapshotCache: found.snapshotCache };
   }
 
   const server = new McpServer({
@@ -215,8 +230,11 @@ export function createCanvasMcpServer(
       {},
       async () => {
         try {
-          const boards = boardManager.listBoards();
-          const activeBoardId = boardManager.getActiveBoardId();
+          const allBoards = boardManager.listBoards();
+          const boards = isBoardHardBound
+            ? allBoards.filter((b) => b.id === defaultStore.boardId)
+            : allBoards;
+          const activeBoardId = isBoardHardBound ? defaultStore.boardId : boardManager.getActiveBoardId();
           const ws = boardManager.getActiveWorkspace();
           return {
             content: [
@@ -227,6 +245,8 @@ export function createCanvasMcpServer(
                     activeBoardId,
                     activeWorkspaceId: ws.workspaceId,
                     currentRequestBoardId: defaultStore.boardId,
+                    isBoardHardBound,
+                    ...(isBoardHardBound ? { boundBoardId: defaultStore.boardId } : {}),
                     boards,
                   },
                   null,
@@ -329,7 +349,7 @@ export function createCanvasMcpServer(
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
-          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(targetStore.boardId)}`;
+          : `${getBaseUrl()}${buildPreviewUrl(node, targetStore)}`;
       const shot = await targetSnapshotCache.getOrBakeSnapshot({
         node,
         targetUrl,
@@ -365,7 +385,16 @@ export function createCanvasMcpServer(
         const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const doc = store.getCanvas(actor);
-        const markdown = store.buildAgentMarkdownContext(actor, focusSession);
+        let markdown = store.buildAgentMarkdownContext(actor, focusSession);
+        for (const n of doc.nodes) {
+          if (n.type === "web-preview" && n.source.kind === "html") {
+            const bareToken = `\`/previews/${n.id}\``;
+            const canonicalToken = `\`${buildPreviewUrl(n, store)}\``;
+            if (markdown.includes(bareToken)) {
+              markdown = markdown.split(bareToken).join(canonicalToken);
+            }
+          }
+        }
         emitScopedActivity(store, "canvas:read", "read the canvas overview", actor);
         return {
           content: [
@@ -427,7 +456,7 @@ export function createCanvasMcpServer(
                           ? { content: n.content, color: n.color }
                           : {
                               sourceKind: n.source.kind,
-                              url: n.source.kind === "url" ? n.source.url : `/previews/${n.id}`,
+                              url: buildPreviewUrl(n, store),
                               viewportPreset: n.viewportPreset,
                               viewportWidth: n.viewportWidth,
                               viewportHeight: n.viewportHeight,
@@ -539,7 +568,7 @@ export function createCanvasMcpServer(
           const targetUrl =
             node.source.kind === "url"
               ? node.source.url
-              : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(store.boardId)}`;
+              : `${getBaseUrl()}${buildPreviewUrl(node, store)}`;
           try {
             const shot = await snapshotCache.getOrBakeSnapshot({ node, targetUrl });
             const rendered = await renderAnnotatedBuffer({
@@ -999,6 +1028,26 @@ export function createCanvasMcpServer(
           };
         }
 
+        // Check expectedVersion BEFORE snippet matching so stale agents receive VERSION_CONFLICT
+        if (expectedVersion !== undefined) {
+          const liveDoc = store.getCanvas();
+          if (liveDoc.currentVersion !== expectedVersion) {
+            let diffHint = "";
+            try {
+              const cmp = store.compareVersions(expectedVersion, liveDoc.currentVersion, actor);
+              const actors = cmp.actors.length > 0 ? ` by ${cmp.actors.join(", ")}` : "";
+              diffHint = ` Intervening changes${actors}: ${cmp.summary}. Call get_canvas or compare_versions(${expectedVersion}, ${liveDoc.currentVersion}) before retrying.`;
+            } catch {
+              diffHint = " Call get_canvas to refresh before retrying.";
+            }
+            throw new SandboxError(
+              `Version conflict: expected canvas v${expectedVersion}, but current board "${liveDoc.name}" is at v${liveDoc.currentVersion}.${diffHint}`,
+              409,
+              "VERSION_CONFLICT",
+            );
+          }
+        }
+
         const currentText = target === "css" ? (existing.source.css ?? "") : existing.source.html;
         if (!currentText.includes(find)) {
           return {
@@ -1011,7 +1060,9 @@ export function createCanvasMcpServer(
             ],
           };
         }
-        const nextText = replaceAll ? currentText.split(find).join(replace) : currentText.replace(find, replace);
+        const nextText = replaceAll
+          ? currentText.split(find).join(replace)
+          : currentText.replace(find, () => replace);
         const nextSource =
           target === "css"
             ? { kind: "html" as const, html: existing.source.html, css: nextText }
