@@ -139,6 +139,8 @@ export interface AssetChunkResponse {
   base64: string;
   transferId?: string;
   docVersion?: number;
+  fileKey?: string;
+  expired?: boolean;
 }
 
 export interface UploadStartInput {
@@ -266,6 +268,9 @@ declare module "orca" {
         boardId?: string;
         document: Record<string, unknown>;
         readOnly?: boolean;
+        clientId?: string;
+        baseVersion?: number;
+        filePath?: string;
       };
       output: {
         boardId: string;
@@ -281,6 +286,7 @@ declare module "orca" {
     "canvas.rpc": {
       input: {
         boardId?: string;
+        clientId?: string;
         action: CanvasRpcAction;
         payload?: Record<string, unknown>;
       };
@@ -302,7 +308,7 @@ declare module "orca" {
     };
     "canvas.preview.srcdoc": {
       input: { boardId?: string; nodeId: string };
-      output: { html: string; revision: number };
+      output: { html: string; revision: number; totalBytes?: number; omittedAssets?: number };
     };
     "canvas.upload.start": {
       input: UploadStartInput;

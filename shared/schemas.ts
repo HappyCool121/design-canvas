@@ -149,6 +149,12 @@ export const updateNodeSchema = z.object({
   content: z.string().max(10000).optional(),
   color: noteColorSchema.optional(),
   source: webPreviewSourceSchema.optional(),
+  sourcePatch: z
+    .object({
+      html: z.string().max(500_000).optional(),
+      css: z.string().max(200_000).optional(),
+    })
+    .optional(),
   viewportPreset: viewportPresetSchema.optional(),
   viewportWidth: z.number().int().min(240).max(3840).optional(),
   viewportHeight: z.number().int().min(200).max(3840).optional(),
@@ -271,6 +277,8 @@ export const revertVersionSchema = z.object({
   entityId: z.string().min(1).optional(),
   restoreMode: z.enum(["undo-change", "restore-snapshot"]).optional().default("undo-change"),
   includeFocus: z.boolean().optional().default(false),
+  expectedHeadVersion: z.number().int().min(1).optional(),
+  idempotencyKey: z.string().min(1).max(128).optional(),
 });
 
 export const createThreadSchema = z.object({

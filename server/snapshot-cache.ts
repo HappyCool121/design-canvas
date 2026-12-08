@@ -18,10 +18,20 @@ export class SnapshotCache {
   private readonly inflight = new Map<string, Promise<CachedSnapshotResult>>();
   private activeCount = 0;
   private readonly waitQueue: Array<() => void> = [];
+  private disposed = false;
 
   constructor(dataDir: string) {
     this.snapshotsDir = path.join(path.resolve(dataDir), "snapshots");
     fs.mkdirSync(this.snapshotsDir, { recursive: true });
+  }
+
+  public isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.inflight.clear();
   }
 
   private sanitizeId(id: string): string {

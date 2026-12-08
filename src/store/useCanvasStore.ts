@@ -177,7 +177,7 @@ interface CanvasStoreState {
   clearError: () => void;
 
   // Mutations — Nodes
-  renameBoard: (name: string) => Promise<void>;
+  renameBoard: (name: string) => Promise<boolean>;
   uploadMedia: (file: File, worldPos?: { x: number; y: number }) => Promise<CanvasNode | null>;
   uploadImage: (file: File, worldPos?: { x: number; y: number }) => Promise<CanvasNode | null>;
   addNote: (worldPos: { x: number; y: number }, color?: NoteColor) => Promise<CanvasNode | null>;
@@ -194,7 +194,7 @@ interface CanvasStoreState {
   updateNodeLocal: (nodeId: string, patch: Partial<CanvasNode>) => void;
   moveNodesLocal: (moves: Array<{ id: string; x: number; y: number }>) => void;
   persistBatchMoveNodes: (moves: Array<{ id: string; x: number; y: number }>) => Promise<void>;
-  persistNodePatch: (nodeId: string, patch: UpdateNodeInput) => Promise<void>;
+  persistNodePatch: (nodeId: string, patch: UpdateNodeInput) => Promise<boolean>;
   deleteNode: (nodeId: string) => Promise<void>;
   deleteSelectedNodes: () => Promise<void>;
 
@@ -203,7 +203,7 @@ interface CanvasStoreState {
   createEmptyGroup: (worldPos: { x: number; y: number }, title?: string) => Promise<CanvasGroup | null>;
   updateGroupLocal: (groupId: string, patch: Partial<CanvasGroup>) => void;
   moveGroupAndMembersLocal: (groupId: string, nextX: number, nextY: number, dx: number, dy: number) => void;
-  persistGroupPatch: (groupId: string, patch: UpdateGroupInput) => Promise<void>;
+  persistGroupPatch: (groupId: string, patch: UpdateGroupInput) => Promise<boolean>;
   toggleGroupCollapse: (groupId: string) => Promise<void>;
   deleteGroup: (groupId: string, deleteMembers?: boolean) => Promise<void>;
 
@@ -1566,18 +1566,20 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   clearError: () => set({ errorMessage: null }),
 
   renameBoard: async (name) => {
-    if (!guardWritable()) return;
+    if (!guardWritable()) return false;
     const trimmed = name.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
     const { reqBoardId, reqGen } = captureRequestContext(get);
     try {
       const doc = await api.renameCanvas(trimmed, reqBoardId ?? undefined);
-      if (isStaleBoardRequest(get, reqBoardId, reqGen)) return;
+      if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       set({ document: doc });
+      return true;
     } catch (err) {
       if (!isStaleBoardRequest(get, reqBoardId, reqGen)) {
         set({ errorMessage: err instanceof Error ? err.message : "Failed to rename board" });
       }
+      return false;
     }
   },
 
@@ -1740,11 +1742,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   },
 
   persistNodePatch: async (nodeId, patch) => {
-    if (!guardWritable()) return;
+    if (!guardWritable()) return false;
     const { reqBoardId, reqGen } = captureRequestContext(get);
     try {
       const updated = await api.patchNode(nodeId, patch, reqBoardId ?? undefined);
-      if (isStaleBoardRequest(get, reqBoardId, reqGen)) return;
+      if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       set((state) => {
         if (!state.document) return state;
         return {
@@ -1754,10 +1756,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
           },
         };
       });
+      return true;
     } catch (err) {
       if (!isStaleBoardRequest(get, reqBoardId, reqGen)) {
         set({ errorMessage: err instanceof Error ? err.message : "Failed to update item" });
       }
+      return false;
     }
   },
 
@@ -1901,11 +1905,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   },
 
   persistGroupPatch: async (groupId, patch) => {
-    if (!guardWritable()) return;
+    if (!guardWritable()) return false;
     const { reqBoardId, reqGen } = captureRequestContext(get);
     try {
       const updated = await api.patchGroup(groupId, patch, reqBoardId ?? undefined);
-      if (isStaleBoardRequest(get, reqBoardId, reqGen)) return;
+      if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       set((state) => {
         if (!state.document) return state;
         return {
@@ -1915,10 +1919,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
           },
         };
       });
+      return true;
     } catch (err) {
       if (!isStaleBoardRequest(get, reqBoardId, reqGen)) {
         set({ errorMessage: err instanceof Error ? err.message : "Failed to update group" });
       }
+      return false;
     }
   },
 
