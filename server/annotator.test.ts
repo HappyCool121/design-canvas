@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { AddressInfo } from "node:net";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import { CanvasStore } from "./store.js";
 import { renderAnnotatedImage } from "./annotator.js";
+import { createCanvasApp } from "./app.js";
 
 const tempDirs: string[] = [];
 
@@ -122,5 +124,53 @@ describe("renderAnnotatedImage", () => {
     const rawPixels = await sharp(result.buffer).raw().toBuffer();
     expect(rawPixels[0]).toBeLessThan(40); // R
     expect(rawPixels[1]).toBeGreaterThan(150); // G
+  });
+
+  it("P1-03: always rasterizes SVG images to PNG with nosniff on /api/nodes/:id/annotated and sandboxes /assets/*.svg", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-annotator-svg-"));
+    tempDirs.push(dir);
+    const appInstance = createCanvasApp({ dataDir: dir, serveStaticDist: false });
+    await new Promise<void>((resolve) => appInstance.httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = appInstance.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const svgPayload = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><script>alert(1)</script><rect width="200" height="100" fill="#4f46e5"/></svg>',
+      );
+      const svgNode = await appInstance.store.addImageNodeFromBuffer({
+        buffer: svgPayload,
+        filename: "diagram.svg",
+        mimeType: "image/svg+xml",
+      });
+      expect(svgNode.assetUrl).toMatch(/\.svg$/);
+
+      // Direct renderAnnotatedImage with includePins=false and 0 pins still returns safe PNG bytes
+      const direct = await renderAnnotatedImage({
+        diskPath: appInstance.store.getAssetDiskPath(svgNode),
+        node: svgNode,
+        threads: [],
+        includePins: false,
+      });
+      expect(direct.mimeType).toBe("image/png");
+      const meta = await sharp(direct.buffer).metadata();
+      expect(meta.format).toBe("png");
+
+      // HTTP /api/nodes/:id/annotated?pins=false returns image/png + X-Content-Type-Options: nosniff
+      const annotatedRes = await fetch(`${baseUrl}/api/nodes/${svgNode.id}/annotated?pins=false`);
+      expect(annotatedRes.status).toBe(200);
+      expect(annotatedRes.headers.get("content-type")).toBe("image/png");
+      expect(annotatedRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const bodyBuf = Buffer.from(await annotatedRes.arrayBuffer());
+      expect((await sharp(bodyBuf).metadata()).format).toBe("png");
+
+      // HTTP /assets/*.svg sets strict sandbox CSP + nosniff
+      const rawSvgRes = await fetch(`${baseUrl}${svgNode.assetUrl}`);
+      expect(rawSvgRes.status).toBe(200);
+      expect(rawSvgRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(rawSvgRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    } finally {
+      await appInstance.close();
+    }
   });
 });

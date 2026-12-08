@@ -858,12 +858,45 @@ function collectAssetFilenamesFromDoc(doc: CanvasDocument): Set<string> {
   return files;
 }
 
+export interface RevertSkippedConflict {
+  entityKind: HistoryEntityKind;
+  entityId: string;
+  entityTitle: string;
+  field: string;
+  reason: string;
+}
+
 export interface BuiltRevertResult {
   nextDoc: CanvasDocument;
   affectedWebPreviewIds: string[];
   assetsToRestore: string[];
   assetsToArchive: string[];
   summary: string;
+  skippedConflicts: RevertSkippedConflict[];
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined);
+  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!deepEqual(objA[key], objB[key])) return false;
+  }
+  return true;
 }
 
 export function buildFullRevertDocument(
@@ -920,72 +953,261 @@ export function buildFullRevertDocument(
     assetsToRestore,
     assetsToArchive,
     summary: `Restored full board to v${targetVersion}`,
+    skippedConflicts: [],
   };
 }
 
-function applyNodeFieldUndo(target: CanvasNode, before: CanvasNode, fields: FieldChange[]): boolean {
+function applyNodeFieldUndo(
+  target: CanvasNode,
+  before: CanvasNode,
+  after: CanvasNode | null,
+  fields: FieldChange[],
+  skippedConflicts: RevertSkippedConflict[],
+): boolean {
   let previewChanged = false;
+  let anyApplied = false;
+
+  const recordConflict = (field: string) => {
+    skippedConflicts.push({
+      entityKind: "node",
+      entityId: target.id,
+      entityTitle: target.title,
+      field,
+      reason: `Field "${field}" was modified by a later edit and was preserved instead of overwritten.`,
+    });
+  };
+
   for (const f of fields) {
     switch (f.field) {
       case "title":
-        target.title = before.title;
+        if (after && !deepEqual(target.title, after.title)) {
+          recordConflict("title");
+        } else {
+          target.title = before.title;
+          anyApplied = true;
+        }
         break;
       case "description":
-        target.description = before.description;
+        if (after && !deepEqual(target.description, after.description)) {
+          recordConflict("description");
+        } else {
+          target.description = before.description;
+          anyApplied = true;
+        }
         break;
       case "position":
-        target.x = before.x;
-        target.y = before.y;
+        if (
+          after &&
+          !deepEqual(
+            { x: Math.round(target.x), y: Math.round(target.y) },
+            { x: Math.round(after.x), y: Math.round(after.y) },
+          )
+        ) {
+          recordConflict("position");
+        } else {
+          target.x = before.x;
+          target.y = before.y;
+          anyApplied = true;
+        }
         break;
       case "size":
-        target.width = before.width;
-        target.height = before.height;
+        if (
+          after &&
+          !deepEqual(
+            { width: Math.round(target.width), height: Math.round(target.height) },
+            { width: Math.round(after.width), height: Math.round(after.height) },
+          )
+        ) {
+          recordConflict("size");
+        } else {
+          target.width = before.width;
+          target.height = before.height;
+          anyApplied = true;
+        }
         break;
       case "groupId":
-        target.groupId = before.groupId ?? null;
+        if (after && !deepEqual(target.groupId ?? null, after.groupId ?? null)) {
+          recordConflict("groupId");
+        } else {
+          target.groupId = before.groupId ?? null;
+          anyApplied = true;
+        }
+        break;
+      case "crop":
+        if (target.type === "image" && before.type === "image") {
+          const afterCrop = after && after.type === "image" ? normalizeImageCrop(after.crop) : undefined;
+          if (after && after.type === "image" && !deepEqual(normalizeImageCrop(target.crop), afterCrop)) {
+            recordConflict("crop");
+          } else {
+            target.crop = before.crop ? structuredClone(before.crop) : null;
+            anyApplied = true;
+          }
+        }
         break;
       case "content":
-        if (target.type === "note" && before.type === "note") target.content = before.content;
+        if (target.type === "note" && before.type === "note") {
+          if (after && after.type === "note" && !deepEqual(target.content, after.content)) {
+            recordConflict("content");
+          } else {
+            target.content = before.content;
+            anyApplied = true;
+          }
+        }
         break;
       case "color":
-        if (target.type === "note" && before.type === "note") target.color = before.color;
+        if (target.type === "note" && before.type === "note") {
+          if (after && after.type === "note" && !deepEqual(target.color, after.color)) {
+            recordConflict("color");
+          } else {
+            target.color = before.color;
+            anyApplied = true;
+          }
+        }
         break;
       case "loop":
-        if (target.type === "video" && before.type === "video") target.loop = before.loop;
+        if (target.type === "video" && before.type === "video") {
+          if (after && after.type === "video" && !deepEqual(target.loop, after.loop)) {
+            recordConflict("loop");
+          } else {
+            target.loop = before.loop;
+            anyApplied = true;
+          }
+        }
         break;
       case "muted":
-        if (target.type === "video" && before.type === "video") target.muted = before.muted;
+        if (target.type === "video" && before.type === "video") {
+          if (after && after.type === "video" && !deepEqual(target.muted, after.muted)) {
+            recordConflict("muted");
+          } else {
+            target.muted = before.muted;
+            anyApplied = true;
+          }
+        }
         break;
       case "source":
+        if (target.type === "web-preview" && before.type === "web-preview") {
+          if (after && after.type === "web-preview" && !deepEqual(target.source, after.source)) {
+            recordConflict("source");
+          } else {
+            target.source = structuredClone(before.source);
+            previewChanged = true;
+            anyApplied = true;
+          }
+        }
+        break;
       case "source.url":
+        if (target.type === "web-preview" && before.type === "web-preview") {
+          if (target.source.kind !== "url" || before.source.kind !== "url") {
+            recordConflict("source.url");
+          } else if (
+            after &&
+            after.type === "web-preview" &&
+            (after.source.kind !== "url" || !deepEqual(target.source.url, after.source.url))
+          ) {
+            recordConflict("source.url");
+          } else {
+            target.source.url = before.source.url;
+            previewChanged = true;
+            anyApplied = true;
+          }
+        }
+        break;
       case "source.html":
+        if (target.type === "web-preview" && before.type === "web-preview") {
+          if (target.source.kind !== "html" || before.source.kind !== "html") {
+            recordConflict("source.html");
+          } else if (
+            after &&
+            after.type === "web-preview" &&
+            (after.source.kind !== "html" || !deepEqual(target.source.html, after.source.html))
+          ) {
+            recordConflict("source.html");
+          } else {
+            target.source = {
+              ...target.source,
+              html: before.source.html,
+            };
+            previewChanged = true;
+            anyApplied = true;
+          }
+        }
+        break;
       case "source.css":
         if (target.type === "web-preview" && before.type === "web-preview") {
-          target.source = structuredClone(before.source);
-          previewChanged = true;
+          if (target.source.kind !== "html" || before.source.kind !== "html") {
+            recordConflict("source.css");
+          } else if (
+            after &&
+            after.type === "web-preview" &&
+            (after.source.kind !== "html" || !deepEqual(target.source.css ?? "", after.source.css ?? ""))
+          ) {
+            recordConflict("source.css");
+          } else {
+            target.source = {
+              ...target.source,
+              css: before.source.css,
+            };
+            previewChanged = true;
+            anyApplied = true;
+          }
         }
         break;
       case "viewportPreset":
         if (target.type === "web-preview" && before.type === "web-preview") {
-          target.viewportPreset = before.viewportPreset;
-          previewChanged = true;
+          if (after && after.type === "web-preview" && !deepEqual(target.viewportPreset, after.viewportPreset)) {
+            recordConflict("viewportPreset");
+          } else {
+            target.viewportPreset = before.viewportPreset;
+            previewChanged = true;
+            anyApplied = true;
+          }
         }
         break;
       case "viewportSize":
         if (target.type === "web-preview" && before.type === "web-preview") {
-          target.viewportWidth = before.viewportWidth;
-          target.viewportHeight = before.viewportHeight;
-          previewChanged = true;
+          if (
+            after &&
+            after.type === "web-preview" &&
+            !deepEqual(
+              { viewportWidth: target.viewportWidth, viewportHeight: target.viewportHeight },
+              { viewportWidth: after.viewportWidth, viewportHeight: after.viewportHeight },
+            )
+          ) {
+            recordConflict("viewportSize");
+          } else {
+            target.viewportWidth = before.viewportWidth;
+            target.viewportHeight = before.viewportHeight;
+            previewChanged = true;
+            anyApplied = true;
+          }
         }
         break;
       case "aspectLocked":
         if (target.type === "web-preview" && before.type === "web-preview") {
-          target.aspectLocked = before.aspectLocked;
+          if (
+            after &&
+            after.type === "web-preview" &&
+            !deepEqual(Boolean(target.aspectLocked), Boolean(after.aspectLocked))
+          ) {
+            recordConflict("aspectLocked");
+          } else {
+            target.aspectLocked = before.aspectLocked;
+            anyApplied = true;
+          }
         }
         break;
       case "renderMode":
         if (target.type === "web-preview" && before.type === "web-preview") {
-          target.renderMode = before.renderMode;
+          if (
+            after &&
+            after.type === "web-preview" &&
+            !deepEqual(target.renderMode ?? "auto", after.renderMode ?? "auto")
+          ) {
+            recordConflict("renderMode");
+          } else {
+            target.renderMode = before.renderMode;
+            anyApplied = true;
+          }
         }
         break;
       default:
@@ -995,38 +1217,101 @@ function applyNodeFieldUndo(target: CanvasNode, before: CanvasNode, fields: Fiel
   if (previewChanged && target.type === "web-preview") {
     target.revision = (target.revision || 1) + 1;
   }
-  target.updatedAt = new Date().toISOString();
+  if (anyApplied) {
+    target.updatedAt = new Date().toISOString();
+  }
   return previewChanged;
 }
 
-function applyGroupFieldUndo(target: CanvasGroup, before: CanvasGroup, fields: FieldChange[]): void {
+function applyGroupFieldUndo(
+  target: CanvasGroup,
+  before: CanvasGroup,
+  after: CanvasGroup | null,
+  fields: FieldChange[],
+  skippedConflicts: RevertSkippedConflict[],
+): void {
+  let anyApplied = false;
+  const recordConflict = (field: string) => {
+    skippedConflicts.push({
+      entityKind: "group",
+      entityId: target.id,
+      entityTitle: target.title,
+      field,
+      reason: `Field "${field}" was modified by a later edit and was preserved instead of overwritten.`,
+    });
+  };
+
   for (const f of fields) {
     switch (f.field) {
       case "title":
-        target.title = before.title;
+        if (after && !deepEqual(target.title, after.title)) {
+          recordConflict("title");
+        } else {
+          target.title = before.title;
+          anyApplied = true;
+        }
         break;
       case "description":
-        target.description = before.description;
+        if (after && !deepEqual(target.description, after.description)) {
+          recordConflict("description");
+        } else {
+          target.description = before.description;
+          anyApplied = true;
+        }
         break;
       case "color":
-        target.color = before.color;
+        if (after && !deepEqual(target.color, after.color)) {
+          recordConflict("color");
+        } else {
+          target.color = before.color;
+          anyApplied = true;
+        }
         break;
       case "position":
-        target.x = before.x;
-        target.y = before.y;
+        if (
+          after &&
+          !deepEqual(
+            { x: Math.round(target.x), y: Math.round(target.y) },
+            { x: Math.round(after.x), y: Math.round(after.y) },
+          )
+        ) {
+          recordConflict("position");
+        } else {
+          target.x = before.x;
+          target.y = before.y;
+          anyApplied = true;
+        }
         break;
       case "size":
-        target.width = before.width;
-        target.height = before.height;
+        if (
+          after &&
+          !deepEqual(
+            { width: Math.round(target.width), height: Math.round(target.height) },
+            { width: Math.round(after.width), height: Math.round(after.height) },
+          )
+        ) {
+          recordConflict("size");
+        } else {
+          target.width = before.width;
+          target.height = before.height;
+          anyApplied = true;
+        }
         break;
       case "collapsed":
-        target.collapsed = before.collapsed;
+        if (after && !deepEqual(target.collapsed, after.collapsed)) {
+          recordConflict("collapsed");
+        } else {
+          target.collapsed = before.collapsed;
+          anyApplied = true;
+        }
         break;
       default:
         break;
     }
   }
-  target.updatedAt = new Date().toISOString();
+  if (anyApplied) {
+    target.updatedAt = new Date().toISOString();
+  }
 }
 
 function applyThreadFieldUndo(
@@ -1034,23 +1319,54 @@ function applyThreadFieldUndo(
   before: CommentThread,
   after: CommentThread | null,
   fields: FieldChange[],
+  skippedConflicts: RevertSkippedConflict[],
 ): void {
+  let anyApplied = false;
+  const recordConflict = (field: string) => {
+    skippedConflicts.push({
+      entityKind: "thread",
+      entityId: target.id,
+      entityTitle: `Pin #${target.pinNumber}`,
+      field,
+      reason: `Field "${field}" was modified by a later edit and was preserved instead of overwritten.`,
+    });
+  };
+
   for (const f of fields) {
     if (f.field === "status") {
-      target.status = before.status;
+      if (after && !deepEqual(target.status, after.status)) {
+        recordConflict("status");
+      } else {
+        target.status = before.status;
+        anyApplied = true;
+      }
     } else if (f.field === "anchor") {
-      target.anchor = structuredClone(before.anchor);
+      if (after && !deepEqual(target.anchor, after.anchor)) {
+        recordConflict("anchor");
+      } else {
+        target.anchor = structuredClone(before.anchor);
+        anyApplied = true;
+      }
     } else if (f.field === "messages" && after) {
       const beforeIds = new Set(before.messages.map((m) => m.id));
       const addedIds = new Set(after.messages.filter((m) => !beforeIds.has(m.id)).map((m) => m.id));
       if (addedIds.size > 0) {
-        target.messages = target.messages.filter((m) => !addedIds.has(m.id));
+        const nextMsgs = target.messages.filter((m) => !addedIds.has(m.id));
+        if (nextMsgs.length !== target.messages.length) {
+          target.messages = nextMsgs;
+          anyApplied = true;
+        }
+      } else if (!deepEqual(target.messages, after.messages)) {
+        recordConflict("messages");
       } else {
         target.messages = structuredClone(before.messages);
+        anyApplied = true;
       }
     }
   }
-  target.updatedAt = new Date().toISOString();
+  if (anyApplied) {
+    target.updatedAt = new Date().toISOString();
+  }
 }
 
 export function buildSurgicalRevertDocument(
@@ -1159,8 +1475,11 @@ export function buildSurgicalRevertDocument(
       assetsToRestore: Array.from(nextAssets).filter((f) => !currentAssets.has(f)),
       assetsToArchive: Array.from(currentAssets).filter((f) => !nextAssets.has(f)),
       summary: `Restored ${entityKind} "${label}" to v${targetDetail.version}`,
+      skippedConflicts: [],
     };
   }
+
+  const skippedConflicts: RevertSkippedConflict[] = [];
 
   // undo-change mode: invert recorded EntityChange operations from targetDetail
   let selectedChanges = targetDetail.changes.filter((c) => {
@@ -1203,7 +1522,20 @@ export function buildSurgicalRevertDocument(
   for (const ch of selectedChanges) {
     if (ch.entityKind === "canvas" && ch.operation === "updated" && ch.before) {
       const prev = ch.before as { name?: string };
-      if (prev.name) nextDoc.name = prev.name;
+      const after = (ch.after as { name?: string } | null) ?? null;
+      if (prev.name) {
+        if (after?.name !== undefined && !deepEqual(nextDoc.name, after.name)) {
+          skippedConflicts.push({
+            entityKind: "canvas",
+            entityId: nextDoc.id,
+            entityTitle: nextDoc.name,
+            field: "name",
+            reason: `Field "name" was modified by a later edit and was preserved instead of overwritten.`,
+          });
+        } else {
+          nextDoc.name = prev.name;
+        }
+      }
     } else if (ch.entityKind === "group") {
       if (ch.operation === "created") {
         nextDoc.groups = nextDoc.groups.filter((g) => g.id !== ch.entityId);
@@ -1226,7 +1558,13 @@ export function buildSurgicalRevertDocument(
       } else if (ch.operation === "updated" && ch.before) {
         const live = nextDoc.groups.find((g) => g.id === ch.entityId);
         if (live) {
-          applyGroupFieldUndo(live, ch.before as CanvasGroup, ch.fields);
+          applyGroupFieldUndo(
+            live,
+            ch.before as CanvasGroup,
+            (ch.after as CanvasGroup | null) ?? null,
+            ch.fields,
+            skippedConflicts,
+          );
         }
       }
     } else if (ch.entityKind === "node") {
@@ -1260,7 +1598,13 @@ export function buildSurgicalRevertDocument(
       } else if (ch.operation === "updated" && ch.before) {
         const live = nextDoc.nodes.find((n) => n.id === ch.entityId);
         if (live) {
-          const previewChanged = applyNodeFieldUndo(live, ch.before as CanvasNode, ch.fields);
+          const previewChanged = applyNodeFieldUndo(
+            live,
+            ch.before as CanvasNode,
+            (ch.after as CanvasNode | null) ?? null,
+            ch.fields,
+            skippedConflicts,
+          );
           if (live.groupId && !nextDoc.groups.some((g) => g.id === live.groupId)) {
             live.groupId = null;
           }
@@ -1282,7 +1626,13 @@ export function buildSurgicalRevertDocument(
       } else if (ch.operation === "updated" && ch.before) {
         const live = nextDoc.threads.find((t) => t.id === ch.entityId);
         if (live) {
-          applyThreadFieldUndo(live, ch.before as CommentThread, (ch.after as CommentThread) ?? null, ch.fields);
+          applyThreadFieldUndo(
+            live,
+            ch.before as CommentThread,
+            (ch.after as CommentThread) ?? null,
+            ch.fields,
+            skippedConflicts,
+          );
         }
       }
     } else if (ch.entityKind === "focus") {
@@ -1306,17 +1656,63 @@ export function buildSurgicalRevertDocument(
       } else if (ch.operation === "updated" && ch.before) {
         const live = nextDoc.focusSessions.find((s) => s.id === ch.entityId);
         const prev = ch.before as FocusSession;
+        const after = (ch.after as FocusSession | null) ?? null;
         if (live) {
-          live.name = prev.name;
-          live.color = prev.color;
-          live.note = prev.note;
-          live.nodeIds = prev.nodeIds.filter((id) => validNodeIds.has(id));
-          live.groupIds = prev.groupIds.filter((id) => validGroupIds.has(id));
-          live.restrictionMode = prev.restrictionMode;
-          live.allowCreate = prev.allowCreate;
-          live.exclusiveWriteLock = prev.exclusiveWriteLock;
-          live.assignedAgent = prev.assignedAgent ?? null;
-          live.updatedAt = now;
+          let focusApplied = false;
+          const recordFocusConflict = (field: string) => {
+            skippedConflicts.push({
+              entityKind: "focus",
+              entityId: live.id,
+              entityTitle: live.name,
+              field,
+              reason: `Field "${field}" was modified by a later edit and was preserved instead of overwritten.`,
+            });
+          };
+          for (const f of ch.fields) {
+            switch (f.field) {
+              case "name":
+                if (after && !deepEqual(live.name, after.name)) recordFocusConflict("name");
+                else { live.name = prev.name; focusApplied = true; }
+                break;
+              case "color":
+                if (after && !deepEqual(live.color, after.color)) recordFocusConflict("color");
+                else { live.color = prev.color; focusApplied = true; }
+                break;
+              case "note":
+                if (after && !deepEqual(live.note, after.note)) recordFocusConflict("note");
+                else { live.note = prev.note; focusApplied = true; }
+                break;
+              case "restrictionMode":
+                if (after && !deepEqual(live.restrictionMode, after.restrictionMode)) recordFocusConflict("restrictionMode");
+                else { live.restrictionMode = prev.restrictionMode; focusApplied = true; }
+                break;
+              case "allowCreate":
+                if (after && !deepEqual(live.allowCreate, after.allowCreate)) recordFocusConflict("allowCreate");
+                else { live.allowCreate = prev.allowCreate; focusApplied = true; }
+                break;
+              case "exclusiveWriteLock":
+                if (after && !deepEqual(live.exclusiveWriteLock, after.exclusiveWriteLock)) recordFocusConflict("exclusiveWriteLock");
+                else { live.exclusiveWriteLock = prev.exclusiveWriteLock; focusApplied = true; }
+                break;
+              case "assignedAgent":
+                if (after && !deepEqual(live.assignedAgent ?? null, after.assignedAgent ?? null)) recordFocusConflict("assignedAgent");
+                else { live.assignedAgent = prev.assignedAgent ?? null; focusApplied = true; }
+                break;
+              case "nodeIds":
+                if (after && !deepEqual(live.nodeIds, after.nodeIds)) recordFocusConflict("nodeIds");
+                else { live.nodeIds = prev.nodeIds.filter((id) => validNodeIds.has(id)); focusApplied = true; }
+                break;
+              case "groupIds":
+                if (after && !deepEqual(live.groupIds, after.groupIds)) recordFocusConflict("groupIds");
+                else { live.groupIds = prev.groupIds.filter((id) => validGroupIds.has(id)); focusApplied = true; }
+                break;
+              default:
+                break;
+            }
+          }
+          if (focusApplied) {
+            live.updatedAt = now;
+          }
         }
       }
     }
@@ -1324,10 +1720,15 @@ export function buildSurgicalRevertDocument(
 
   const currentAssets = collectAssetFilenamesFromDoc(currentDoc);
   const nextAssets = collectAssetFilenamesFromDoc(nextDoc);
-  const label =
+  let label =
     options?.entityId && selectedChanges[0]
       ? `Undid v${targetDetail.version} on ${selectedChanges[0].entityKind} "${selectedChanges[0].entityTitle}"`
       : `Undid change v${targetDetail.version} (${targetDetail.summary})`;
+  if (skippedConflicts.length > 0) {
+    const fieldList = skippedConflicts.map((c) => `${c.entityTitle}.${c.field}`).slice(0, 3).join(", ");
+    const extra = skippedConflicts.length > 3 ? ` (+${skippedConflicts.length - 3} more)` : "";
+    label += ` — preserved ${skippedConflicts.length} newer edit${skippedConflicts.length === 1 ? "" : "s"} (${fieldList}${extra})`;
+  }
 
   return {
     nextDoc,
@@ -1335,6 +1736,7 @@ export function buildSurgicalRevertDocument(
     assetsToRestore: Array.from(nextAssets).filter((f) => !currentAssets.has(f)),
     assetsToArchive: Array.from(currentAssets).filter((f) => !nextAssets.has(f)),
     summary: label,
+    skippedConflicts,
   };
 }
 
@@ -1440,12 +1842,16 @@ export class HistoryManager {
     forceRecord?: boolean;
     revertedFromVersion?: number;
     revertScope?: "full" | "surgical";
+    minVersion?: number;
   }): CanvasVersionSummary | null {
     const changes = computeDocumentChanges(params.beforeDoc, params.afterDoc);
     if (changes.length === 0 && !params.forceRecord && !params.checkpointLabel) {
       return null;
     }
 
+    if (params.minVersion !== undefined && this.index.nextVersion < params.minVersion) {
+      this.index.nextVersion = params.minVersion;
+    }
     const version = this.index.nextVersion++;
     const timestamp = params.afterDoc.updatedAt || new Date().toISOString();
     const docBuilt = buildChangeDocumentation(params.action, changes, params.summary);

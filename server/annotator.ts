@@ -222,12 +222,36 @@ async function renderWithResvgWasm(params: {
   const srcW = extractRect ? extractRect.width : origW;
   const srcH = extractRect ? extractRect.height : origH;
 
+  // Rasterize SVG inputs to PNG first so resvg-wasm can safely crop & composite pins
+  // and always returns safe image/png bytes even when sharp is unavailable.
+  let rasterSourceBuffer = params.rawBuffer;
+  let effectiveOrigW = origW;
+  let effectiveOrigH = origH;
+  if (params.mimeType === "image/svg+xml") {
+    const svgRenderer = new resvgMod.Resvg(params.rawBuffer, {
+      fitTo: { mode: "width", value: Math.max(1, origW) },
+      font: { loadSystemFonts: false },
+    });
+    try {
+      const renderedSvg = svgRenderer.render();
+      try {
+        rasterSourceBuffer = Buffer.from(renderedSvg.asPng());
+        effectiveOrigW = renderedSvg.width || origW;
+        effectiveOrigH = renderedSvg.height || origH;
+      } finally {
+        renderedSvg.free();
+      }
+    } finally {
+      svgRenderer.free();
+    }
+  }
+
   const scaleX = targetW / srcW;
   const scaleY = targetH / srcH;
   const imgX = -srcX * scaleX;
   const imgY = -srcY * scaleY;
-  const imgW = origW * scaleX;
-  const imgH = origH * scaleY;
+  const imgW = effectiveOrigW * scaleX;
+  const imgH = effectiveOrigH * scaleY;
 
   const pinsMarkup = includePins && nodeThreads.length > 0
     ? buildPinsSvgElements(targetW, targetH, nodeThreads, true)
@@ -247,7 +271,7 @@ async function renderWithResvgWasm(params: {
     font: { loadSystemFonts: false },
   });
   try {
-    resvg.resolveImage(href, new Uint8Array(params.rawBuffer));
+    resvg.resolveImage(href, new Uint8Array(rasterSourceBuffer));
     const rendered = resvg.render();
     try {
       const pngBytes = rendered.asPng();

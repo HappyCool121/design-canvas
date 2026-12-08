@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { nanoid } from "nanoid";
-import { isValidImageBuffer, probeImageDimensions } from "./image-meta.js";
+import { detectImageFormat, isValidImageBuffer, probeImageDimensions, type SupportedImageFormat } from "./image-meta.js";
 import {
   VIEWPORT_PRESET_SIZES,
   type AgentActivityEvent,
@@ -51,6 +51,7 @@ import {
   remapPinForCropChange,
 } from "../shared/crop.js";
 import {
+  ALLOWED_VIDEO_EXTENSIONS,
   VIDEO_EXT_TO_MIME,
   extractVideoPoster,
   formatVideoTimestamp,
@@ -63,6 +64,7 @@ import {
   buildFullRevertDocument,
   buildSurgicalRevertDocument,
   computeDocumentChanges,
+  type RevertSkippedConflict,
 } from "./history.js";
 import {
   HUMAN_ACTOR,
@@ -88,14 +90,13 @@ import {
   type RevertTargetCheck,
 } from "./sandbox.js";
 
-const MIME_TO_EXT: Record<string, string> = {
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/jpg": ".jpg",
-  "image/webp": ".webp",
-  "image/gif": ".gif",
-  "image/svg+xml": ".svg",
-  "image/avif": ".avif",
+const FORMAT_TO_IMAGE_META: Record<SupportedImageFormat, { mimeType: string; ext: string }> = {
+  png: { mimeType: "image/png", ext: ".png" },
+  jpeg: { mimeType: "image/jpeg", ext: ".jpg" },
+  webp: { mimeType: "image/webp", ext: ".webp" },
+  gif: { mimeType: "image/gif", ext: ".gif" },
+  svg: { mimeType: "image/svg+xml", ext: ".svg" },
+  avif: { mimeType: "image/avif", ext: ".avif" },
 };
 
 const EXT_TO_MIME: Record<string, string> = {
@@ -107,6 +108,17 @@ const EXT_TO_MIME: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".avif": "image/avif",
 };
+
+function createHttpError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
+function isPathInsideDir(realDir: string, realTarget: string): boolean {
+  const rel = path.relative(realDir, realTarget);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
 
 const FOCUS_COLOR_CYCLE: FocusColor[] = ["amber", "indigo", "emerald", "rose", "violet", "sky"];
 
@@ -284,6 +296,15 @@ export class CanvasStore {
   private readonly defaultName: string;
   private readonly events = new EventEmitter();
   private doc: CanvasDocument;
+  private disposed = false;
+
+  public dispose(): void {
+    this.disposed = true;
+  }
+
+  public isDisposed(): boolean {
+    return this.disposed;
+  }
 
   constructor(dataDir?: string, options?: { boardId?: string; defaultName?: string }) {
     this.boardId = options?.boardId?.trim() || "default";
@@ -321,6 +342,8 @@ export class CanvasStore {
   /**
    * Synchronizes an externally loaded or edited CanvasDocument (e.g. from an Orca .canvas.json
    * custom editor session or disk edit) into this live store without creating noisy no-op versions.
+   * Never regresses `currentVersion`, and records an external-sync history entry whenever
+   * incoming content actually differs from the live document.
    */
   public hydrateDocument(incoming: Partial<CanvasDocument>, options?: { recordHistory?: boolean }): CanvasDocument {
     const normalized = normalizeCanvasDocument(incoming, this.boardId, this.defaultName);
@@ -329,22 +352,23 @@ export class CanvasStore {
     if (changes.length === 0) {
       return this.getCanvas();
     }
+    const floorVersion = Math.max(this.doc.currentVersion, normalized.currentVersion || 1);
     this.doc = normalized;
-    if (options?.recordHistory) {
-      return this.commit(beforeDoc, {
-        action: "node:updated",
-        actor: HUMAN_ACTOR,
-        summary: `Synced external edit to "${normalized.name}"`,
-      }).doc;
+    this.doc.currentVersion = floorVersion;
+    if (options?.recordHistory === false) {
+      this.doc.updatedAt = normalized.updatedAt || new Date().toISOString();
+      syncLegacyFocusProjection(this.doc);
+      this.saveToDisk(this.doc);
+      const snapshot = structuredClone(this.doc);
+      this.events.emit("change", snapshot);
+      return snapshot;
     }
-    // Preserve incoming updatedAt during hydration so attaching an existing .canvas.json
-    // does not churn timestamps or mark clean editor tabs dirty.
-    this.doc.updatedAt = normalized.updatedAt || new Date().toISOString();
-    syncLegacyFocusProjection(this.doc);
-    this.saveToDisk(this.doc);
-    const snapshot = structuredClone(this.doc);
-    this.events.emit("change", snapshot);
-    return snapshot;
+    return this.commit(beforeDoc, {
+      action: "node:updated",
+      actor: HUMAN_ACTOR,
+      summary: `Synced external edit to "${normalized.name}"`,
+      minVersion: floorVersion + 1,
+    }).doc;
   }
 
   private assertExpectedVersion(expectedVersion?: number): void {
@@ -383,6 +407,7 @@ export class CanvasStore {
       forceRecord?: boolean;
       revertedFromVersion?: number;
       revertScope?: "full" | "surgical";
+      minVersion?: number;
     },
   ): { doc: CanvasDocument; version: CanvasVersionSummary | null } {
     syncLegacyFocusProjection(this.doc);
@@ -400,6 +425,7 @@ export class CanvasStore {
       forceRecord: meta.forceRecord,
       revertedFromVersion: meta.revertedFromVersion,
       revertScope: meta.revertScope,
+      minVersion: meta.minVersion,
     });
 
     if (recorded) {
@@ -466,6 +492,10 @@ export class CanvasStore {
   }
 
   public getCanvas(actor?: ActorContext): CanvasDocument {
+    return filterDocumentForActor(this.doc, actor);
+  }
+
+  public getScopedCanvas(actor?: ActorContext): CanvasDocument {
     return filterDocumentForActor(this.doc, actor);
   }
 
@@ -577,15 +607,86 @@ export class CanvasStore {
     return found ? structuredClone(found) : undefined;
   }
 
+  private lstatExists(targetPath: string): boolean {
+    try {
+      fs.lstatSync(targetPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public resolveContainedAssetPath(fileName: string): string {
+    const safeName = path.basename(fileName);
+    const candidate = path.join(this.assetsDir, safeName);
+    const resolvedDir = path.resolve(this.assetsDir);
+    const resolvedCandidate = path.resolve(candidate);
+    if (!isPathInsideDir(resolvedDir, resolvedCandidate)) {
+      throw createHttpError(`Asset path escapes board assets directory: ${safeName}`, 403);
+    }
+    const existsOnDisk = fs.existsSync(candidate) || this.lstatExists(candidate);
+    if (!existsOnDisk) {
+      return resolvedCandidate;
+    }
+    const realAssetsDir = fs.realpathSync(this.assetsDir);
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(candidate);
+    } catch {
+      throw createHttpError(`Asset symlink could not be resolved safely: ${safeName}`, 403);
+    }
+    if (!isPathInsideDir(realAssetsDir, realTarget)) {
+      throw createHttpError(`Asset symlink escapes board assets directory: ${safeName}`, 403);
+    }
+    return realTarget;
+  }
+
   public getAssetDiskPath(node: ImageNode | VideoNode): string {
     const fileName = path.basename(node.assetUrl);
-    return path.join(this.assetsDir, fileName);
+    return this.resolveContainedAssetPath(fileName);
   }
 
   public getPosterDiskPath(node: VideoNode): string | null {
     if (!node.posterUrl) return null;
     const fileName = path.basename(node.posterUrl);
-    return path.join(this.assetsDir, fileName);
+    return this.resolveContainedAssetPath(fileName);
+  }
+
+  private resolveValidatedImportFile(filePath: string, kindLabel: string): { realPath: string; stat: fs.Stats } {
+    const rawResolved = path.resolve(filePath);
+    if (!fs.existsSync(rawResolved)) {
+      throw createHttpError(`${kindLabel} file not found: ${rawResolved}`, 404);
+    }
+    const lstat = fs.lstatSync(rawResolved);
+    if (!lstat.isFile() && !lstat.isSymbolicLink()) {
+      throw createHttpError(`${kindLabel} path is not a regular file: ${rawResolved}`, 400);
+    }
+    let realPath: string;
+    try {
+      realPath = fs.realpathSync(rawResolved);
+    } catch {
+      throw createHttpError(`${kindLabel} path cannot be resolved: ${rawResolved}`, 400);
+    }
+    const stat = fs.statSync(realPath);
+    if (!stat.isFile()) {
+      throw createHttpError(`${kindLabel} path is not a regular file: ${realPath}`, 400);
+    }
+    const importRoot = process.env.CANVAS_IMPORT_ROOT?.trim();
+    if (importRoot) {
+      let realRoot: string;
+      try {
+        realRoot = fs.realpathSync(path.resolve(importRoot));
+      } catch {
+        throw createHttpError(`Configured CANVAS_IMPORT_ROOT does not exist: ${importRoot}`, 403);
+      }
+      if (!isPathInsideDir(realRoot, realPath)) {
+        throw createHttpError(
+          `${kindLabel} path "${realPath}" is outside allowed CANVAS_IMPORT_ROOT`,
+          403,
+        );
+      }
+    }
+    return { realPath, stat };
   }
 
   private cleanupNodeAssets(node: CanvasNode): void {
@@ -714,6 +815,9 @@ export class CanvasStore {
     },
     actor?: ActorContext,
   ): Promise<ImageNode> {
+    if (this.disposed) {
+      throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
+    }
     const effectiveActor: ActorContext =
       actor ?? {
         role: params.createdBy ?? "human",
@@ -725,9 +829,14 @@ export class CanvasStore {
       groupId: params.groupId,
     });
 
-    const origExt = path.extname(params.filename).toLowerCase();
-    const mimeType = params.mimeType || EXT_TO_MIME[origExt] || "image/png";
-    const ext = MIME_TO_EXT[mimeType] || (origExt || ".png");
+    const detectedFormat = detectImageFormat(params.buffer);
+    if (!detectedFormat || !isValidImageBuffer(params.buffer)) {
+      throw createHttpError(
+        `Uploaded image "${params.filename}" does not contain a valid supported image header (supported: png, jpg, webp, gif, avif, svg).`,
+        400,
+      );
+    }
+    const { mimeType, ext } = FORMAT_TO_IMAGE_META[detectedFormat];
     const assetId = nanoid(12);
     const storedFileName = `${assetId}${ext}`;
     const fullPath = path.join(this.assetsDir, storedFileName);
@@ -795,28 +904,22 @@ export class CanvasStore {
     },
     actor?: ActorContext,
   ): Promise<ImageNode> {
-    const resolved = path.resolve(params.filePath);
-    if (!fs.existsSync(resolved)) {
-      throw new Error(`Image file not found: ${resolved}`);
-    }
-    const stat = fs.statSync(resolved);
-    if (!stat.isFile()) {
-      throw new Error(`Image path is not a regular file: ${resolved}`);
-    }
+    const { realPath, stat } = this.resolveValidatedImportFile(params.filePath, "Image");
     if (stat.size > 50 * 1024 * 1024) {
-      throw new Error(`Image file exceeds maximum allowed size of 50 MiB`);
+      throw createHttpError(`Image file exceeds maximum allowed size of 50 MiB`, 400);
     }
-    const filename = path.basename(resolved);
+    const filename = path.basename(realPath);
     const ext = path.extname(filename).toLowerCase();
     const mimeType = EXT_TO_MIME[ext];
     if (!mimeType) {
-      throw new Error(
+      throw createHttpError(
         `Unsupported image file extension "${ext || "(none)"}". Allowed: ${Object.keys(EXT_TO_MIME).join(", ")}`,
+        400,
       );
     }
-    const buffer = fs.readFileSync(resolved);
+    const buffer = fs.readFileSync(realPath);
     if (!isValidImageBuffer(buffer)) {
-      throw new Error(`File "${filename}" does not contain a valid image header`);
+      throw createHttpError(`File "${filename}" does not contain a valid image header`, 400);
     }
     return this.addImageNodeFromBuffer(
       {
@@ -859,6 +962,9 @@ export class CanvasStore {
     },
     actor?: ActorContext,
   ): Promise<VideoNode> {
+    if (this.disposed) {
+      throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
+    }
     const effectiveActor: ActorContext =
       actor ?? {
         role: params.createdBy ?? "human",
@@ -870,7 +976,25 @@ export class CanvasStore {
       groupId: params.groupId,
     });
 
-    const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename);
+    const stat = fs.statSync(params.sourceFilePath);
+    const headerBuf = Buffer.alloc(Math.min(stat.size, 64));
+    const fd = fs.openSync(params.sourceFilePath, "r");
+    try {
+      fs.readSync(fd, headerBuf, 0, headerBuf.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (!hasValidVideoSignature(headerBuf)) {
+      throw createHttpError(
+        `Uploaded video "${params.filename}" does not contain a valid supported video container header`,
+        400,
+      );
+    }
+
+    const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename, headerBuf);
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
+      throw createHttpError(`Unsupported video extension "${ext}"`, 400);
+    }
     const assetId = nanoid(12);
     const storedFileName = `${assetId}${ext}`;
     const fullPath = path.join(this.assetsDir, storedFileName);
@@ -925,6 +1049,9 @@ export class CanvasStore {
     },
     actor?: ActorContext,
   ): Promise<VideoNode> {
+    if (this.disposed) {
+      throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
+    }
     const effectiveActor: ActorContext =
       actor ?? {
         role: params.createdBy ?? "human",
@@ -936,7 +1063,17 @@ export class CanvasStore {
       groupId: params.groupId,
     });
 
-    const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename);
+    if (!hasValidVideoSignature(params.buffer)) {
+      throw createHttpError(
+        `Uploaded video "${params.filename}" does not contain a valid supported video container header`,
+        400,
+      );
+    }
+
+    const { mimeType, ext } = resolveVideoMimeAndExt(params.mimeType, params.filename, params.buffer);
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
+      throw createHttpError(`Unsupported video extension "${ext}"`, 400);
+    }
     const assetId = nanoid(12);
     const storedFileName = `${assetId}${ext}`;
     const fullPath = path.join(this.assetsDir, storedFileName);
@@ -992,61 +1129,95 @@ export class CanvasStore {
       createdByName?: string;
     },
     actor: ActorContext,
-    autoAddToSessionId: string | null,
+    _initialAutoAddToSessionId: string | null,
   ): Promise<VideoNode> {
-    const probed = await probeVideoMetadata(params.fullPath);
-    const naturalWidth = probed.width ?? params.naturalWidth ?? 1280;
-    const naturalHeight = probed.height ?? params.naturalHeight ?? 720;
-    const duration = probed.duration ?? params.duration ?? 0;
-
     const posterFileName = `${params.assetId}-poster.png`;
     const posterPath = path.join(this.assetsDir, posterFileName);
-    const hasPoster = await extractVideoPoster(
-      params.fullPath,
-      posterPath,
-      duration > 1 ? Math.min(1, duration * 0.15) : 0,
-    );
-
-    const fitted = fitInitialCanvasSize(naturalWidth, naturalHeight);
-    const width = params.width ?? fitted.width;
-    const height = params.height ?? fitted.height;
-    const suggested = this.suggestPlacement(width);
-    const now = new Date().toISOString();
-    const baseName = path.basename(params.filename, path.extname(params.filename)) || "Video";
-    const createdBy = params.createdBy ?? actor.role;
-
-    const beforeDoc = structuredClone(this.doc);
-    const node: VideoNode = {
-      id: nanoid(10),
-      type: "video",
-      title: params.title?.trim() || baseName,
-      description: params.description ?? "",
-      x: params.x ?? suggested.x,
-      y: params.y ?? suggested.y,
-      width,
-      height,
-      zIndex: this.nextZIndex(),
-      ...(params.groupId ? { groupId: params.groupId } : {}),
-      createdBy,
-      createdByName: params.createdByName || actor.agentName || defaultAuthorName(createdBy),
-      createdAt: now,
-      updatedAt: now,
-      assetId: params.assetId,
-      assetUrl: `/assets/${params.storedFileName}`,
-      filename: params.filename,
-      mimeType: params.mimeType,
-      naturalWidth,
-      naturalHeight,
-      duration,
-      posterUrl: hasPoster ? `/assets/${posterFileName}` : null,
-      loop: params.loop ?? true,
-      muted: params.muted ?? true,
+    const cleanupWrittenMedia = () => {
+      for (const filePath of [params.fullPath, posterPath]) {
+        if (filePath && fs.existsSync(filePath)) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            // Best-effort temp media cleanup
+          }
+        }
+      }
     };
 
-    this.doc.nodes.push(node);
-    this.autoJoinFocusSession(autoAddToSessionId, { nodeId: node.id });
-    this.commit(beforeDoc, { action: "node:created", actor });
-    return structuredClone(node);
+    try {
+      const probed = await probeVideoMetadata(params.fullPath);
+      const naturalWidth = probed.width ?? params.naturalWidth ?? 1280;
+      const naturalHeight = probed.height ?? params.naturalHeight ?? 720;
+      const duration = probed.duration ?? params.duration ?? 0;
+
+      const hasPoster = await extractVideoPoster(
+        params.fullPath,
+        posterPath,
+        duration > 1 ? Math.min(1, duration * 0.15) : 0,
+      );
+
+      // Revalidate liveness, target group existence, and live focus/lock authorization
+      // immediately before mutating the document or committing history.
+      if (this.disposed) {
+        throw createHttpError(
+          `Canvas store "${this.boardId}" was disposed before video import could commit.`,
+          409,
+        );
+      }
+
+      const liveGroupId =
+        params.groupId && this.doc.groups.some((g) => g.id === params.groupId) ? params.groupId : null;
+
+      const { autoAddToSessionId: liveAutoAddToSessionId } = assertCanCreate(this.doc, actor, {
+        kind: "node",
+        groupId: liveGroupId,
+      });
+
+      const fitted = fitInitialCanvasSize(naturalWidth, naturalHeight);
+      const width = params.width ?? fitted.width;
+      const height = params.height ?? fitted.height;
+      const suggested = this.suggestPlacement(width);
+      const now = new Date().toISOString();
+      const baseName = path.basename(params.filename, path.extname(params.filename)) || "Video";
+      const createdBy = params.createdBy ?? actor.role;
+
+      const beforeDoc = structuredClone(this.doc);
+      const node: VideoNode = {
+        id: nanoid(10),
+        type: "video",
+        title: params.title?.trim() || baseName,
+        description: params.description ?? "",
+        x: params.x ?? suggested.x,
+        y: params.y ?? suggested.y,
+        width,
+        height,
+        zIndex: this.nextZIndex(),
+        ...(liveGroupId ? { groupId: liveGroupId } : {}),
+        createdBy,
+        createdByName: params.createdByName || actor.agentName || defaultAuthorName(createdBy),
+        createdAt: now,
+        updatedAt: now,
+        assetId: params.assetId,
+        assetUrl: `/assets/${params.storedFileName}`,
+        filename: params.filename,
+        mimeType: params.mimeType,
+        naturalWidth,
+        naturalHeight,
+        duration,
+        posterUrl: hasPoster ? `/assets/${posterFileName}` : null,
+        loop: params.loop ?? true,
+        muted: params.muted ?? true,
+      };
+
+      this.doc.nodes.push(node);
+      this.autoJoinFocusSession(liveAutoAddToSessionId, { nodeId: node.id });
+      this.commit(beforeDoc, { action: "node:created", actor });
+      return structuredClone(node);
+    } catch (err) {
+      cleanupWrittenMedia();
+      throw err;
+    }
   }
 
   public async addVideoNodeFromPath(
@@ -1066,37 +1237,31 @@ export class CanvasStore {
     },
     actor?: ActorContext,
   ): Promise<VideoNode> {
-    const resolved = path.resolve(params.filePath);
-    if (!fs.existsSync(resolved)) {
-      throw new Error(`Video file not found: ${resolved}`);
-    }
-    const stat = fs.statSync(resolved);
-    if (!stat.isFile()) {
-      throw new Error(`Video path is not a regular file: ${resolved}`);
-    }
+    const { realPath, stat } = this.resolveValidatedImportFile(params.filePath, "Video");
     if (stat.size > 250 * 1024 * 1024) {
-      throw new Error(`Video file exceeds maximum allowed size of 250 MiB`);
+      throw createHttpError(`Video file exceeds maximum allowed size of 250 MiB`, 400);
     }
-    const filename = path.basename(resolved);
+    const filename = path.basename(realPath);
     const ext = path.extname(filename).toLowerCase();
-    if (!(ext in VIDEO_EXT_TO_MIME)) {
-      throw new Error(
-        `Unsupported video file extension "${ext || "(none)"}". Allowed: ${Object.keys(VIDEO_EXT_TO_MIME).join(", ")}`,
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext) || !(ext in VIDEO_EXT_TO_MIME)) {
+      throw createHttpError(
+        `Unsupported video file extension "${ext || "(none)"}". Allowed: ${Array.from(ALLOWED_VIDEO_EXTENSIONS).join(", ")}`,
+        400,
       );
     }
     const headerBuf = Buffer.alloc(Math.min(stat.size, 64));
-    const fd = fs.openSync(resolved, "r");
+    const fd = fs.openSync(realPath, "r");
     try {
       fs.readSync(fd, headerBuf, 0, headerBuf.length, 0);
     } finally {
       fs.closeSync(fd);
     }
     if (!hasValidVideoSignature(headerBuf)) {
-      throw new Error(`File "${filename}" does not contain a valid video container header`);
+      throw createHttpError(`File "${filename}" does not contain a valid video container header`, 400);
     }
     return this.addVideoNodeFromFile(
       {
-        sourceFilePath: resolved,
+        sourceFilePath: realPath,
         filename,
         title: params.title,
         description: params.description,
@@ -1323,7 +1488,7 @@ export class CanvasStore {
     return html.replace(/(["'(])\/assets\/([a-zA-Z0-9._-]+)(["')])/g, (full, open, fileName, close) => {
       try {
         const safeName = path.basename(fileName);
-        const diskPath = path.join(this.assetsDir, safeName);
+        const diskPath = this.resolveContainedAssetPath(safeName);
         if (!fs.existsSync(diskPath)) return full;
         const stat = fs.statSync(diskPath);
         if (!stat.isFile() || stat.size > MAX_INLINE_BYTES) return full;
@@ -1965,10 +2130,40 @@ export class CanvasStore {
         agentName: params.authorName,
         isHardBound: false,
       };
-    const { autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+    const { session, autoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
       kind: "thread",
       anchor: params.anchor,
     });
+
+    let resolvedFocusSessionId: string | null = null;
+    if (params.anchor.kind === "canvas-point") {
+      if (params.focusSessionId && effectiveActor.role === "agent") {
+        const requestedSession = findFocusSession(this.doc, params.focusSessionId);
+        const requestedId = requestedSession?.id ?? params.focusSessionId.trim();
+        if (effectiveActor.boundFocusSession || session) {
+          if (!session || requestedId !== session.id) {
+            throw new SandboxError(
+              `Create denied: cannot assign canvas-point comment to focus session "${params.focusSessionId}" outside authorized focus session "${session?.name ?? effectiveActor.boundFocusSession}".`,
+              403,
+              "SANDBOX_WRITE_DENIED",
+              session,
+            );
+          }
+          resolvedFocusSessionId = session.id;
+        } else if (requestedSession?.exclusiveWriteLock) {
+          throw new SandboxError(
+            `Create denied: focus session "${requestedSession.name}" holds an exclusive write-lock.`,
+            409,
+            "EXCLUSIVE_LOCK_CONFLICT",
+            requestedSession,
+          );
+        } else {
+          resolvedFocusSessionId = requestedId;
+        }
+      } else {
+        resolvedFocusSessionId = params.focusSessionId ?? autoAddToSessionId ?? null;
+      }
+    }
 
     const beforeDoc = structuredClone(this.doc);
     const now = new Date().toISOString();
@@ -1987,8 +2182,8 @@ export class CanvasStore {
       anchor: params.anchor,
       status: "open",
       messages: [message],
-      ...(params.anchor.kind === "canvas-point" && (params.focusSessionId || autoAddToSessionId)
-        ? { focusSessionId: params.focusSessionId ?? autoAddToSessionId }
+      ...(params.anchor.kind === "canvas-point" && resolvedFocusSessionId
+        ? { focusSessionId: resolvedFocusSessionId }
         : {}),
       createdAt: now,
       updatedAt: now,
@@ -2241,6 +2436,8 @@ export class CanvasStore {
     document: CanvasDocument;
     version: CanvasVersionSummary;
     affectedWebPreviewIds: string[];
+    skippedConflicts: RevertSkippedConflict[];
+    conflicts: RevertSkippedConflict[];
   } {
     const targetDetail = this.history.getVersion(targetVersion, { includeSnapshot: true });
     if (!targetDetail) {
@@ -2332,6 +2529,8 @@ export class CanvasStore {
       document: this.getCanvas(actor),
       version: version!,
       affectedWebPreviewIds: built.affectedWebPreviewIds,
+      skippedConflicts: built.skippedConflicts,
+      conflicts: built.skippedConflicts,
     };
   }
 

@@ -5,13 +5,16 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+export const ALLOWED_VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".avi"]);
+
 export const VIDEO_MIME_TO_EXT: Record<string, string> = {
   "video/mp4": ".mp4",
   "video/webm": ".webm",
   "video/quicktime": ".mov",
   "video/x-m4v": ".m4v",
   "video/ogg": ".ogv",
-  "video/x-matroska": ".mkv",
+  "video/x-msvideo": ".avi",
+  "video/avi": ".avi",
 };
 
 export const VIDEO_EXT_TO_MIME: Record<string, string> = {
@@ -20,35 +23,45 @@ export const VIDEO_EXT_TO_MIME: Record<string, string> = {
   ".mov": "video/quicktime",
   ".m4v": "video/mp4",
   ".ogv": "video/ogg",
-  ".ogg": "video/ogg",
-  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
 };
 
-export function hasValidVideoSignature(buffer: Buffer): boolean {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
+export function detectVideoContainer(buffer: Buffer): { mimeType: string; ext: string } | null {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
   // ISO BMFF (MP4 / MOV / M4V): box type at bytes 4..8
   const boxType = buffer.subarray(4, 8).toString("ascii");
   if (boxType === "ftyp" || boxType === "moov" || boxType === "mdat" || boxType === "wide" || boxType === "free") {
-    return true;
+    const brand = boxType === "ftyp" ? buffer.subarray(8, 12).toString("ascii").trim() : "";
+    if (brand === "qt") {
+      return { mimeType: "video/quicktime", ext: ".mov" };
+    }
+    if (brand === "M4V") {
+      return { mimeType: "video/x-m4v", ext: ".m4v" };
+    }
+    return { mimeType: "video/mp4", ext: ".mp4" };
   }
-  // EBML (WebM / MKV): 0x1A 0x45 0xDF 0xA3
+  // EBML (WebM): 0x1A 0x45 0xDF 0xA3
   if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
-    return true;
+    return { mimeType: "video/webm", ext: ".webm" };
   }
-  // Ogg container (OGV / OGG)
+  // Ogg container (OGV)
   if (buffer.subarray(0, 4).toString("ascii") === "OggS") {
-    return true;
+    return { mimeType: "video/ogg", ext: ".ogv" };
   }
-  // AVI / RIFF fallback
+  // AVI / RIFF
   if (buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "AVI ") {
-    return true;
+    return { mimeType: "video/x-msvideo", ext: ".avi" };
   }
-  return false;
+  return null;
+}
+
+export function hasValidVideoSignature(buffer: Buffer): boolean {
+  return detectVideoContainer(buffer) !== null;
 }
 
 export function isVideoMimeOrExt(mimeType?: string, filename?: string): boolean {
   const normalizedMime = (mimeType || "").toLowerCase().split(";")[0].trim();
-  if (normalizedMime.startsWith("video/")) return true;
+  if (normalizedMime in VIDEO_MIME_TO_EXT || normalizedMime.startsWith("video/")) return true;
   if (filename) {
     const ext = path.extname(filename).toLowerCase();
     if (ext in VIDEO_EXT_TO_MIME) return true;
@@ -59,16 +72,35 @@ export function isVideoMimeOrExt(mimeType?: string, filename?: string): boolean 
 export function resolveVideoMimeAndExt(
   mimeType?: string,
   filename?: string,
+  headerBuffer?: Buffer,
 ): { mimeType: string; ext: string } {
   const origExt = filename ? path.extname(filename).toLowerCase() : "";
   const normalizedMime = (mimeType || "").toLowerCase().split(";")[0].trim();
-  const resolvedMime =
-    (normalizedMime.startsWith("video/") ? normalizedMime : undefined) ||
-    VIDEO_EXT_TO_MIME[origExt] ||
-    "video/mp4";
-  const resolvedExt =
-    VIDEO_MIME_TO_EXT[resolvedMime] ||
-    (origExt && origExt in VIDEO_EXT_TO_MIME ? origExt : ".mp4");
+  const detected = headerBuffer ? detectVideoContainer(headerBuffer) : null;
+
+  // Prefer validated container signature; allow caller MIME/ext only within the strict allowlist
+  const mimeMappedExt = VIDEO_MIME_TO_EXT[normalizedMime];
+  const origAllowedExt = origExt && ALLOWED_VIDEO_EXTENSIONS.has(origExt) ? origExt : undefined;
+
+  let resolvedExt: string;
+  if (detected) {
+    // Allow compatible ISO BMFF variants (.mp4/.mov/.m4v) when header is ISO BMFF
+    const isoVariants = new Set([".mp4", ".mov", ".m4v"]);
+    if (isoVariants.has(detected.ext) && mimeMappedExt && isoVariants.has(mimeMappedExt)) {
+      resolvedExt = mimeMappedExt;
+    } else if (isoVariants.has(detected.ext) && origAllowedExt && isoVariants.has(origAllowedExt)) {
+      resolvedExt = origAllowedExt;
+    } else {
+      resolvedExt = detected.ext;
+    }
+  } else {
+    resolvedExt = mimeMappedExt || origAllowedExt || ".mp4";
+  }
+
+  if (!ALLOWED_VIDEO_EXTENSIONS.has(resolvedExt)) {
+    resolvedExt = ".mp4";
+  }
+  const resolvedMime = VIDEO_EXT_TO_MIME[resolvedExt] || detected?.mimeType || "video/mp4";
   return { mimeType: resolvedMime, ext: resolvedExt };
 }
 

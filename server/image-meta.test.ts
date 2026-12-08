@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import sharp from "sharp";
-import { probeImageDimensions, sniffImageMimeType } from "./image-meta.js";
+import { detectImageFormat, isValidImageBuffer, probeImageDimensions, sniffImageMimeType } from "./image-meta.js";
 import { renderAnnotatedBuffer } from "./annotator.js";
 import type { CommentThread } from "../shared/types.js";
 
@@ -78,6 +78,47 @@ describe("probeImageDimensions (zero-dependency image header parser)", () => {
       expect(res.width).toBe(200);
       expect(res.height).toBe(300);
       expect(probeImageDimensions(res.buffer)).toEqual({ width: 200, height: 300, format: "png" });
+    } finally {
+      if (prev === undefined) delete process.env.CANVAS_DISABLE_SHARP;
+      else process.env.CANVAS_DISABLE_SHARP = prev;
+    }
+  });
+
+  it("P1-03: rejects HTML polyglots containing <svg>, validates standalone SVGs, and rasterizes SVGs to PNG via resvg-wasm", async () => {
+    const htmlPolyglot = Buffer.from(
+      '<!doctype html><html><body><script>alert(1)</script><svg width="100" height="100"></svg></body></html>',
+    );
+    expect(isValidImageBuffer(htmlPolyglot)).toBe(false);
+    expect(detectImageFormat(htmlPolyglot)).toBeNull();
+
+    const plainJs = Buffer.from('console.log("not an image");');
+    expect(isValidImageBuffer(plainJs)).toBe(false);
+
+    const validSvgNoDims = Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg"><circle cx="20" cy="20" r="15" fill="indigo"/></svg>',
+    );
+    expect(isValidImageBuffer(validSvgNoDims)).toBe(true);
+    expect(detectImageFormat(validSvgNoDims)).toBe("svg");
+    expect(sniffImageMimeType(validSvgNoDims)).toBe("image/svg+xml");
+
+    const validSvgWithScript = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><script>alert(1)</script><rect width="120" height="80" fill="#4f46e5"/></svg>',
+    );
+    const prev = process.env.CANVAS_DISABLE_SHARP;
+    process.env.CANVAS_DISABLE_SHARP = "1";
+    try {
+      const res = await renderAnnotatedBuffer({
+        rawBuffer: validSvgWithScript,
+        nodeId: "svg1",
+        fallbackWidth: 120,
+        fallbackHeight: 80,
+        fallbackMimeType: "image/svg+xml",
+        threads: [],
+        includePins: false,
+      });
+      expect(res.mimeType).toBe("image/png");
+      expect(res.engine).toBe("resvg-wasm");
+      expect(probeImageDimensions(res.buffer)?.format).toBe("png");
     } finally {
       if (prev === undefined) delete process.env.CANVAS_DISABLE_SHARP;
       else process.env.CANVAS_DISABLE_SHARP = prev;

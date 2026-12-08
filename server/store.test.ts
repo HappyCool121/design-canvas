@@ -29,7 +29,14 @@ function createTinyMp4Buffer(dir: string): { buffer: Buffer; hasFfmpeg: boolean 
     );
     return { buffer: fs.readFileSync(outPath), hasFfmpeg: true };
   } catch {
-    return { buffer: Buffer.from("fake-mp4-bytes"), hasFfmpeg: false };
+    // Minimal valid ISO BMFF ftyp header so magic-byte video validation passes without ffmpeg
+    return {
+      buffer: Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+        0x00, 0x00, 0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
+      ]),
+      hasFfmpeg: false,
+    };
   }
 }
 
@@ -507,6 +514,253 @@ describe("CanvasStore", () => {
     if (restoredThread?.anchor.kind === "node-point") {
       expect(restoredThread.anchor.nx).toBeCloseTo(0.5, 3);
       expect(restoredThread.anchor.ny).toBeCloseTo(0.5, 3);
+    }
+  });
+
+  it("P1-03: rejects spoofed image/video bytes and strips dangerous extensions like .html and .js", async () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+
+    // Spoofed HTML bytes pretending to be PNG -> rejected
+    await expect(
+      store.addImageNodeFromBuffer({
+        buffer: Buffer.from("<!doctype html><html><body><script>alert(1)</script></body></html>"),
+        filename: "spoofed.png",
+        mimeType: "image/png",
+      }),
+    ).rejects.toThrow(/valid supported image header/i);
+
+    // Spoofed JS bytes -> rejected
+    await expect(
+      store.addImageNodeFromBuffer({
+        buffer: Buffer.from("export default function pwn() { alert(1); }"),
+        filename: "payload.js",
+        mimeType: "application/javascript",
+      }),
+    ).rejects.toThrow(/valid supported image header/i);
+
+    // Valid PNG bytes uploaded with .html / .js filename -> stored strictly as .png!
+    const validPng = await sharp({
+      create: { width: 64, height: 64, channels: 4, background: { r: 79, g: 70, b: 229, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const imgFromHtmlName = await store.addImageNodeFromBuffer({
+      buffer: validPng,
+      filename: "malicious.html",
+      mimeType: "text/html",
+    });
+    expect(imgFromHtmlName.assetUrl).toMatch(/^\/assets\/[a-zA-Z0-9_-]+\.png$/);
+    expect(imgFromHtmlName.mimeType).toBe("image/png");
+
+    const imgFromJsName = await store.addImageNodeFromBuffer({
+      buffer: validPng,
+      filename: "bundle.mjs",
+      mimeType: "application/octet-stream",
+    });
+    expect(imgFromJsName.assetUrl).toMatch(/^\/assets\/[a-zA-Z0-9_-]+\.png$/);
+    expect(imgFromJsName.mimeType).toBe("image/png");
+
+    // Spoofed video bytes -> rejected
+    await expect(
+      store.addVideoNodeFromBuffer({
+        buffer: Buffer.from("<html><script>alert(1)</script></html>"),
+        filename: "fake.mp4",
+        mimeType: "video/mp4",
+      }),
+    ).rejects.toThrow(/valid supported video container/i);
+
+    // Valid MP4 header with .html filename -> stored strictly as .mp4!
+    const validMp4Header = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+      0x00, 0x00, 0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
+    ]);
+    const vid = await store.addVideoNodeFromBuffer({
+      buffer: validMp4Header,
+      filename: "xss.html",
+      mimeType: "text/html",
+    });
+    expect(vid.assetUrl).toMatch(/^\/assets\/[a-zA-Z0-9_-]+\.mp4$/);
+    expect(vid.mimeType).toBe("video/mp4");
+  });
+
+  it("P1-07: hydrateDocument never regresses currentVersion and records external sync history", () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+    const n1 = store.addNoteNode({ title: "Card 1", content: "v1" });
+    store.updateNode(n1.id, { content: "v2" });
+    store.updateNode(n1.id, { content: "v3" });
+    store.updateNode(n1.id, { content: "v4" });
+
+    const beforeVer = store.getCanvas().currentVersion;
+    expect(beforeVer).toBeGreaterThanOrEqual(5);
+
+    // Hydrate an external document claiming currentVersion=1 with a modified node
+    const externalDoc = store.getCanvas();
+    externalDoc.currentVersion = 1;
+    externalDoc.nodes = [
+      {
+        ...externalDoc.nodes[0],
+        title: "Externally Edited Title",
+      },
+    ];
+
+    const hydrated = store.hydrateDocument(externalDoc);
+    expect(hydrated.currentVersion).toBe(beforeVer + 1);
+    expect(hydrated.nodes[0].title).toBe("Externally Edited Title");
+
+    const hist = store.listHistory();
+    expect(hist.entries[0].version).toBe(beforeVer + 1);
+    expect(hist.entries[0].summary).toContain("Synced external edit");
+
+    // Re-hydrating identical content is a no-op (no version bump)
+    const afterNoOp = store.hydrateDocument({ ...hydrated, currentVersion: 1 });
+    expect(afterNoOp.currentVersion).toBe(beforeVer + 1);
+  });
+
+  it("P1-08: surgical undo preserves later collaborator edits on conflicting fields and separates HTML/CSS", () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+    const agent = { role: "agent" as const, agentName: "claude-agent", isHardBound: false };
+
+    const note = store.addNoteNode({ title: "Initial Title", description: "Initial Desc", content: "body" });
+
+    // Human edits both title and description
+    store.updateNode(note.id, { title: "Human Title", description: "Human Desc" });
+    const humanEditVer = store.getCanvas().currentVersion;
+
+    // Agent later overwrites ONLY title
+    store.updateNode(note.id, { title: "Agent Title" }, agent);
+
+    // Surgical undo of humanEditVer must NOT clobber Agent's newer title,
+    // while cleanly reverting the non-conflicting description field!
+    const revertRes = store.revertVersion(humanEditVer, { mode: "surgical", restoreMode: "undo-change" });
+    const liveNote = store.getNode(note.id);
+    expect(liveNote?.title).toBe("Agent Title");
+    expect(liveNote?.description).toBe("Initial Desc");
+    expect(revertRes.skippedConflicts).toHaveLength(1);
+    expect(revertRes.skippedConflicts[0]).toMatchObject({
+      entityKind: "node",
+      entityId: note.id,
+      field: "title",
+    });
+    expect(revertRes.version.summary).toContain("preserved 1 newer edit");
+
+    // Independent HTML vs CSS surgical undo on web-preview
+    const preview = store.addWebPreviewNode({
+      title: "Hero",
+      source: { kind: "html", html: "<h1>Original HTML</h1>", css: "h1 { color: black; }" },
+    });
+
+    // Human edits ONLY CSS
+    store.updateNode(preview.id, {
+      source: { kind: "html", html: "<h1>Original HTML</h1>", css: "h1 { color: indigo; }" },
+    });
+    const cssEditVer = store.getCanvas().currentVersion;
+
+    // Agent edits ONLY HTML afterward
+    store.updateNode(
+      preview.id,
+      {
+        source: { kind: "html", html: "<h1>Agent New HTML</h1>", css: "h1 { color: indigo; }" },
+      },
+      agent,
+    );
+    const htmlEditVer = store.getCanvas().currentVersion;
+
+    // Undoing CSS-only edit reverts CSS back to black while PRESERVING Agent's newer HTML!
+    const cssUndo = store.revertVersion(cssEditVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(cssUndo.skippedConflicts).toHaveLength(0);
+    const afterCssUndo = store.getNode(preview.id);
+    expect(afterCssUndo?.type).toBe("web-preview");
+    if (afterCssUndo?.type === "web-preview" && afterCssUndo.source.kind === "html") {
+      expect(afterCssUndo.source.css).toBe("h1 { color: black; }");
+      expect(afterCssUndo.source.html).toBe("<h1>Agent New HTML</h1>");
+    }
+
+    // Undoing HTML-only edit reverts HTML back to Original HTML while PRESERVING reverted CSS!
+    const htmlUndo = store.revertVersion(htmlEditVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(htmlUndo.skippedConflicts).toHaveLength(0);
+    const afterHtmlUndo = store.getNode(preview.id);
+    if (afterHtmlUndo?.type === "web-preview" && afterHtmlUndo.source.kind === "html") {
+      expect(afterHtmlUndo.source.html).toBe("<h1>Original HTML</h1>");
+      expect(afterHtmlUndo.source.css).toBe("h1 { color: black; }");
+    }
+  });
+
+  it("P2-15: async video import clears deleted groupId before commit and cleans up media if store is disposed", async () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+    const { buffer } = createTinyMp4Buffer(dir);
+
+    const group = store.addGroup({ title: "Temp Group" });
+    // Start async video import targeting group, then immediately delete the group before ffmpeg resolves
+    const importPromise = store.addVideoNodeFromBuffer({
+      buffer,
+      filename: "clip.mp4",
+      mimeType: "video/mp4",
+      groupId: group.id,
+    });
+    store.deleteGroup(group.id);
+
+    const video = await importPromise;
+    expect(video.groupId ?? null).toBeNull();
+
+    // Start another async video import and dispose the store before commit
+    const beforeFiles = new Set(fs.readdirSync(store.assetsDir));
+    const disposedImport = store.addVideoNodeFromBuffer({
+      buffer,
+      filename: "clip-disposed.mp4",
+      mimeType: "video/mp4",
+    });
+    store.dispose();
+    await expect(disposedImport).rejects.toThrow(/disposed/i);
+    // Written temp video/poster files must be cleaned up on rejection
+    const afterFiles = new Set(fs.readdirSync(store.assetsDir));
+    expect(Array.from(afterFiles)).toEqual(Array.from(beforeFiles));
+  });
+
+  it("P2-16: blocks asset symlink escapes and enforces CANVAS_IMPORT_ROOT containment", async () => {
+    const dir = makeTempDir();
+    const outsideDir = makeTempDir();
+    const store = new CanvasStore(dir);
+
+    const validPng = await sharp({
+      create: { width: 32, height: 32, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    // Symlink inside assetsDir pointing outside -> getAssetDiskPath must reject
+    const secretFile = path.join(outsideDir, "secret.png");
+    fs.writeFileSync(secretFile, validPng);
+    const symlinkInAssets = path.join(store.assetsDir, "escape.png");
+    fs.symlinkSync(secretFile, symlinkInAssets);
+    expect(() => store.resolveContainedAssetPath("escape.png")).toThrow(/escapes board assets directory/i);
+
+    // CANVAS_IMPORT_ROOT blocks files & symlinks outside the allowed root
+    const allowedRoot = makeTempDir();
+    const insidePng = path.join(allowedRoot, "ok.png");
+    fs.writeFileSync(insidePng, validPng);
+    const escapingLink = path.join(allowedRoot, "link-out.png");
+    fs.symlinkSync(secretFile, escapingLink);
+
+    const prevRoot = process.env.CANVAS_IMPORT_ROOT;
+    process.env.CANVAS_IMPORT_ROOT = allowedRoot;
+    try {
+      const okNode = await store.addImageNodeFromPath({ filePath: insidePng });
+      expect(okNode.type).toBe("image");
+
+      await expect(store.addImageNodeFromPath({ filePath: secretFile })).rejects.toThrow(
+        /outside allowed CANVAS_IMPORT_ROOT/i,
+      );
+      await expect(store.addImageNodeFromPath({ filePath: escapingLink })).rejects.toThrow(
+        /outside allowed CANVAS_IMPORT_ROOT/i,
+      );
+    } finally {
+      if (prevRoot === undefined) delete process.env.CANVAS_IMPORT_ROOT;
+      else process.env.CANVAS_IMPORT_ROOT = prevRoot;
     }
   });
 });

@@ -62,7 +62,7 @@ export interface CanvasAppInstance {
   close: () => Promise<void>;
 }
 
-function isLoopbackHost(hostHeader: string | undefined): boolean {
+export function isLoopbackHost(hostHeader: string | undefined): boolean {
   if (!hostHeader) return true;
   const trimmed = hostHeader.trim().toLowerCase();
   // Strip IPv6 brackets and optional port
@@ -111,11 +111,23 @@ export function createCanvasApp(options?: {
     return `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`;
   };
 
-  const resolveRequestBoard = (req: express.Request) => {
+  const extractExplicitBoardRef = (req: express.Request): string | undefined => {
     const qBoard = typeof req.query.board === "string" ? req.query.board.trim() : "";
     const hBoard = req.header("x-canvas-board")?.trim() || "";
+    return qBoard || hBoard || undefined;
+  };
+
+  const resolveRequestBoard = (req: express.Request) => {
+    const explicitRef = extractExplicitBoardRef(req);
+    if (explicitRef) {
+      return boardManager.findBoard(explicitRef);
+    }
     const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
-    return boardManager.resolveBoard(qBoard || hBoard || envBoard || undefined);
+    if (envBoard) {
+      const envMatch = boardManager.findBoard(envBoard);
+      if (envMatch) return envMatch;
+    }
+    return boardManager.resolveBoard();
   };
 
   // Defense-in-depth: block DNS rebinding & cross-origin browser attacks from external websites
@@ -145,40 +157,103 @@ export function createCanvasApp(options?: {
   );
   app.use(express.json({ limit: "10mb" }));
 
-  // Serve uploaded assets for the requested or active board (with fallback across registered boards).
+  const SAFE_MEDIA_ASSET_EXTS = new Set([
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".avif",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".m4v",
+    ".ogv",
+    ".avi",
+  ]);
+
+  // Serve uploaded assets for the requested or active board (with fallback across registered boards
+  // ONLY when no explicit board selector was provided).
   // Falls through via next() when not an uploaded board asset so express.static can serve Vite's
   // built frontend bundles under /assets/*.js and /assets/*.css.
   app.get("/assets/:filename", (req, res, next) => {
     const safeFile = path.basename(req.params.filename);
     const sendSafeAsset = (diskPath: string) => {
+      const ext = path.extname(diskPath).toLowerCase();
       res.setHeader("X-Content-Type-Options", "nosniff");
-      if (path.extname(diskPath).toLowerCase() === ".svg") {
-        res.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+      if (ext === ".svg") {
+        res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+      } else if (!SAFE_MEDIA_ASSET_EXTS.has(ext)) {
+        res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+        const safeDispositionName = path.basename(diskPath).replace(/["\r\n\\]/g, "_");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeDispositionName}"`);
       }
       res.sendFile(diskPath);
     };
-    const primary = resolveRequestBoard(req);
-    const primaryPath = path.join(primary.store.assetsDir, safeFile);
-    if (fs.existsSync(primaryPath)) {
-      sendSafeAsset(primaryPath);
+
+    const tryServeFromStore = (targetStore: CanvasStore): "served" | "missing" | "forbidden" => {
+      try {
+        const diskPath = targetStore.resolveContainedAssetPath(safeFile);
+        if (!fs.existsSync(diskPath)) return "missing";
+        const stat = fs.statSync(diskPath);
+        if (!stat.isFile()) return "missing";
+        sendSafeAsset(diskPath);
+        return "served";
+      } catch {
+        return "forbidden";
+      }
+    };
+
+    const explicitBoardRef = extractExplicitBoardRef(req);
+    if (explicitBoardRef) {
+      const explicitBoard = boardManager.findBoard(explicitBoardRef);
+      if (!explicitBoard) {
+        res.status(404).send("Board not found");
+        return;
+      }
+      const outcome = tryServeFromStore(explicitBoard.store);
+      if (outcome === "served") return;
+      if (outcome === "forbidden") {
+        res.status(403).send("Forbidden asset path");
+        return;
+      }
+      // Explicit board selector was provided: do NOT fall back to searching other boards
+      res.status(404).send("Asset not found");
       return;
     }
-    // Check other boards if the URL omitted ?board=
+
+    const primary = resolveRequestBoard(req);
+    if (primary) {
+      const outcome = tryServeFromStore(primary.store);
+      if (outcome === "served") return;
+      if (outcome === "forbidden") {
+        res.status(403).send("Forbidden asset path");
+        return;
+      }
+    }
+    // Check other boards only when the URL omitted ?board= / X-Canvas-Board
     for (const summary of boardManager.listBoards()) {
-      if (summary.id === primary.id) continue;
-      const candidate = boardManager.getOrLoadBoard(summary.id);
-      const candidatePath = path.join(candidate.store.assetsDir, safeFile);
-      if (fs.existsSync(candidatePath)) {
-        sendSafeAsset(candidatePath);
+      if (primary && summary.id === primary.id) continue;
+      const candidate = boardManager.findBoard(summary.id);
+      if (!candidate) continue;
+      const outcome = tryServeFromStore(candidate.store);
+      if (outcome === "served") return;
+      if (outcome === "forbidden") {
+        res.status(403).send("Forbidden asset path");
         return;
       }
     }
     next();
   });
 
-  // Serve inline HTML website prototypes (framed without allow-same-origin so prototype scripts cannot touch parent DOM or bridge tokens)
+  // Serve inline HTML website prototypes inside an opaque sandboxed origin (no allow-same-origin)
+  // so neither embedded iframes nor top-level navigation can read `/` bridge tokens or call same-origin APIs.
   app.get("/previews/:id", (req, res) => {
     const managed = resolveRequestBoard(req);
+    if (!managed) {
+      res.status(404).send("Board not found");
+      return;
+    }
     const node = managed.store.getNode(req.params.id);
     if (!node || node.type !== "web-preview" || node.source.kind !== "html") {
       res.status(404).send("Preview not found");
@@ -187,9 +262,10 @@ export function createCanvasApp(options?: {
     const html = managed.store.renderPreviewHtmlDocument(node);
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader(
       "Content-Security-Policy",
-      "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*",
+      "sandbox allow-scripts; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*",
     );
     res.send(html);
   });
@@ -305,6 +381,10 @@ export function createCanvasApp(options?: {
     app.post("/api/orca/selection", requireOrcaAuth, (req, res) => {
       try {
         const managed = resolveRequestBoard(req);
+        if (!managed) {
+          res.status(404).json({ error: "Board not found" });
+          return;
+        }
         const body = (req.body ?? {}) as Partial<CanvasSelectionState>;
         const selection: CanvasSelectionState = {
           boardId: typeof body.boardId === "string" && body.boardId.trim() ? body.boardId : managed.id,
@@ -346,7 +426,7 @@ export function createCanvasApp(options?: {
   }
 
   // REST API
-  app.use("/api", createApiRouter(boardManager, { getBaseUrl }));
+  app.use("/api", createApiRouter(boardManager, { getBaseUrl, bridgeToken }));
 
   // MCP Streamable HTTP endpoint (stateless per request; supports optional scoped focus/agent/board binding)
   const handleMcpPost: express.RequestHandler = async (req, res) => {
@@ -359,11 +439,22 @@ export function createCanvasApp(options?: {
     const headerAgent = req.header("x-canvas-agent") ?? undefined;
     const agentName = (queryAgent || headerAgent)?.trim() || undefined;
 
-    const qBoard = typeof req.query.board === "string" ? req.query.board.trim() : "";
-    const hBoard = req.header("x-canvas-board")?.trim() || "";
-    const isBoardHardBound = Boolean(qBoard || hBoard);
+    const explicitBoardRef = extractExplicitBoardRef(req);
+    const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
+    const isBoardHardBound = Boolean(explicitBoardRef || (envBoard && boardManager.findBoard(envBoard)));
 
     const managed = resolveRequestBoard(req);
+    if (!managed) {
+      res.status(404).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32004,
+          message: `Board not found: ${explicitBoardRef}`,
+        },
+        id: req.body?.id ?? null,
+      });
+      return;
+    }
     const actor: ActorContext = {
       role: "agent",
       agentName,

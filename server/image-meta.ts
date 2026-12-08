@@ -98,9 +98,36 @@ function parseWebp(buf: Buffer): ImageDimensions | null {
   return null;
 }
 
+function isSvgDocumentHead(head: string): boolean {
+  let cursor = head.replace(/^\uFEFF/, "").trimStart();
+  // Strip leading XML declarations, comments, and <!DOCTYPE svg ...> prologs only
+  while (cursor.length > 0) {
+    if (cursor.startsWith("<?xml")) {
+      const end = cursor.indexOf("?>");
+      if (end === -1) return false;
+      cursor = cursor.slice(end + 2).trimStart();
+      continue;
+    }
+    if (cursor.startsWith("<!--")) {
+      const end = cursor.indexOf("-->");
+      if (end === -1) return false;
+      cursor = cursor.slice(end + 3).trimStart();
+      continue;
+    }
+    if (/^<!DOCTYPE\s+svg\b/i.test(cursor)) {
+      const end = cursor.indexOf(">");
+      if (end === -1) return false;
+      cursor = cursor.slice(end + 1).trimStart();
+      continue;
+    }
+    break;
+  }
+  return /^<svg(?:\s|>|\/)/i.test(cursor);
+}
+
 function parseSvg(buf: Buffer): ImageDimensions | null {
   const head = buf.subarray(0, Math.min(buf.length, 4096)).toString("utf-8").trimStart();
-  if (!head.startsWith("<") || !/<svg[\s>]/i.test(head)) return null;
+  if (!isSvgDocumentHead(head)) return null;
   const svgTagMatch = head.match(/<svg\b[^>]*>/i);
   if (!svgTagMatch) return null;
   const tag = svgTagMatch[0];
@@ -157,25 +184,32 @@ export function probeImageDimensions(buffer: Buffer): ImageDimensions | null {
   );
 }
 
-export function isValidImageBuffer(buffer: Buffer): boolean {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
-  if (probeImageDimensions(buffer)) return true;
+export type SupportedImageFormat = Exclude<ImageDimensions["format"], "unknown">;
+
+export function detectImageFormat(buffer: Buffer): SupportedImageFormat | null {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return null;
+  const probed = probeImageDimensions(buffer);
+  if (probed && probed.format !== "unknown") return probed.format;
   // Accept valid SVGs even when width/height/viewBox attributes are omitted
   const head = buffer.subarray(0, Math.min(buffer.length, 4096)).toString("utf-8").trimStart();
-  if (head.startsWith("<") && /<svg[\s>]/i.test(head)) return true;
+  if (isSvgDocumentHead(head)) return "svg";
   // Accept valid AVIF ISOBMFF containers even if ispe box appears later in the file
   if (buffer.length >= 16 && buffer.subarray(4, 8).toString("ascii") === "ftyp") {
     const brandSlice = buffer.subarray(8, Math.min(buffer.length, 32)).toString("ascii");
     if (brandSlice.includes("avif") || brandSlice.includes("avis") || brandSlice.includes("mif1")) {
-      return true;
+      return "avif";
     }
   }
-  return false;
+  return null;
+}
+
+export function isValidImageBuffer(buffer: Buffer): boolean {
+  return detectImageFormat(buffer) !== null;
 }
 
 export function sniffImageMimeType(buffer: Buffer, fallback = "image/png"): string {
-  const probed = probeImageDimensions(buffer);
-  switch (probed?.format) {
+  const format = detectImageFormat(buffer);
+  switch (format) {
     case "png":
       return "image/png";
     case "jpeg":

@@ -41,24 +41,51 @@ function parseOptionalNumber(value: unknown): number | undefined {
   return Number.isFinite(num) ? num : undefined;
 }
 
-function extractActor(req: Request, bodyHint?: { role?: "human" | "agent"; agentName?: string }): ActorContext {
+function createRouteError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
+function extractActor(
+  req: Request,
+  bodyHint?: { role?: "human" | "agent"; agentName?: string },
+  bridgeToken?: string | null,
+): ActorContext {
   const actorHeader = req.header("x-canvas-actor")?.trim().toLowerCase();
   const focusHeader = req.header("x-canvas-focus")?.trim() || undefined;
+  const focusQuery = typeof req.query.focus === "string" ? req.query.focus.trim() || undefined : undefined;
+  const boundFocusSession = focusHeader || focusQuery;
   const softFocusHeader = req.header("x-canvas-focus-requested")?.trim() || undefined;
   const agentHeader = req.header("x-canvas-agent")?.trim() || undefined;
+  const agentQuery = typeof req.query.agent === "string" ? req.query.agent.trim() || undefined : undefined;
+  const agentNameHint = agentHeader || agentQuery;
 
-  const isAgent =
+  const hasValidBridgeToken = Boolean(
+    bridgeToken &&
+      (req.header("x-orca-bridge-token") === bridgeToken ||
+        (typeof req.query.token === "string" && req.query.token === bridgeToken)),
+  );
+
+  // Whenever focus or agent headers/query params are supplied, ALWAYS force role="agent"
+  // so callers cannot combine focus/agent metadata with role="human" to bypass write locks.
+  const forcedAgent =
+    Boolean(boundFocusSession) ||
+    Boolean(agentNameHint) ||
     actorHeader === "agent" ||
-    Boolean(focusHeader) ||
-    Boolean(agentHeader) ||
     bodyHint?.role === "agent";
+
+  // When an Orca bridge token is active, requests without a valid bridge token cannot claim
+  // privileged human-override status over bare REST; standalone mode (no bridge token) preserves
+  // unauthenticated human web UI access.
+  const isAgent = forcedAgent || (Boolean(bridgeToken) && !hasValidBridgeToken);
 
   return {
     role: isAgent ? "agent" : "human",
-    agentName: agentHeader || bodyHint?.agentName || (isAgent ? "Design Agent" : "You"),
-    boundFocusSession: focusHeader,
+    agentName: agentNameHint || bodyHint?.agentName || (isAgent ? "Design Agent" : "You"),
+    boundFocusSession,
     requestedFocusSession: softFocusHeader,
-    isHardBound: Boolean(focusHeader),
+    isHardBound: Boolean(boundFocusSession),
   };
 }
 
@@ -68,6 +95,17 @@ function handleRouteError(res: Response, err: unknown, fallbackStatus = 400): vo
       error: err.message,
       code: err.code,
       ...(err.conflictSession ? { conflictSession: err.conflictSession } : {}),
+    });
+    return;
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    "statusCode" in err &&
+    typeof (err as { statusCode: unknown }).statusCode === "number"
+  ) {
+    res.status((err as { statusCode: number }).statusCode).json({
+      error: err instanceof Error ? err.message : "Request failed",
     });
     return;
   }
@@ -88,10 +126,13 @@ function extractBoardRef(req: Request): string | undefined {
 
 export function createApiRouter(
   source: CanvasStore | BoardManager,
-  options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache },
+  options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache; bridgeToken?: string | null },
 ): Router {
   const router = express.Router();
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
+  const bridgeToken = options?.bridgeToken ?? null;
+  const resolveActor = (req: Request, bodyHint?: { role?: "human" | "agent"; agentName?: string }): ActorContext =>
+    extractActor(req, bodyHint, bridgeToken);
   const fallbackStore = isBoardManager(source) ? null : source;
   const fallbackSnapshotCache = fallbackStore
     ? options?.snapshotCache ?? new SnapshotCache(fallbackStore.dataDir)
@@ -99,7 +140,16 @@ export function createApiRouter(
 
   const resolveBoard = (req: Request): { store: CanvasStore; snapshotCache: SnapshotCache; boardId: string } => {
     if (isBoardManager(source)) {
-      const managed = source.resolveBoard(extractBoardRef(req));
+      const explicitRef = extractBoardRef(req);
+      if (explicitRef) {
+        const found = source.findBoard(explicitRef);
+        if (!found) {
+          throw createRouteError(`Board not found: ${explicitRef}`, 404);
+        }
+        return { store: found.store, snapshotCache: found.snapshotCache, boardId: found.id };
+      }
+      const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
+      const managed = (envBoard ? source.findBoard(envBoard) : null) ?? source.resolveBoard();
       return { store: managed.store, snapshotCache: managed.snapshotCache, boardId: managed.id };
     }
     return {
@@ -110,8 +160,12 @@ export function createApiRouter(
   };
 
   router.get("/health", (req, res) => {
-    const { store, boardId } = resolveBoard(req);
-    res.json({ ok: true, boardId, dataDir: store.dataDir });
+    try {
+      const { store, boardId } = resolveBoard(req);
+      res.json({ ok: true, boardId, dataDir: store.dataDir });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   // ==================== Multi-Board Management ====================
@@ -143,8 +197,8 @@ export function createApiRouter(
   });
 
   router.post("/boards", (req, res) => {
-    if (!isBoardManager(source)) {
-      res.status(400).json({ error: "Multi-board creation is only enabled in multi-board/Orca mode." });
+    if (!isBoardManager(source) || source.isSingleStoreMode()) {
+      res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
       return;
     }
     try {
@@ -162,12 +216,17 @@ export function createApiRouter(
   });
 
   router.post("/boards/:id/activate", (req, res) => {
-    if (!isBoardManager(source)) {
-      res.json({ activeBoardId: fallbackStore!.getCanvas().id });
+    if (!isBoardManager(source) || source.isSingleStoreMode()) {
+      res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
       return;
     }
     try {
-      const managed = source.setActiveBoard(req.params.id);
+      const existing = source.findBoard(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: `Board not found: ${req.params.id}` });
+        return;
+      }
+      const managed = source.setActiveBoard(existing.id);
       res.json({ activeBoardId: managed.id, document: managed.store.getCanvas() });
     } catch (err) {
       handleRouteError(res, err);
@@ -175,8 +234,8 @@ export function createApiRouter(
   });
 
   router.delete("/boards/:id", (req, res) => {
-    if (!isBoardManager(source)) {
-      res.status(400).json({ error: "Cannot delete the sole board in standalone mode." });
+    if (!isBoardManager(source) || source.isSingleStoreMode()) {
+      res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
       return;
     }
     try {
@@ -195,7 +254,7 @@ export function createApiRouter(
   router.get("/canvas", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       res.json(store.getCanvas(actor));
     } catch (err) {
       handleRouteError(res, err);
@@ -210,7 +269,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const updated = store.renameCanvas(parsed.data.name, actor);
       res.json(updated);
     } catch (err) {
@@ -230,7 +289,7 @@ export function createApiRouter(
 
       const isVideo = isVideoMimeOrExt(req.file.mimetype, req.file.originalname);
       const createdBy = (req.body?.createdBy === "agent" ? "agent" : "human") as "agent" | "human";
-      const actor = extractActor(req, { role: createdBy });
+      const actor = resolveActor(req, { role: createdBy });
       const commonParams = {
         filename: req.file.originalname || (isVideo ? "uploaded-video.mp4" : "pasted-image.png"),
         mimeType: req.file.mimetype,
@@ -290,7 +349,7 @@ export function createApiRouter(
           res.status(400).json({ error: parsed.error.flatten() });
           return;
         }
-        const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+        const actor = resolveActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
         const node = await store.addImageNodeFromPath(parsed.data, actor);
         if (actor.role === "agent") {
           store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added image "${node.title}"`, {
@@ -308,7 +367,7 @@ export function createApiRouter(
           res.status(400).json({ error: parsed.error.flatten() });
           return;
         }
-        const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+        const actor = resolveActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
         const node = await store.addVideoNodeFromPath(parsed.data, actor);
         if (actor.role === "agent") {
           store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added video "${node.title}"`, {
@@ -326,7 +385,7 @@ export function createApiRouter(
           res.status(400).json({ error: parsed.error.flatten() });
           return;
         }
-        const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+        const actor = resolveActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
         const node = store.addWebPreviewNode(parsed.data, actor);
         if (actor.role === "agent") {
           store.emitAgentActivity(
@@ -344,7 +403,7 @@ export function createApiRouter(
         res.status(400).json({ error: parsed.error.flatten() });
         return;
       }
-      const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+      const actor = resolveActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
       const node = store.addNoteNode(parsed.data, actor);
       if (actor.role === "agent") {
         store.emitAgentActivity("node:added", `${actor.agentName || "Agent"} added note "${node.title}"`, {
@@ -366,7 +425,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const updated = store.batchMoveNodes(parsed.data.moves, actor);
       res.json({ nodes: updated });
     } catch (err) {
@@ -382,7 +441,7 @@ export function createApiRouter(
     }
     try {
       const { store, snapshotCache } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const updated = store.updateNode(req.params.id, parsed.data, actor);
       if (!updated) {
         res.status(404).json({ error: "Node not found" });
@@ -407,7 +466,7 @@ export function createApiRouter(
   router.delete("/nodes/:id", (req, res) => {
     try {
       const { store, snapshotCache } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const ok = store.deleteNode(req.params.id, actor);
       if (!ok) {
         res.status(404).json({ error: "Node not found" });
@@ -423,7 +482,7 @@ export function createApiRouter(
   router.get("/nodes/:id/snapshot", async (req, res) => {
     try {
       const { store, snapshotCache, boardId } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const node = store.getNode(req.params.id, actor);
       if (!node || node.type !== "web-preview") {
         res.status(404).json({ error: "Web-preview node not found" });
@@ -440,6 +499,7 @@ export function createApiRouter(
         forceRefresh,
       });
       res.setHeader("Content-Type", "image/png");
+      res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("X-Snapshot-Cache", result.fromCache ? "HIT" : "MISS");
       if (!forceRefresh && req.query.rev) {
         res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
@@ -455,12 +515,22 @@ export function createApiRouter(
   router.get("/nodes/:id/annotated", async (req, res) => {
     try {
       const { store, snapshotCache, boardId } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const node = store.getNode(req.params.id, actor);
       if (!node || (node.type !== "image" && node.type !== "video" && node.type !== "web-preview")) {
         res.status(404).json({ error: "Image, video, or web-preview node not found" });
         return;
       }
+      const sendAnnotatedResponse = (result: { buffer: Buffer; mimeType: string }) => {
+        res.setHeader("Content-Type", result.mimeType);
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        if (result.mimeType !== "image/png") {
+          res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+        }
+        res.send(result.buffer);
+      };
+
       const includePins = req.query.pins !== "false";
       if (node.type === "image") {
         const result = await renderAnnotatedImage({
@@ -469,9 +539,7 @@ export function createApiRouter(
           threads: store.getThreadsForNode(node.id, actor),
           includePins,
         });
-        res.setHeader("Content-Type", result.mimeType);
-        res.setHeader("Cache-Control", "no-store");
-        res.send(result.buffer);
+        sendAnnotatedResponse(result);
         return;
       }
 
@@ -502,9 +570,7 @@ export function createApiRouter(
           threads: store.getThreadsForNode(node.id, actor),
           includePins,
         });
-        res.setHeader("Content-Type", result.mimeType);
-        res.setHeader("Cache-Control", "no-store");
-        res.send(result.buffer);
+        sendAnnotatedResponse(result);
         return;
       }
 
@@ -527,9 +593,7 @@ export function createApiRouter(
         threads: store.getThreadsForNode(node.id, actor),
         includePins,
       });
-      res.setHeader("Content-Type", result.mimeType);
-      res.setHeader("Cache-Control", "no-store");
-      res.send(result.buffer);
+      sendAnnotatedResponse(result);
     } catch (err) {
       handleRouteError(res, err, 500);
     }
@@ -543,7 +607,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
+      const actor = resolveActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
       const group = store.addGroup(parsed.data, actor);
       if (actor.role === "agent") {
         store.emitAgentActivity("group:added", `${actor.agentName || "Agent"} added group "${group.title}"`, {
@@ -565,7 +629,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const updated = store.updateGroup(req.params.id, parsed.data, actor);
       if (!updated) {
         res.status(404).json({ error: "Group not found" });
@@ -580,7 +644,7 @@ export function createApiRouter(
   router.delete("/groups/:id", (req, res) => {
     try {
       const { store, snapshotCache } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const deleteMembers = req.query.deleteMembers === "true" || req.query.deleteMembers === "1";
       const memberIds = deleteMembers ? store.getNodesInGroup(req.params.id, actor).map((n) => n.id) : [];
       const ok = store.deleteGroup(req.params.id, { deleteMembers }, actor);
@@ -602,7 +666,7 @@ export function createApiRouter(
   router.get("/focus-sessions", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       res.json(store.listFocusSessions(actor));
     } catch (err) {
       handleRouteError(res, err);
@@ -617,7 +681,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const created = store.createFocusSession(parsed.data, actor);
       res.status(201).json(created);
     } catch (err) {
@@ -628,7 +692,7 @@ export function createApiRouter(
   router.get("/focus-sessions/:ref", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const session = store.getFocusSession(req.params.ref, actor);
       if (!session) {
         res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
@@ -648,7 +712,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const updated = store.updateFocusSession(req.params.ref, parsed.data, actor);
       if (!updated) {
         res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
@@ -668,7 +732,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const updated = store.toggleFocusSessionItems(req.params.ref, parsed.data, actor);
       if (!updated) {
         res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
@@ -683,7 +747,7 @@ export function createApiRouter(
   router.delete("/focus-sessions/:ref", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const ok = store.deleteFocusSession(req.params.ref, actor);
       if (!ok) {
         res.status(404).json({ error: `Focus session not found: ${req.params.ref}` });
@@ -699,7 +763,7 @@ export function createApiRouter(
   router.get("/focus", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const sessionRef = typeof req.query.session === "string" ? req.query.session : undefined;
       if (sessionRef) {
         const s = store.getFocusSession(sessionRef, actor);
@@ -724,7 +788,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const focus = store.setFocus(parsed.data, actor);
       res.json(focus);
     } catch (err) {
@@ -740,7 +804,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const focus = store.toggleFocus(parsed.data, actor);
       res.json(focus);
     } catch (err) {
@@ -751,7 +815,7 @@ export function createApiRouter(
   router.delete("/focus", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const sessionRef = typeof req.query.session === "string" ? req.query.session : undefined;
       const focus = store.clearFocus(sessionRef, actor);
       res.json(focus);
@@ -770,7 +834,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
+      const actor = resolveActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
       const thread = store.createThread(parsed.data, actor);
       if (actor.role === "agent") {
         store.emitAgentActivity(
@@ -797,7 +861,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
+      const actor = resolveActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
       const updated = store.replyToThread(req.params.id, parsed.data, actor);
       if (!updated) {
         res.status(404).json({ error: "Thread not found" });
@@ -828,7 +892,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const updated = store.updateThread(req.params.id, parsed.data, actor);
       if (!updated) {
         res.status(404).json({ error: "Thread not found" });
@@ -843,7 +907,7 @@ export function createApiRouter(
   router.delete("/threads/:id", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const ok = store.deleteThread(req.params.id, actor);
       if (!ok) {
         res.status(404).json({ error: "Thread not found" });
@@ -860,7 +924,7 @@ export function createApiRouter(
   router.get("/history", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const role = req.query.role === "human" || req.query.role === "agent" ? req.query.role : undefined;
       const result = store.listHistory(
         {
@@ -893,7 +957,7 @@ export function createApiRouter(
         res.status(400).json({ error: "Query parameters 'from' and 'to' version numbers are required" });
         return;
       }
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const result = store.compareVersions(from, to, actor);
       res.json(result);
     } catch (err) {
@@ -910,7 +974,7 @@ export function createApiRouter(
         return;
       }
       const includeSnapshot = req.query.includeSnapshot === "true" || req.query.includeSnapshot === "1";
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const detail = store.getVersion(version, { includeSnapshot }, actor);
       if (!detail) {
         res.status(404).json({ error: `Version v${version} not found` });
@@ -930,7 +994,7 @@ export function createApiRouter(
     }
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const checkpoint = store.createCheckpoint(parsed.data, actor);
       if (actor.role === "agent") {
         store.emitAgentActivity(
@@ -958,7 +1022,7 @@ export function createApiRouter(
     }
     try {
       const { store, snapshotCache } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const result = store.revertVersion(version, parsed.data, actor);
       for (const id of result.affectedWebPreviewIds) {
         snapshotCache.invalidateNode(id);
@@ -974,6 +1038,8 @@ export function createApiRouter(
         version: result.version,
         document: result.document,
         affectedWebPreviewIds: result.affectedWebPreviewIds,
+        skippedConflicts: result.skippedConflicts,
+        conflicts: result.conflicts,
       });
     } catch (err) {
       handleRouteError(res, err);
@@ -983,7 +1049,7 @@ export function createApiRouter(
   router.get("/export/context", (req, res) => {
     try {
       const { store } = resolveBoard(req);
-      const actor = extractActor(req);
+      const actor = resolveActor(req);
       const focusRef = typeof req.query.focus === "string" && req.query.focus.trim() ? req.query.focus : undefined;
       const document = store.getCanvas(actor);
       const markdown = store.buildAgentMarkdownContext(actor, focusRef);
