@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   Check,
   Copy,
@@ -99,20 +100,37 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
   const [newLock, setNewLock] = useState(false);
   const [newAgent, setNewAgent] = useState("");
 
+  type FocusDirtyField = "name" | "note" | "agent";
   const [nameDraft, setNameDraft] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
   const [agentDraft, setAgentDraft] = useState("");
+  const [fieldConflicts, setFieldConflicts] = useState<Partial<Record<FocusDirtyField, string>>>({});
   const sessionKey = activeSession ? `${document?.id ?? "default"}:${activeSession.id}` : null;
   const lastSessionKeyRef = useRef<string | null>(null);
-  const dirtyFieldsRef = useRef<Set<"name" | "note" | "agent">>(new Set());
-  const fieldEditGenRef = useRef<Record<"name" | "note" | "agent", number>>({
+  const dirtyFieldsRef = useRef<Set<FocusDirtyField>>(new Set());
+  const editStartVersionRef = useRef<Partial<Record<FocusDirtyField, number>>>({});
+  const fieldEditGenRef = useRef<Record<FocusDirtyField, number>>({
     name: 0,
     note: 0,
     agent: 0,
   });
-  const inFlightGenRef = useRef<Partial<Record<"name" | "note" | "agent", number>>>({});
+  const inFlightGenRef = useRef<Partial<Record<FocusDirtyField, number>>>({});
 
-  const markFieldDirty = (field: "name" | "note" | "agent") => {
+  const clearFieldConflict = (field: FocusDirtyField) => {
+    setFieldConflicts((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+  };
+
+  const markFieldDirty = (field: FocusDirtyField) => {
+    if (!dirtyFieldsRef.current.has(field) && editStartVersionRef.current[field] === undefined) {
+      if (document?.currentVersion !== undefined) {
+        editStartVersionRef.current[field] = document.currentVersion;
+      }
+    }
     dirtyFieldsRef.current.add(field);
     fieldEditGenRef.current[field] += 1;
   };
@@ -132,7 +150,9 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
     if (sessionKey !== lastSessionKeyRef.current) {
       lastSessionKeyRef.current = sessionKey;
       dirtyFieldsRef.current.clear();
+      editStartVersionRef.current = {};
       inFlightGenRef.current = {};
+      setFieldConflicts({});
       setNameDraft(activeSession?.name ?? "");
       setNoteDraft(activeSession?.note ?? "");
       setAgentDraft(activeSession?.assignedAgent ?? "");
@@ -181,85 +201,216 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
     }
   };
 
-  const commitSessionName = async () => {
+  const reloadSessionField = (field: FocusDirtyField) => {
+    dirtyFieldsRef.current.delete(field);
+    delete editStartVersionRef.current[field];
+    clearFieldConflict(field);
+    if (field === "name") {
+      setNameDraft(activeSession?.name ?? "");
+    } else if (field === "note") {
+      setNoteDraft(activeSession?.note ?? "");
+    } else if (field === "agent") {
+      setAgentDraft(activeSession?.assignedAgent ?? "");
+    }
+  };
+
+  const commitSessionName = async (options?: { forceLatest?: boolean }) => {
     if (!activeSession) return;
     const targetSessionId = activeSession.id;
     const targetSessionKey = sessionKey;
     const gen = fieldEditGenRef.current.name;
-    if (inFlightGenRef.current.name === gen) return;
+    if (!options?.forceLatest && inFlightGenRef.current.name === gen) return;
     const trimmed = nameDraft.trim();
     if (!trimmed) {
       dirtyFieldsRef.current.delete("name");
+      delete editStartVersionRef.current.name;
+      clearFieldConflict("name");
       setNameDraft(activeSession.name);
       return;
     }
     if (trimmed === activeSession.name) {
       dirtyFieldsRef.current.delete("name");
+      delete editStartVersionRef.current.name;
+      clearFieldConflict("name");
       setNameDraft(trimmed);
       return;
     }
 
+    const latestVersion =
+      useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+    const expectedVersion = options?.forceLatest
+      ? latestVersion
+      : (editStartVersionRef.current.name ?? latestVersion);
+
     inFlightGenRef.current.name = gen;
     let updated: Awaited<ReturnType<typeof updateFocusSession>> = null;
     try {
-      updated = await updateFocusSession(targetSessionId, { name: trimmed });
+      updated = await updateFocusSession(targetSessionId, {
+        name: trimmed,
+        expectedVersion,
+      });
     } finally {
       if (inFlightGenRef.current.name === gen) delete inFlightGenRef.current.name;
     }
-    if (updated && lastSessionKeyRef.current === targetSessionKey && fieldEditGenRef.current.name === gen) {
-      dirtyFieldsRef.current.delete("name");
-      setNameDraft(updated.name);
+    if (lastSessionKeyRef.current !== targetSessionKey) return;
+    if (updated) {
+      if (fieldEditGenRef.current.name === gen) {
+        dirtyFieldsRef.current.delete("name");
+        delete editStartVersionRef.current.name;
+        clearFieldConflict("name");
+        setNameDraft(updated.name);
+      } else {
+        editStartVersionRef.current.name =
+          useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+        clearFieldConflict("name");
+      }
+    } else {
+      dirtyFieldsRef.current.add("name");
+      const storeErr = useCanvasStore.getState().errorMessage;
+      setFieldConflicts((prev) => ({
+        ...prev,
+        name: storeErr || "Session changed while editing — save anyway or reload latest.",
+      }));
     }
   };
 
-  const commitSessionNote = async () => {
+  const commitSessionNote = async (options?: { forceLatest?: boolean }) => {
     if (!activeSession) return;
     const targetSessionId = activeSession.id;
     const targetSessionKey = sessionKey;
     const gen = fieldEditGenRef.current.note;
-    if (inFlightGenRef.current.note === gen) return;
+    if (!options?.forceLatest && inFlightGenRef.current.note === gen) return;
     if (noteDraft === activeSession.note) {
       dirtyFieldsRef.current.delete("note");
+      delete editStartVersionRef.current.note;
+      clearFieldConflict("note");
       return;
     }
+
+    const latestVersion =
+      useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+    const expectedVersion = options?.forceLatest
+      ? latestVersion
+      : (editStartVersionRef.current.note ?? latestVersion);
 
     inFlightGenRef.current.note = gen;
     let updated: Awaited<ReturnType<typeof updateFocusSession>> = null;
     try {
-      updated = await updateFocusSession(targetSessionId, { note: noteDraft });
+      updated = await updateFocusSession(targetSessionId, {
+        note: noteDraft,
+        expectedVersion,
+      });
     } finally {
       if (inFlightGenRef.current.note === gen) delete inFlightGenRef.current.note;
     }
-    if (updated && lastSessionKeyRef.current === targetSessionKey && fieldEditGenRef.current.note === gen) {
-      dirtyFieldsRef.current.delete("note");
-      setNoteDraft(updated.note);
+    if (lastSessionKeyRef.current !== targetSessionKey) return;
+    if (updated) {
+      if (fieldEditGenRef.current.note === gen) {
+        dirtyFieldsRef.current.delete("note");
+        delete editStartVersionRef.current.note;
+        clearFieldConflict("note");
+        setNoteDraft(updated.note);
+      } else {
+        editStartVersionRef.current.note =
+          useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+        clearFieldConflict("note");
+      }
+    } else {
+      dirtyFieldsRef.current.add("note");
+      const storeErr = useCanvasStore.getState().errorMessage;
+      setFieldConflicts((prev) => ({
+        ...prev,
+        note: storeErr || "Session changed while editing — save anyway or reload latest.",
+      }));
     }
   };
 
-  const commitAssignedAgent = async () => {
+  const commitAssignedAgent = async (options?: { forceLatest?: boolean }) => {
     if (!activeSession) return;
     const targetSessionId = activeSession.id;
     const targetSessionKey = sessionKey;
     const gen = fieldEditGenRef.current.agent;
-    if (inFlightGenRef.current.agent === gen) return;
+    if (!options?.forceLatest && inFlightGenRef.current.agent === gen) return;
     const trimmed = agentDraft.trim() || null;
     if (trimmed === (activeSession.assignedAgent ?? null)) {
       dirtyFieldsRef.current.delete("agent");
+      delete editStartVersionRef.current.agent;
+      clearFieldConflict("agent");
       setAgentDraft(trimmed ?? "");
       return;
     }
 
+    const latestVersion =
+      useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+    const expectedVersion = options?.forceLatest
+      ? latestVersion
+      : (editStartVersionRef.current.agent ?? latestVersion);
+
     inFlightGenRef.current.agent = gen;
     let updated: Awaited<ReturnType<typeof updateFocusSession>> = null;
     try {
-      updated = await updateFocusSession(targetSessionId, { assignedAgent: trimmed });
+      updated = await updateFocusSession(targetSessionId, {
+        assignedAgent: trimmed,
+        expectedVersion,
+      });
     } finally {
       if (inFlightGenRef.current.agent === gen) delete inFlightGenRef.current.agent;
     }
-    if (updated && lastSessionKeyRef.current === targetSessionKey && fieldEditGenRef.current.agent === gen) {
-      dirtyFieldsRef.current.delete("agent");
-      setAgentDraft(updated.assignedAgent ?? "");
+    if (lastSessionKeyRef.current !== targetSessionKey) return;
+    if (updated) {
+      if (fieldEditGenRef.current.agent === gen) {
+        dirtyFieldsRef.current.delete("agent");
+        delete editStartVersionRef.current.agent;
+        clearFieldConflict("agent");
+        setAgentDraft(updated.assignedAgent ?? "");
+      } else {
+        editStartVersionRef.current.agent =
+          useCanvasStore.getState().document?.currentVersion ?? document?.currentVersion;
+        clearFieldConflict("agent");
+      }
+    } else {
+      dirtyFieldsRef.current.add("agent");
+      const storeErr = useCanvasStore.getState().errorMessage;
+      setFieldConflicts((prev) => ({
+        ...prev,
+        agent: storeErr || "Session changed while editing — save anyway or reload latest.",
+      }));
     }
+  };
+
+  const renderFieldConflict = (field: FocusDirtyField, onSaveAnyway: () => void) => {
+    const message = fieldConflicts[field];
+    if (!message) return null;
+    return (
+      <div
+        role="alert"
+        data-focus-field-conflict={field}
+        className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[10px] text-amber-900"
+      >
+        <div className="flex items-start gap-1.5">
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600" />
+          <span className="min-w-0 flex-1 leading-snug">{message}</span>
+        </div>
+        <div className="mt-1.5 flex items-center justify-end gap-1.5">
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => reloadSessionField(field)}
+            className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/60 cursor-pointer"
+          >
+            Reload Latest
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onSaveAnyway}
+            className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700 cursor-pointer"
+          >
+            Save Anyway
+          </button>
+        </div>
+      </div>
+    );
   };
 
   const copyScopedMcp = async () => {
@@ -488,46 +639,52 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
               </div>
             </div>
 
-            <input
-              value={nameDraft}
-              onChange={(e) => {
-                markFieldDirty("name");
-                setNameDraft(e.target.value);
-              }}
-              onBlur={() => void commitSessionName()}
-              onKeyDown={(e) => e.key === "Enter" && void commitSessionName()}
-              placeholder="Focus session name"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
-            />
+            <div>
+              <input
+                value={nameDraft}
+                onChange={(e) => {
+                  markFieldDirty("name");
+                  setNameDraft(e.target.value);
+                }}
+                onBlur={() => void commitSessionName()}
+                onKeyDown={(e) => e.key === "Enter" && void commitSessionName()}
+                placeholder="Focus session name"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
+              />
+              {renderFieldConflict("name", () => void commitSessionName({ forceLatest: true }))}
+            </div>
 
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                {FOCUS_COLOR_LIST.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => void updateFocusSession(activeSession.id, { color: c })}
-                    title={`Color: ${c}`}
-                    className={`h-3.5 w-3.5 rounded-full ${FOCUS_COLOR_THEMES[c].dot} cursor-pointer ${
-                      activeSession.color === c ? "ring-2 ring-slate-700 ring-offset-1" : ""
-                    }`}
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  {FOCUS_COLOR_LIST.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => void updateFocusSession(activeSession.id, { color: c })}
+                      title={`Color: ${c}`}
+                      className={`h-3.5 w-3.5 rounded-full ${FOCUS_COLOR_THEMES[c].dot} cursor-pointer ${
+                        activeSession.color === c ? "ring-2 ring-slate-700 ring-offset-1" : ""
+                      }`}
+                    />
+                  ))}
+                </div>
+                <div className="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
+                  <Bot className="h-3 w-3 shrink-0 text-emerald-600" />
+                  <input
+                    value={agentDraft}
+                    onChange={(e) => {
+                      markFieldDirty("agent");
+                      setAgentDraft(e.target.value);
+                    }}
+                    onBlur={() => void commitAssignedAgent()}
+                    onKeyDown={(e) => e.key === "Enter" && void commitAssignedAgent()}
+                    placeholder="Assign agent…"
+                    className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder:text-slate-400 focus:outline-none"
                   />
-                ))}
+                </div>
               </div>
-              <div className="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
-                <Bot className="h-3 w-3 shrink-0 text-emerald-600" />
-                <input
-                  value={agentDraft}
-                  onChange={(e) => {
-                    markFieldDirty("agent");
-                    setAgentDraft(e.target.value);
-                  }}
-                  onBlur={() => void commitAssignedAgent()}
-                  onKeyDown={(e) => e.key === "Enter" && void commitAssignedAgent()}
-                  placeholder="Assign agent…"
-                  className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder:text-slate-400 focus:outline-none"
-                />
-              </div>
+              {renderFieldConflict("agent", () => void commitAssignedAgent({ forceLatest: true }))}
             </div>
           </div>
 
@@ -957,6 +1114,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
               placeholder="Optional instructions for agents working in this focus session…"
               className="mt-1 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
             />
+            {renderFieldConflict("note", () => void commitSessionNote({ forceLatest: true }))}
           </div>
 
           {/* Spotlight & Auto-Follow Controls */}
