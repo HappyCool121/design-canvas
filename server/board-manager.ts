@@ -592,6 +592,7 @@ export class BoardManager {
       }
       if (seed?.workspacePath && !existing.record.workspacePath) {
         existing.record.workspacePath = canonicalizeFilePath(seed.workspacePath);
+        existing.store.setAllowedImportRoots([existing.record.workspacePath]);
         modified = true;
       }
       if (seed?.filePath && !existing.record.filePath) {
@@ -631,7 +632,11 @@ export class BoardManager {
     }
 
     const dataDir = path.join(this.boardsDir, safeId);
-    const store = new CanvasStore(dataDir, { boardId: safeId, defaultName: record.name });
+    const store = new CanvasStore(dataDir, {
+      boardId: safeId,
+      defaultName: record.name,
+      allowedImportRoots: record.workspacePath ? [record.workspacePath] : undefined,
+    });
     const snapshotCache = new SnapshotCache(dataDir);
     this.syncRecordStats(record, store.getCanvas());
 

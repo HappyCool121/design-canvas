@@ -34,6 +34,7 @@ export interface StdioCliOptions {
   mcpEndpointUrl: string;
   actor: ActorContext;
   boardId?: string;
+  capabilityToken?: string;
   offline: boolean;
 }
 
@@ -72,12 +73,14 @@ export function resolveStdioConfig(
   let urlBoard: string | undefined;
   let urlFocus: string | undefined;
   let urlAgent: string | undefined;
+  let urlCap: string | undefined;
 
   const chosenUrl = rawDesignUrl || rawFallbackUrl;
   if (chosenUrl) {
     try {
       const parsed = new URL(chosenUrl);
       urlBoard = parsed.searchParams.get("board")?.trim() || undefined;
+      urlCap = parsed.searchParams.get("cap")?.trim() || undefined;
       const mcpPathMatch = parsed.pathname.match(/\/mcp\/([^/]+)/i);
       const pathFocus = mcpPathMatch
         ? (() => {
@@ -108,6 +111,7 @@ export function resolveStdioConfig(
   const boundFocusSession = (focusFlag || env.CANVAS_FOCUS || urlFocus)?.trim() || undefined;
   const agentName = (agentFlag || env.CANVAS_AGENT || urlAgent)?.trim() || "Design Agent";
   const boardId = (boardFlag || env.DESIGN_CANVAS_BOARD || urlBoard)?.trim() || undefined;
+  const capabilityToken = (env.CANVAS_CAPABILITY || urlCap)?.trim() || undefined;
 
   return {
     serverUrl,
@@ -119,6 +123,7 @@ export function resolveStdioConfig(
       isHardBound: Boolean(boundFocusSession),
     },
     boardId,
+    capabilityToken,
     offline,
   };
 }
@@ -141,10 +146,16 @@ function proxyError(err: unknown) {
 
 export function createProxiedMcpServer(
   baseActor: ActorContext,
-  options?: { defaultBoardId?: string; serverUrl?: string; mcpEndpointUrl?: string },
+  options?: {
+    defaultBoardId?: string;
+    serverUrl?: string;
+    mcpEndpointUrl?: string;
+    capabilityToken?: string;
+  },
 ): McpServer {
   const defaultBoardId = options?.defaultBoardId?.trim() || undefined;
   const isBoardHardBound = Boolean(defaultBoardId);
+  const capabilityToken = options?.capabilityToken?.trim() || undefined;
   const serverUrl = (options?.serverUrl || "http://127.0.0.1:4310").replace(/\/$/, "");
   const mcpEndpointUrl =
     options?.mcpEndpointUrl?.trim() ||
@@ -249,6 +260,9 @@ export function createProxiedMcpServer(
     const board = await resolveEffectiveBoardId(overrides?.boardId);
     if (board) {
       headers["X-Canvas-Board"] = board;
+    }
+    if (capabilityToken) {
+      headers["X-Canvas-Capability"] = capabilityToken;
     }
     if (baseActor.boundFocusSession) {
       headers["X-Canvas-Focus"] = baseActor.boundFocusSession;
@@ -1447,12 +1461,17 @@ export function createProxiedMcpServer(
 }
 
 async function main() {
-  const { serverUrl, mcpEndpointUrl, actor, boardId, offline } = resolveStdioConfig();
+  const { serverUrl, mcpEndpointUrl, actor, boardId, capabilityToken, offline } = resolveStdioConfig();
   const useHttpProxy = await isHttpServerUp(serverUrl);
 
   let server: McpServer;
   if (useHttpProxy) {
-    server = createProxiedMcpServer(actor, { defaultBoardId: boardId, serverUrl, mcpEndpointUrl });
+    server = createProxiedMcpServer(actor, {
+      defaultBoardId: boardId,
+      serverUrl,
+      mcpEndpointUrl,
+      capabilityToken,
+    });
   } else {
     if (!offline) {
       throw new Error(

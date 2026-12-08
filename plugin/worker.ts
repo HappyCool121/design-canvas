@@ -1354,6 +1354,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (override?.agentName) {
         urlParams.set("agent", override.agentName);
       }
+      const signedCap = appInstance?.issueScopedCapability({
+        role: "agent",
+        boardId,
+        focusSessionId: override?.focusSessionId,
+        agentName: override?.agentName || agentKey || undefined,
+      });
+      if (signedCap) {
+        urlParams.set("cap", signedCap);
+      }
 
       return next({
         ...event,
@@ -1361,6 +1370,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ...event.env,
           DESIGN_CANVAS_BOARD: boardId,
           DESIGN_CANVAS_URL: `http://127.0.0.1:${serverPort}/mcp?${urlParams.toString()}`,
+          ...(signedCap ? { CANVAS_CAPABILITY: signedCap } : {}),
           ...(override?.focusSessionId ? { CANVAS_FOCUS: override.focusSessionId } : {}),
           ...(override?.focusSessionName ? { CANVAS_FOCUS_NAME: override.focusSessionName } : {}),
           ...(override?.agentName ? { CANVAS_AGENT: override.agentName } : {}),
@@ -1785,70 +1795,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!node || node.type !== "web-preview" || node.source.kind !== "html") {
         throw new Error("Inline HTML web preview node not found");
       }
-      // M2: Bound aggregate srcdoc RPC payload size <= 700 KiB and deduplicate disk reads via contained FD reads
-      const baseHtml = managed.store.renderPreviewHtmlDocument(node);
-      let currentBytes = Buffer.byteLength(baseHtml, "utf-8");
-      if (currentBytes > MAX_SRCDOC_RESPONSE_BYTES) {
+      // M2: Bound aggregate srcdoc RPC payload size <= 700 KiB via shared store helper
+      const baseHtmlBytes = Buffer.byteLength(managed.store.renderPreviewHtmlDocument(node), "utf-8");
+      if (baseHtmlBytes > MAX_SRCDOC_RESPONSE_BYTES) {
         throw new Error(
           `Inline HTML preview exceeds maximum RPC payload size (${MAX_SRCDOC_RESPONSE_BYTES} bytes).`,
         );
       }
-
-      const encodedAssetCache = new Map<string, string | null>();
-      let omittedAssets = 0;
-
-      const html = baseHtml.replace(/(["'(])\/assets\/([a-zA-Z0-9._-]+)(["')])/g, (full, open, fileName, close) => {
-        const safeName = path.basename(fileName);
-        let dataUri = encodedAssetCache.get(safeName);
-        if (dataUri === undefined) {
-          dataUri = null;
-          try {
-            const diskPath = managed.store.resolveContainedAssetPath(safeName);
-            const fd = fs.openSync(diskPath, "r");
-            try {
-              const stat = fs.fstatSync(fd);
-              // Base64 expands bytes by ~4/3; skip reading files that could never fit the aggregate budget
-              const maxRawBytes = Math.floor((MAX_SRCDOC_RESPONSE_BYTES * 3) / 4);
-              if (stat.isFile() && stat.size <= maxRawBytes) {
-                const buf = Buffer.allocUnsafe(stat.size);
-                let totalRead = 0;
-                while (totalRead < stat.size) {
-                  const n = fs.readSync(fd, buf, totalRead, stat.size - totalRead, totalRead);
-                  if (n <= 0) break;
-                  totalRead += n;
-                }
-                const mime = guessMimeFromExt(diskPath);
-                dataUri = `data:${mime};base64,${buf.subarray(0, totalRead).toString("base64")}`;
-              }
-            } finally {
-              fs.closeSync(fd);
-            }
-          } catch {
-            dataUri = null;
-          }
-          encodedAssetCache.set(safeName, dataUri);
-        }
-
-        if (!dataUri) {
-          omittedAssets++;
-          return full;
-        }
-        const replacement = `${open}${dataUri}${close}`;
-        const deltaBytes = Buffer.byteLength(replacement, "utf-8") - Buffer.byteLength(full, "utf-8");
-        if (currentBytes + deltaBytes > MAX_SRCDOC_RESPONSE_BYTES) {
-          omittedAssets++;
-          return full;
-        }
-        currentBytes += deltaBytes;
-        return replacement;
+      const inlinedBudget = Math.max(0, MAX_SRCDOC_RESPONSE_BYTES - baseHtmlBytes);
+      const rendered = managed.store.renderPreviewHtmlWithStats(node, {
+        maxTotalInlinedBytes: inlinedBudget,
       });
-
-      const totalBytes = Buffer.byteLength(html, "utf-8");
       return {
-        html,
+        html: rendered.html,
         revision: node.revision,
-        totalBytes,
-        omittedAssets,
+        totalBytes: rendered.totalBytes,
+        omittedAssets: rendered.omittedAssets,
       };
     }),
   );
@@ -1874,12 +1836,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const chunkSize = Math.max(64_000, Math.min(500_000, input.chunkSize ?? DEFAULT_ASSET_CHUNK_BYTES));
 
       if (input.kind === "asset") {
-        // H9 & M7: Contained asset resolution + verified FD fstatSync + stable fileKey identity
+        // H9 & M7: Shared contained asset FD primitive + stable fileKey identity
         const safeName = path.basename(input.ref.split("?")[0]);
-        const diskPath = store.resolveContainedAssetPath(safeName);
-        let fd: number;
+        let opened: ReturnType<typeof store.openContainedAssetFd>;
         try {
-          fd = fs.openSync(diskPath, "r");
+          opened = store.openContainedAssetFd(safeName);
         } catch (err) {
           const code = (err as NodeJS.ErrnoException)?.code;
           if (code === "ENOENT") {
@@ -1887,13 +1848,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           }
           throw err;
         }
+        const { fd, diskPath, stat, fileKey } = opened;
         try {
-          const stat = fs.fstatSync(fd);
-          if (!stat.isFile()) {
-            throw new Error(`Asset is not a regular file: ${safeName}`);
-          }
           const totalBytes = stat.size;
-          const fileKey = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
           const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
           const chunkIndex = Math.max(0, Math.min(totalChunks - 1, input.chunkIndex ?? 0));
           const offset = chunkIndex * chunkSize;
