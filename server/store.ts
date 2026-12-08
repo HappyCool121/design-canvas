@@ -961,9 +961,13 @@ export class CanvasStore {
       groupId?: string | null;
       createdBy?: AuthorRole;
       createdByName?: string;
+      isCancelled?: () => boolean;
     },
     actor?: ActorContext,
   ): Promise<ImageNode> {
+    if (params.isCancelled?.()) {
+      throw createHttpError("Upload cancelled", 499);
+    }
     if (this.disposed) {
       throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
     }
@@ -1066,9 +1070,13 @@ export class CanvasStore {
       groupId?: string | null;
       createdBy?: AuthorRole;
       createdByName?: string;
+      isCancelled?: () => boolean;
     },
     actor?: ActorContext,
   ): Promise<ImageNode> {
+    if (params.isCancelled?.()) {
+      throw createHttpError("Upload cancelled", 499);
+    }
     const { realPath, stat } = this.resolveValidatedImportFile(params.filePath, "Image");
     if (stat.size > 50 * 1024 * 1024) {
       throw createHttpError(`Image file exceeds maximum allowed size of 50 MiB`, 400);
