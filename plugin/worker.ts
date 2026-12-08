@@ -29,7 +29,7 @@ import type {
 } from "../shared/schemas.js";
 import { BoardManager, type ManagedBoard } from "../server/board-manager.js";
 import { createCanvasApp, type CanvasAppInstance, type OrcaServerBridge } from "../server/app.js";
-import { renderAnnotatedBuffer, renderAnnotatedImage } from "../server/annotator.js";
+import { renderAnnotatedBuffer } from "../server/annotator.js";
 import { extractVideoFrameBuffer, isVideoMimeOrExt } from "../server/video-meta.js";
 import {
   openOrFocusOrcaBrowserTab,
@@ -110,7 +110,8 @@ interface PendingLaunchOverride {
 
 const MANIFEST_MCP_PORT = 4310;
 const MAX_POST_SYNC_BYTES = 180_000; // safely below Orca's 256 KiB panels.post limit
-const MAX_SRCDOC_RESPONSE_BYTES = 700 * 1024; // 700 KiB, safely below Orca's 1 MiB frame RPC limit
+const MAX_SRCDOC_RESPONSE_BYTES = 700 * 1024; // 700 KiB raw HTML ceiling
+const MAX_SRCDOC_IPC_BYTES = 750_000; // 750 KB JSON-serialized IPC ceiling, safely below Orca's 1 MiB frame RPC limit
 const DEFAULT_ASSET_CHUNK_BYTES = 450_000; // ~600 KiB base64, safely below 1 MiB plugin.request limit
 const UPLOAD_TTL_MS = 5 * 60 * 1000;
 const MAX_CONCURRENT_UPLOADS = 8;
@@ -132,6 +133,13 @@ const READ_ONLY_CANVAS_RPC_ACTIONS = new Set<CanvasRpcAction>([
   "compareVersions",
   "fetchExportContext",
   "listBoards",
+]);
+
+const NON_BOARD_MUTATION_RPC_ACTIONS = new Set<CanvasRpcAction>([
+  ...READ_ONLY_CANVAS_RPC_ACTIONS,
+  "createBoard",
+  "activateBoard",
+  "deleteBoard",
 ]);
 
 let activeShutdown: (() => Promise<void>) | null = null;
@@ -328,6 +336,23 @@ function isThreadInFocusSession(
   return thread.focusSessionId === session.id;
 }
 
+function readContainedAssetBuffer(store: ManagedBoard["store"], assetUrlOrName: string): Buffer {
+  const safeName = path.basename(assetUrlOrName.split("?")[0]);
+  const opened = store.openContainedAssetFd(safeName);
+  try {
+    const buf = Buffer.allocUnsafe(opened.stat.size);
+    let offset = 0;
+    while (offset < opened.stat.size) {
+      const n = fs.readSync(opened.fd, buf, offset, opened.stat.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return buf.subarray(0, offset);
+  } finally {
+    fs.closeSync(opened.fd);
+  }
+}
+
 function guessMimeFromExt(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   const map: Record<string, string> = {
@@ -373,6 +398,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const activeFinalizations = new Set<Promise<unknown>>();
   const transferCache = new Map<string, CachedTransfer>();
   const pendingLaunchOverrides: PendingLaunchOverride[] = [];
+  const terminalScopeBindings = new Map<string, { boardId: string; focusSessionId?: string }>();
   const readOnlyClients = new Set<string>();
   const selectionByBoard = new Map<string, CanvasSelectionState>();
   const lastNotificationAt = new Map<string, number>();
@@ -914,10 +940,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw err;
     }
 
+    // P2-06: Bind launched terminal to its owning board & Focus Session for strict pin-delivery enforcement
+    const targetSession = useSession && session ? session : null;
+    if (result.terminalId) {
+      terminalScopeBindings.set(result.terminalId, {
+        boardId: managed.id,
+        focusSessionId: targetSession?.id,
+      });
+    }
+
     // Only assign the Focus Session AFTER agent.launch succeeds
-    if (useSession && session && !session.assignedAgent?.trim()) {
+    if (targetSession && !targetSession.assignedAgent?.trim()) {
       try {
-        managed.store.updateFocusSession(session.id, { assignedAgent: resolvedAgentName });
+        managed.store.updateFocusSession(targetSession.id, { assignedAgent: resolvedAgentName });
       } catch {
         // Non-fatal if session cannot be updated
       }
@@ -942,6 +977,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const targetAgent = currentAgents.find((a) => a.terminalId === input.terminalId);
     const explicitSessionRef = input.focusSessionRef?.trim() || "";
+    const boundTerminalScope = terminalScopeBindings.get(input.terminalId);
     const session = explicitSessionRef
       ? doc.focusSessions.find(
           (s) =>
@@ -955,8 +991,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return { accepted: false };
     }
 
+    // P2-06: Enforce terminal-bound board & Focus Session scope even when focusSessionRef is omitted
+    let boundSession: CanvasDocument["focusSessions"][number] | null = null;
+    if (boundTerminalScope?.focusSessionId) {
+      if (boundTerminalScope.boardId !== managed.id) {
+        return { accepted: false };
+      }
+      boundSession = doc.focusSessions.find((s) => s.id === boundTerminalScope.focusSessionId) ?? null;
+      if (!boundSession) {
+        return { accepted: false };
+      }
+      if (explicitSessionRef && session && session.id !== boundSession.id) {
+        return { accepted: false };
+      }
+    }
+
+    const enforcedSession = explicitSessionRef ? session : boundSession;
+    const effectiveSession = enforcedSession ?? session;
+
     const agentLabel =
-      session?.assignedAgent?.trim() ||
+      effectiveSession?.assignedAgent?.trim() ||
       targetAgent?.title?.trim() ||
       targetAgent?.agent?.trim() ||
       undefined;
@@ -970,17 +1024,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!thread) {
         return { accepted: false };
       }
-      // M6: When BOTH threadId and explicit focusSessionRef are provided, enforce exact session membership
-      if (explicitSessionRef && session && !isThreadInFocusSession(doc, session, thread)) {
+      // P2-06 / M6: Enforce Focus Session membership whenever explicit focusSessionRef OR terminal-bound Focus Session applies
+      if (enforcedSession && !isThreadInFocusSession(doc, enforcedSession, thread)) {
         return { accepted: false };
       }
       const node =
         thread.anchor.kind === "node-point"
           ? doc.nodes.find((n) => n.id === thread.anchor.nodeId) ?? null
           : null;
-      // Prefer the focus session owning this node when available
+      // Prefer the enforced focus session or the focus session owning this node when available
       const owningSession =
-        (explicitSessionRef ? session : null) ??
+        enforcedSession ??
         (node
           ? doc.focusSessions.find(
               (s) =>
@@ -1001,16 +1055,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const nodesById = new Map(doc.nodes.map((n) => [n.id, n]));
       let openThreads = doc.threads.filter((t) => t.status === "open");
       const enforceSessionScope = Boolean(
-        session &&
-          (explicitSessionRef ||
-            session.nodeIds.length > 0 ||
-            session.groupIds.length > 0 ||
-            session.restrictionMode !== "unrestricted" ||
-            session.exclusiveWriteLock),
+        enforcedSession ||
+          (effectiveSession &&
+            (effectiveSession.nodeIds.length > 0 ||
+              effectiveSession.groupIds.length > 0 ||
+              effectiveSession.restrictionMode !== "unrestricted" ||
+              effectiveSession.exclusiveWriteLock)),
       );
-      if (enforceSessionScope && session) {
+      if (enforceSessionScope && effectiveSession) {
         // Strictly scope to this Focus Session's pins — NEVER fall back to all board pins on 0 matches
-        openThreads = openThreads.filter((t) => isThreadInFocusSession(doc, session, t));
+        openThreads = openThreads.filter((t) => isThreadInFocusSession(doc, effectiveSession, t));
       }
       openThreads.sort((a, b) => a.pinNumber - b.pinNumber);
       if (openThreads.length === 0) {
@@ -1021,7 +1075,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         boardId: managed.id,
         threads: openThreads,
         nodesById,
-        focusSessionName: enforceSessionScope && session ? session.name : null,
+        focusSessionName: enforceSessionScope && effectiveSession ? effectiveSession.name : null,
         agentName: agentLabel,
         extraText: extraText || undefined,
       });
@@ -1029,22 +1083,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     if (!payloadText) {
       const useSession = Boolean(
-        session &&
-          (explicitSessionRef ||
-            session.nodeIds.length > 0 ||
-            session.groupIds.length > 0 ||
-            session.restrictionMode !== "unrestricted" ||
-            session.exclusiveWriteLock ||
-            session.note.trim().length > 0),
+        effectiveSession &&
+          (enforcedSession ||
+            effectiveSession.nodeIds.length > 0 ||
+            effectiveSession.groupIds.length > 0 ||
+            effectiveSession.restrictionMode !== "unrestricted" ||
+            effectiveSession.exclusiveWriteLock ||
+            effectiveSession.note.trim().length > 0),
       );
       payloadText = buildAgentLaunchPrompt({
         boardName: doc.name,
         boardId: managed.id,
         agentName: agentLabel,
-        focusSessionName: useSession && session ? session.name : null,
-        focusNote: useSession ? (session?.note ?? null) : null,
-        restrictionMode: useSession ? session?.restrictionMode : undefined,
-        exclusiveWriteLock: useSession ? session?.exclusiveWriteLock : undefined,
+        focusSessionName: useSession && effectiveSession ? effectiveSession.name : null,
+        focusNote: useSession ? (effectiveSession?.note ?? null) : null,
+        restrictionMode: useSession ? effectiveSession?.restrictionMode : undefined,
+        exclusiveWriteLock: useSession ? effectiveSession?.exclusiveWriteLock : undefined,
         openPinCount: doc.threads.filter((t) => t.status === "open").length,
         extraPrompt: extraText || undefined,
       });
@@ -1173,19 +1227,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return;
       }
 
-      // L2: Build stable principal identity (preferring agentName + focusSessionId + matched terminal/session ID)
+      // P3-01: Prefer stable authenticated actorId over display-name inference for cooldown
       const actorName = activity.agentName || "Agent";
-      const matchedAgent = currentAgents.find(
-        (a) =>
-          (a.title && a.title.trim().toLowerCase() === actorName.trim().toLowerCase()) ||
-          (a.agent && a.agent.trim().toLowerCase() === actorName.trim().toLowerCase()),
-      );
-      const principalParts = [actorName];
-      if (activity.focusSessionId) principalParts.push(`session:${activity.focusSessionId}`);
-      if (matchedAgent?.terminalId) principalParts.push(`term:${matchedAgent.terminalId}`);
-      else if (matchedAgent?.sessionId) principalParts.push(`agentSession:${matchedAgent.sessionId}`);
-      const principalId = principalParts.join("|");
-      const cooldownKey = `${boardId}::${principalId}`;
+      const explicitActorId = activity.actorId?.trim() || "";
+      const matchedAgent = !explicitActorId
+        ? currentAgents.find(
+            (a) =>
+              (a.title && a.title.trim().toLowerCase() === actorName.trim().toLowerCase()) ||
+              (a.agent && a.agent.trim().toLowerCase() === actorName.trim().toLowerCase()),
+          )
+        : undefined;
+      const matchedTerminalId = matchedAgent?.terminalId || matchedAgent?.sessionId || undefined;
+      const stablePrincipal = explicitActorId || matchedTerminalId || activity.agentName?.trim() || "agent";
+      const cooldownKey = activity.focusSessionId
+        ? `${boardId}::${stablePrincipal}::session:${activity.focusSessionId}`
+        : `${boardId}::${stablePrincipal}`;
       const nowMs = Date.now();
 
       // Prune expired / excess notification cooldown entries
@@ -1550,7 +1606,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
 
-      const managed = boardManager.attachEditorDocument({
+      const attached = boardManager.attachEditorDocument({
         boardId: input.boardId,
         document: input.document as Partial<CanvasDocument>,
         workspaceId: attachWorkspaceId,
@@ -1558,7 +1614,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         filePath: incomingFilePath,
         baseVersion: input.baseVersion,
         readOnly: isReadOnly,
+        clientId: input.clientId,
       });
+      const managed = attached.board;
 
       const clientKey = resolveClientKey(input.clientId, managed.id);
       if (isReadOnly) {
@@ -1570,7 +1628,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return {
         boardId: managed.id,
         document: managed.store.getCanvas() as unknown as Record<string, unknown>,
-        fileBacked: Boolean(managed.record.filePath),
+        fileBacked: attached.fileBacked,
+        attachStatus: attached.status,
         readOnly: readOnlyClients.has(clientKey),
         fileWriteError: boardManager.getFileWriteError(managed.id),
         serverPort,
@@ -1598,8 +1657,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         switch (act) {
           case "getCanvas":
             return store.getCanvas();
-          case "renameCanvas":
+          case "renameCanvas": {
+            const expectedVersion =
+              typeof p.expectedVersion === "number" && Number.isInteger(p.expectedVersion)
+                ? p.expectedVersion
+                : undefined;
+            if (expectedVersion !== undefined) {
+              const liveVersion = store.getCanvas().currentVersion;
+              if (liveVersion !== expectedVersion) {
+                throw new Error(
+                  `VERSION_CONFLICT: Canvas moved to version ${liveVersion} (expected ${expectedVersion}). Reload or reconcile before renaming.`,
+                );
+              }
+            }
             return store.renameCanvas(String(p.name || ""));
+          }
           case "createNote":
             return store.addNoteNode({
               title: typeof p.title === "string" ? p.title : undefined,
@@ -1673,7 +1745,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           case "createFocusSession":
             return store.createFocusSession(p as unknown as CreateFocusSessionInput);
           case "updateFocusSession": {
-            const updated = store.updateFocusSession(String(p.ref || ""), (p.patch ?? {}) as UpdateFocusSessionInput);
+            const patch = { ...((p.patch ?? {}) as UpdateFocusSessionInput) };
+            if (
+              patch.expectedVersion === undefined &&
+              typeof p.expectedVersion === "number" &&
+              Number.isInteger(p.expectedVersion)
+            ) {
+              patch.expectedVersion = p.expectedVersion;
+            }
+            if (patch.expectedVersion !== undefined) {
+              const liveVersion = store.getCanvas().currentVersion;
+              if (liveVersion !== patch.expectedVersion) {
+                throw new Error(
+                  `VERSION_CONFLICT: Canvas moved to version ${liveVersion} (expected ${patch.expectedVersion}). Reload or reconcile before updating focus session.`,
+                );
+              }
+            }
+            const updated = store.updateFocusSession(String(p.ref || ""), patch);
             if (!updated) throw new Error("Focus session not found");
             return updated;
           }
@@ -1776,7 +1864,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             return { activeBoardId: next.id, document: next.store.getCanvas() };
           }
           case "deleteBoard": {
-            const res = boardManager.deleteBoard(String(p.boardId || ""));
+            const res = boardManager.deleteBoard(String(p.boardId || ""), {
+              purgeData: Boolean(p.purgeData),
+            });
             if (!res.deleted) throw new Error("Board not found");
             const next = boardManager.resolveBoard(res.nextActiveBoardId);
             return { deleted: true, activeBoardId: next.id, document: next.store.getCanvas() };
@@ -1784,34 +1874,86 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       };
 
-      return dispatch(action);
+      // P1-03: Pre-flight backing file integrity check BEFORE committing mutating RPC actions on file-backed boards
+      const mutatesManagedBoard = !NON_BOARD_MUTATION_RPC_ACTIONS.has(action);
+      if (mutatesManagedBoard && managed.record.filePath) {
+        boardManager.assertBackingFileClean(managed.id);
+      }
+      const result = await dispatch(action);
+      if (mutatesManagedBoard && managed.record.filePath) {
+        const writeErr = boardManager.getFileWriteError(managed.id);
+        if (writeErr) {
+          throw new Error(writeErr);
+        }
+      }
+      return result;
     }),
   );
 
   disposables.push(
-    orca.panels.handle("canvas.preview.srcdoc", async ({ boardId, nodeId }) => {
+    orca.panels.handle("canvas.preview.srcdoc", async ({ boardId, nodeId, expectedRevision }) => {
       const managed = boardManager.resolveBoard(boardId);
       const node = managed.store.getNode(nodeId);
       if (!node || node.type !== "web-preview" || node.source.kind !== "html") {
         throw new Error("Inline HTML web preview node not found");
       }
-      // M2: Bound aggregate srcdoc RPC payload size <= 700 KiB via shared store helper
-      const baseHtmlBytes = Buffer.byteLength(managed.store.renderPreviewHtmlDocument(node), "utf-8");
-      if (baseHtmlBytes > MAX_SRCDOC_RESPONSE_BYTES) {
+      // P2-02: Validate expectedRevision so UI never stores a mismatched revision under an older render key
+      if (expectedRevision !== undefined && node.revision !== expectedRevision) {
+        throw new Error(`PREVIEW_REVISION_MISMATCH: expected rev ${expectedRevision}, got ${node.revision}`);
+      }
+
+      // P2-02 / M2: Bound both raw HTML size (<= 700 KiB) and JSON-serialized IPC payload size (<= 750 KB)
+      const baseRendered = managed.store.renderPreviewHtmlWithStats(node, {
+        maxTotalInlinedBytes: 0,
+      });
+      const baseResult = {
+        html: baseRendered.html,
+        revision: node.revision,
+        totalBytes: baseRendered.totalBytes,
+        omittedAssets: baseRendered.omittedAssets,
+      };
+      const baseIpcBytes = Buffer.byteLength(JSON.stringify(baseResult), "utf-8");
+      if (baseRendered.totalBytes > MAX_SRCDOC_RESPONSE_BYTES || baseIpcBytes > MAX_SRCDOC_IPC_BYTES) {
         throw new Error(
-          `Inline HTML preview exceeds maximum RPC payload size (${MAX_SRCDOC_RESPONSE_BYTES} bytes).`,
+          `Inline HTML preview exceeds maximum RPC payload size (${MAX_SRCDOC_IPC_BYTES} bytes).`,
         );
       }
-      const inlinedBudget = Math.max(0, MAX_SRCDOC_RESPONSE_BYTES - baseHtmlBytes);
-      const rendered = managed.store.renderPreviewHtmlWithStats(node, {
+
+      let inlinedBudget = Math.max(
+        0,
+        Math.min(MAX_SRCDOC_RESPONSE_BYTES - baseRendered.totalBytes, MAX_SRCDOC_IPC_BYTES - baseIpcBytes),
+      );
+      let rendered = managed.store.renderPreviewHtmlWithStats(node, {
         maxTotalInlinedBytes: inlinedBudget,
       });
-      return {
+      let result = {
         html: rendered.html,
         revision: node.revision,
         totalBytes: rendered.totalBytes,
         omittedAssets: rendered.omittedAssets,
       };
+      let ipcBytes = Buffer.byteLength(JSON.stringify(result), "utf-8");
+      while (ipcBytes > MAX_SRCDOC_IPC_BYTES && inlinedBudget > 0) {
+        const overflow = ipcBytes - MAX_SRCDOC_IPC_BYTES;
+        inlinedBudget = Math.max(
+          0,
+          Math.min(Math.floor(inlinedBudget * 0.75), inlinedBudget - overflow - 4096),
+        );
+        rendered = managed.store.renderPreviewHtmlWithStats(node, {
+          maxTotalInlinedBytes: inlinedBudget,
+        });
+        result = {
+          html: rendered.html,
+          revision: node.revision,
+          totalBytes: rendered.totalBytes,
+          omittedAssets: rendered.omittedAssets,
+        };
+        ipcBytes = Buffer.byteLength(JSON.stringify(result), "utf-8");
+      }
+      if (ipcBytes > MAX_SRCDOC_IPC_BYTES) {
+        return baseResult;
+      }
+      return result;
     }),
   );
 
@@ -1929,25 +2071,43 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           }
           const includePins = input.pins !== false;
           if (node.type === "image") {
-            const res = await renderAnnotatedImage({
-              diskPath: store.getAssetDiskPath(node),
-              node,
+            // P1-06: Read image bytes through the store's contained asset FD reader instead of raw disk path
+            const rawBuffer = readContainedAssetBuffer(store, node.assetUrl);
+            const res = await renderAnnotatedBuffer({
+              rawBuffer,
+              nodeId: node.id,
+              fallbackWidth: node.naturalWidth,
+              fallbackHeight: node.naturalHeight,
+              fallbackMimeType: node.mimeType,
               threads: store.getThreadsForNode(node.id),
               includePins,
+              crop: node.crop ?? null,
             });
             buffer = res.buffer;
             mimeType = res.mimeType;
           } else if (node.type === "video") {
             let frameBuf: Buffer | null = null;
+            const resolveVerifiedVideoPath = (): string => {
+              const opened = store.openContainedAssetFd(path.basename(node.assetUrl.split("?")[0]));
+              try {
+                return opened.diskPath;
+              } finally {
+                fs.closeSync(opened.fd);
+              }
+            };
             if (typeof input.timestamp === "number" && input.timestamp >= 0) {
-              frameBuf = await extractVideoFrameBuffer(store.getAssetDiskPath(node), input.timestamp);
+              frameBuf = await extractVideoFrameBuffer(resolveVerifiedVideoPath(), input.timestamp);
             }
             if (!frameBuf) {
-              const posterPath = store.getPosterDiskPath(node);
-              if (posterPath && fs.existsSync(posterPath)) {
-                frameBuf = fs.readFileSync(posterPath);
-              } else {
-                frameBuf = await extractVideoFrameBuffer(store.getAssetDiskPath(node), 0);
+              if (node.posterUrl) {
+                try {
+                  frameBuf = readContainedAssetBuffer(store, node.posterUrl);
+                } catch {
+                  frameBuf = null;
+                }
+              }
+              if (!frameBuf) {
+                frameBuf = await extractVideoFrameBuffer(resolveVerifiedVideoPath(), 0);
               }
             }
             if (!frameBuf) throw new Error("Video frame preview unavailable");
@@ -2186,9 +2346,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           if (shuttingDown || up.cancelled || managed.store.isDisposed()) {
             throw new Error("Upload aborted before commit");
           }
+          if (managed.record.filePath) {
+            boardManager.assertBackingFileClean(managed.id);
+          }
 
           if (isVideo) {
-            const node = await managed.store.addVideoNodeFromFile({
+            // P2-07: Pass cancellation predicate and also guard post-await so cancelling mid-ffmpeg never publishes
+            const videoInput: Parameters<typeof managed.store.addVideoNodeFromFile>[0] & {
+              isCancelled?: () => boolean;
+            } = {
               sourceFilePath: assembledPath,
               filename: up.input.filename || "uploaded-video.mp4",
               mimeType: up.input.mimeType,
@@ -2197,7 +2363,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               x: up.input.x,
               y: up.input.y,
               createdBy: "human",
-            });
+              isCancelled: () => Boolean(shuttingDown || up.cancelled),
+            };
+            const node = await managed.store.addVideoNodeFromFile(videoInput);
+            if (shuttingDown || up.cancelled) {
+              try {
+                if (!managed.store.isDisposed()) {
+                  managed.store.deleteNode(node.id);
+                }
+              } catch {
+                // Best-effort rollback if cancelled while ffmpeg ran
+              }
+              throw new Error("Upload cancelled during video finalization");
+            }
+            if (managed.record.filePath) {
+              const writeErr = boardManager.getFileWriteError(managed.id);
+              if (writeErr) throw new Error(writeErr);
+            }
             return node as unknown as Record<string, unknown>;
           }
 
@@ -2212,6 +2394,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             y: up.input.y,
             createdBy: "human",
           });
+          if (shuttingDown || up.cancelled) {
+            try {
+              if (!managed.store.isDisposed()) {
+                managed.store.deleteNode(node.id);
+              }
+            } catch {
+              // Best-effort rollback
+            }
+            throw new Error("Upload cancelled during image finalization");
+          }
+          if (managed.record.filePath) {
+            const writeErr = boardManager.getFileWriteError(managed.id);
+            if (writeErr) throw new Error(writeErr);
+          }
           return node as unknown as Record<string, unknown>;
         } finally {
           pendingUploads.delete(uploadId);
@@ -2271,11 +2467,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         // Ignore
       }
 
-      // M11: Dispose all loaded boards' snapshotCache & stores immediately
+      // P2-10 / M11: Dispose and drain ALL loaded boards' stores & snapshotCaches under shutdown budget
       try {
-        boardManager.disposeAll();
+        await boardManager.drainAllCaches(SHUTDOWN_DRAIN_TIMEOUT_MS);
       } catch {
-        // Best-effort disposal
+        // Best-effort disposal & drain
       }
 
       for (const unsub of [
@@ -2322,6 +2518,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       activeFinalizations.clear();
       transferCache.clear();
       pendingLaunchOverrides.length = 0;
+      terminalScopeBindings.clear();
       readOnlyClients.clear();
       lastNotificationAt.clear();
       seenActivityEventIds.clear();

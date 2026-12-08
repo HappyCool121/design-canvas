@@ -187,20 +187,29 @@ export function createProxiedMcpServer(
   function matchBoardSummary(boards: BoardSummary[], ref: string): BoardSummary | undefined {
     const trimmed = ref.trim();
     if (!trimmed) return undefined;
+    const safeId = trimmed.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
     const lower = trimmed.toLowerCase();
     return (
       boards.find((b) => b.id === trimmed) ??
+      boards.find((b) => b.id === safeId) ??
       boards.find((b) => b.name.trim().toLowerCase() === lower)
     );
   }
 
   async function fetchBoardsIndex(): Promise<{ activeBoardId: string; boards: BoardSummary[] }> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Canvas-Actor": "agent",
+      "X-Canvas-Agent": baseActor.agentName || "Design Agent",
+    };
+    if (capabilityToken) {
+      headers["X-Canvas-Capability"] = capabilityToken;
+    }
+    if (baseActor.boundFocusSession) {
+      headers["X-Canvas-Focus"] = baseActor.boundFocusSession;
+    }
     const res = await fetch(`${serverUrl}/api/boards`, {
-      headers: {
-        "Content-Type": "application/json",
-        "X-Canvas-Actor": "agent",
-        "X-Canvas-Agent": baseActor.agentName || "Design Agent",
-      },
+      headers,
     });
     if (!res.ok) {
       const text = await res.text();
@@ -299,23 +308,37 @@ export function createProxiedMcpServer(
     toolName: string,
     args: Record<string, unknown>,
     overrides?: { focusSession?: string; agentName?: string; boardId?: string },
-  ): Promise<{ isError?: boolean; content: Array<{ type: "text"; text: string }> }> {
-    const resolvedBoardId = await resolveEffectiveBoardId(overrides?.boardId);
-    const headers = await buildActorHeaders({
-      ...overrides,
-      boardId: resolvedBoardId,
-    });
+  ): Promise<{
+    isError?: boolean;
+    content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+  }> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "X-Canvas-Actor": "agent",
+      "X-Canvas-Agent": overrides?.agentName?.trim() || baseActor.agentName || "Design Agent",
+    };
+    if (defaultBoardId) {
+      headers["X-Canvas-Board"] = defaultBoardId;
+    }
+    if (capabilityToken) {
+      headers["X-Canvas-Capability"] = capabilityToken;
+    }
+    if (baseActor.boundFocusSession) {
+      headers["X-Canvas-Focus"] = baseActor.boundFocusSession;
+    }
+    if (overrides?.focusSession?.trim()) {
+      headers["X-Canvas-Focus-Requested"] = overrides.focusSession.trim();
+    }
+
+    const requestedBoardId = overrides?.boardId?.trim();
     const forwardedArgs: Record<string, unknown> = {
       ...args,
-      ...(resolvedBoardId ? { boardId: resolvedBoardId } : {}),
+      ...(requestedBoardId ? { boardId: requestedBoardId } : {}),
     };
     const res = await fetch(mcpEndpointUrl, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        ...headers,
-      },
+      headers,
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: rpcRequestId++,
@@ -329,7 +352,10 @@ export function createProxiedMcpServer(
     const contentType = res.headers.get("content-type") || "";
     const raw = await res.text();
     let parsed: {
-      result?: { isError?: boolean; content?: Array<{ type: "text"; text: string }> };
+      result?: {
+        isError?: boolean;
+        content?: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+      };
       error?: { message?: string };
     } = {};
     try {
@@ -367,47 +393,7 @@ export function createProxiedMcpServer(
     {},
     async () => {
       try {
-        const data = await fetchBoardsIndex();
-        if (isBoardHardBound && defaultBoardId) {
-          const bound = matchBoardSummary(data.boards, defaultBoardId);
-          if (!bound) {
-            return proxyError(new Error(`Bound board "${defaultBoardId}" not found`));
-          }
-          cachedBoundBoard = { id: bound.id, name: bound.name };
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    activeBoardId: bound.id,
-                    isBoardHardBound: true,
-                    boundBoardId: bound.id,
-                    boards: [bound],
-                  },
-                  null,
-                  2,
-                ),
-              },
-            ],
-          };
-        }
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  activeBoardId: data.activeBoardId,
-                  isBoardHardBound: false,
-                  boards: data.boards,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
+        return await forwardMcpToolCall("list_boards", {});
       } catch (err) {
         return proxyError(err);
       }
@@ -424,19 +410,14 @@ export function createProxiedMcpServer(
     },
     async ({ boardId, focusSession, agentName }) => {
       try {
-        const qs = focusSession ? `?focus=${encodeURIComponent(focusSession)}` : "";
-        const data = await callApi<{ markdown: string; document: CanvasDocument }>(
-          `/api/export/context${qs}`,
+        return await forwardMcpToolCall(
+          "get_canvas",
+          {
+            ...(focusSession ? { focusSession } : {}),
+            ...(agentName ? { agentName } : {}),
+          },
           { boardId, focusSession, agentName },
         );
-        return {
-          content: [
-            {
-              type: "text",
-              text: `${data.markdown}\n\n---\nJSON Summary:\n${JSON.stringify(data.document, null, 2)}`,
-            },
-          ],
-        };
       } catch (err) {
         return proxyError(err);
       }
@@ -456,43 +437,17 @@ export function createProxiedMcpServer(
     },
     async ({ nodeId, includePins, timestamp, boardId, focusSession, agentName }) => {
       try {
-        const doc = await callApi<CanvasDocument>("/api/canvas", { boardId, focusSession, agentName });
-        const node = doc.nodes.find((n) => n.id === nodeId);
-        if (!node) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `Node not found or outside isolated session: ${nodeId}` }],
-          };
-        }
-        const threads = doc.threads
-          .filter((t) => t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId)
-          .sort((a, b) => a.pinNumber - b.pinNumber);
-
-        const summary = JSON.stringify({ node, threads }, null, 2);
-        if (node.type === "image" || node.type === "video" || node.type === "web-preview") {
-          const params = new URLSearchParams({ pins: includePins ? "true" : "false" });
-          if (node.type === "video" && timestamp !== undefined && Number.isFinite(timestamp)) {
-            params.set("t", String(timestamp));
-          }
-          const imgRes = await fetch(
-            `${serverUrl}/api/nodes/${encodeURIComponent(nodeId)}/annotated?${params.toString()}`,
-            { headers: await buildActorHeaders({ boardId, focusSession, agentName }) },
-          );
-          if (imgRes.ok) {
-            const buf = Buffer.from(await imgRes.arrayBuffer());
-            return {
-              content: [
-                { type: "text", text: summary },
-                {
-                  type: "image",
-                  data: buf.toString("base64"),
-                  mimeType: imgRes.headers.get("content-type") || "image/png",
-                },
-              ],
-            };
-          }
-        }
-        return { content: [{ type: "text", text: summary }] };
+        return await forwardMcpToolCall(
+          "inspect_node",
+          {
+            nodeId,
+            includePins,
+            ...(timestamp !== undefined ? { timestamp } : {}),
+            ...(focusSession ? { focusSession } : {}),
+            ...(agentName ? { agentName } : {}),
+          },
+          { boardId, focusSession, agentName },
+        );
       } catch (err) {
         return proxyError(err);
       }
@@ -906,15 +861,16 @@ export function createProxiedMcpServer(
     },
     async ({ nodeId, boardId, focusSession, agentName, ...patch }) => {
       try {
-        const node = await callApi<CanvasNode>(
-          `/api/nodes/${encodeURIComponent(nodeId)}`,
-          { boardId, focusSession, agentName },
+        return await forwardMcpToolCall(
+          "update_node",
           {
-            method: "PATCH",
-            body: JSON.stringify(patch),
+            nodeId,
+            ...patch,
+            ...(focusSession ? { focusSession } : {}),
+            ...(agentName ? { agentName } : {}),
           },
+          { boardId, focusSession, agentName },
         );
-        return { content: [{ type: "text", text: JSON.stringify(node, null, 2) }] };
       } catch (err) {
         return proxyError(err);
       }
@@ -1222,15 +1178,16 @@ export function createProxiedMcpServer(
     },
     async ({ groupId, boardId, focusSession, agentName, ...patch }) => {
       try {
-        const group = await callApi<CanvasGroup>(
-          `/api/groups/${encodeURIComponent(groupId)}`,
-          { boardId, focusSession, agentName },
+        return await forwardMcpToolCall(
+          "update_group",
           {
-            method: "PATCH",
-            body: JSON.stringify(patch),
+            groupId,
+            ...patch,
+            ...(focusSession ? { focusSession } : {}),
+            ...(agentName ? { agentName } : {}),
           },
+          { boardId, focusSession, agentName },
         );
-        return { content: [{ type: "text", text: JSON.stringify(group, null, 2) }] };
       } catch (err) {
         return proxyError(err);
       }
@@ -1442,15 +1399,20 @@ export function createProxiedMcpServer(
     },
     async ({ version, mode, entityKind, entityId, restoreMode, includeFocus, boardId, focusSession, agentName }) => {
       try {
-        const result = await callApi(
-          `/api/history/${version}/revert`,
-          { boardId, focusSession, agentName },
+        return await forwardMcpToolCall(
+          "revert_version",
           {
-            method: "POST",
-            body: JSON.stringify({ mode, entityKind, entityId, restoreMode, includeFocus }),
+            version,
+            mode,
+            ...(entityKind !== undefined ? { entityKind } : {}),
+            ...(entityId !== undefined ? { entityId } : {}),
+            restoreMode,
+            includeFocus,
+            ...(focusSession ? { focusSession } : {}),
+            ...(agentName ? { agentName } : {}),
           },
+          { boardId, focusSession, agentName },
         );
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       } catch (err) {
         return proxyError(err);
       }

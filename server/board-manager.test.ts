@@ -75,7 +75,7 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
   it("attaches and hydrates external Custom Editor documents cleanly", () => {
     const root = makeTempDir("dc-boards-");
     const mgr = new BoardManager({ rootDir: root });
-    const managed = mgr.attachEditorDocument({
+    const attached = mgr.attachEditorDocument({
       boardId: "custom_board_1",
       document: {
         id: "custom_board_1",
@@ -85,8 +85,9 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
         threads: [],
       },
     });
-    expect(managed.id).toBe("custom_board_1");
-    expect(managed.store.getCanvas().name).toBe("From Custom Editor");
+    expect(attached.board.id).toBe("custom_board_1");
+    expect(attached.board.store.getCanvas().name).toBe("From Custom Editor");
+    expect(attached.fileBacked).toBe(false);
   });
 
   it("persists nodeCount, openThreadCount, and currentVersion across restarts before boards are loaded", () => {
@@ -224,7 +225,8 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
       workspacePath: wsDir,
       filePath,
     });
-    expect(reattached.record.filePath).toBe(fs.realpathSync(filePath));
+    expect(reattached.board.record.filePath).toBe(fs.realpathSync(filePath));
+    expect(reattached.fileBacked).toBe(true);
   });
 
   it("P2-01: does not create phantom boards on unknown lookups and blocks multi-board ops in single-store mode", () => {
@@ -360,8 +362,8 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
       workspacePath: wsC,
       filePath: fileC,
     });
-    expect(attachedC.id).not.toBe(origBoardId);
-    expect(attachedC.id).not.toBe(boardB!.id);
+    expect(attachedC.board.id).not.toBe(origBoardId);
+    expect(attachedC.board.id).not.toBe(boardB!.id);
   });
 
   it("H4: validates registered backing files on open and guards mirror writes with SHA-256 fingerprint", () => {
@@ -437,8 +439,10 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
       workspacePath: wsDir,
       filePath: ensured.absolutePath,
     });
-    expect(attachedStale.store.getCanvas().currentVersion).toBe(3);
-    expect(attachedStale.store.getCanvas().name).toBe("Authoritative V3 Title");
+    expect(attachedStale.status).toBe("stale_rejected");
+    expect(attachedStale.attachStatus).toBe("stale_rejected");
+    expect(attachedStale.board.store.getCanvas().currentVersion).toBe(3);
+    expect(attachedStale.board.store.getCanvas().name).toBe("Authoritative V3 Title");
     const diskDoc = JSON.parse(fs.readFileSync(ensured.absolutePath, "utf-8")) as { name: string; currentVersion: number };
     expect(diskDoc.name).toBe("Authoritative V3 Title");
     expect(diskDoc.currentVersion).toBe(3);
@@ -453,8 +457,9 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
       workspacePath: wsDir,
       filePath: ensured.absolutePath,
     });
-    expect(attachedHead.store.getCanvas().name).toBe("Confirmed V4 Title");
-    expect(attachedHead.store.getCanvas().currentVersion).toBe(4);
+    expect(attachedHead.status).toBe("hydrated");
+    expect(attachedHead.board.store.getCanvas().name).toBe("Confirmed V4 Title");
+    expect(attachedHead.board.store.getCanvas().currentVersion).toBe(4);
   });
 
   it("H8: deleteBoard disposes store & snapshotCache and ensureWorkspaceBoard never silently undismisses tombstones", () => {
@@ -491,5 +496,240 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
     expect(fs.readFileSync(deletedPath, "utf-8")).toBe(deletedDiskSnapshot);
     const discovered = mgr.discoverWorkspaceBoards("ws-h8", wsDir);
     expect(discovered.some((b) => b.filePath === deletedPath)).toBe(false);
+  });
+
+  it("P1-02: pathless attach with duplicate embedded ID & different content creates isolated detached board without modifying File 1", () => {
+    const root = makeTempDir("dc-boards-p102-");
+    const wsDir = makeTempDir("dc-ws-p102-");
+    const mgr = new BoardManager({ rootDir: root });
+
+    // File 1 registered in workspace with embedded ID and a live note
+    const ensured = mgr.ensureWorkspaceBoard({
+      workspaceId: "ws-p102",
+      workspacePath: wsDir,
+      relativePath: ".orca/file1.canvas.json",
+      autoExclude: false,
+    });
+    ensured.board.store.addNoteNode({ title: "File 1 Original Note", content: "Do not touch", x: 10, y: 10 });
+    const file1Doc = ensured.board.store.getCanvas();
+    const file1DiskBefore = fs.readFileSync(ensured.absolutePath, "utf-8");
+
+    // Simulate a second file in the same workspace carrying the EXACT same embedded ID and currentVersion, but different content
+    const now = new Date().toISOString();
+    const file2Doc = {
+      id: file1Doc.id,
+      name: "File 2 Duplicate ID",
+      currentVersion: file1Doc.currentVersion,
+      nodes: [
+        {
+          id: "note-file-2-only",
+          type: "note" as const,
+          title: "File 2 Note",
+          description: "",
+          content: "From File 2",
+          color: "amber" as const,
+          x: 40,
+          y: 40,
+          width: 240,
+          height: 180,
+          zIndex: 1,
+          createdBy: "human" as const,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      groups: [],
+      threads: [],
+    };
+
+    // Pathless Custom Editor attach (no filePath!)
+    const result = mgr.attachEditorDocument({
+      boardId: file1Doc.id,
+      document: file2Doc,
+      workspaceId: "ws-p102",
+      workspacePath: wsDir,
+      clientId: "frame-file-2",
+    });
+
+    expect(result.status).toBe("detached_conflict");
+    expect(result.attachStatus).toBe("detached_conflict");
+    expect(result.fileBacked).toBe(false);
+    expect(result.board.id).toMatch(/^detached_/);
+    expect(result.board.record.filePath).toBeNull();
+    expect(result.board.store.getCanvas().name).toBe("File 2 Duplicate ID");
+    expect(result.board.store.getCanvas().nodes.map((n) => n.title)).toEqual(["File 2 Note"]);
+
+    // Mutating the detached board NEVER touches File 1 in memory or on disk
+    result.board.store.addNoteNode({ title: "Mutated On Detached", content: "Safe", x: 100, y: 100 });
+    expect(ensured.board.store.getCanvas().nodes.map((n) => n.title)).toEqual(["File 1 Original Note"]);
+    expect(fs.readFileSync(ensured.absolutePath, "utf-8")).toBe(file1DiskBefore);
+
+    // Opening the REAL File 1 pathlessly (matching content) still attaches cleanly as fileBacked: true
+    const realFile1Attach = mgr.attachEditorDocument({
+      boardId: file1Doc.id,
+      document: file1Doc,
+      workspaceId: "ws-p102",
+      workspacePath: wsDir,
+      clientId: "frame-file-1",
+    });
+    expect(realFile1Attach.status).toBe("attached");
+    expect(realFile1Attach.fileBacked).toBe(true);
+    expect(realFile1Attach.board.id).toBe(ensured.board.id);
+  });
+
+  it("P1-03: preserves external disk edits across ensureWorkspaceBoard, discovery, attach, and rejects mutations pre-flight via assertBackingFileClean", () => {
+    const root = makeTempDir("dc-boards-p103-");
+    const wsDir = makeTempDir("dc-ws-p103-");
+    const mgr = new BoardManager({ rootDir: root });
+
+    const ensured = mgr.ensureWorkspaceBoard({
+      workspaceId: "ws-p103",
+      workspacePath: wsDir,
+      relativePath: ".orca/design.canvas.json",
+      autoExclude: false,
+    });
+    ensured.board.store.addNoteNode({ title: "Live Note V2", content: "v2", x: 0, y: 0 });
+    const liveBeforeExternal = ensured.board.store.getCanvas();
+    const versionBeforeExternal = liveBeforeExternal.currentVersion;
+
+    // External valid edit on disk (same version, different name!)
+    const externalDoc = { ...liveBeforeExternal, name: "Externally Edited On Disk" };
+    const externalBytes = JSON.stringify(externalDoc, null, 2) + "\n";
+    fs.writeFileSync(ensured.absolutePath, externalBytes, "utf-8");
+
+    // 1. ensureWorkspaceBoard MUST NOT refresh lastKnownFileHash to unmerged disk bytes
+    mgr.ensureWorkspaceBoard({
+      workspaceId: "ws-p103",
+      workspacePath: wsDir,
+      relativePath: ".orca/design.canvas.json",
+      autoExclude: false,
+    });
+    expect(mgr.getFileWriteError(ensured.board.id)).toMatch(/changed externally on disk/i);
+
+    // 2. discoverWorkspaceBoards MUST NOT re-hydrate already-loaded board on same-version external edit
+    mgr.discoverWorkspaceBoards("ws-p103", wsDir);
+    expect(ensured.board.store.getCanvas().name).toBe(liveBeforeExternal.name);
+    expect(mgr.getFileWriteError(ensured.board.id)).toMatch(/changed externally on disk/i);
+
+    // 3. assertBackingFileClean MUST throw BEFORE any in-memory mutation commits
+    expect(() => mgr.assertBackingFileClean(ensured.board.id)).toThrow(/changed externally on disk/i);
+    expect(ensured.board.store.getCanvas().currentVersion).toBe(versionBeforeExternal);
+
+    // 4. Matching-head attach MUST NOT blindly adopt disk hash and clobber external edit
+    const attachRes = mgr.attachEditorDocument({
+      boardId: ensured.board.id,
+      document: { ...liveBeforeExternal, name: "Client Overwrite Attempt" },
+      baseVersion: versionBeforeExternal,
+      workspaceId: "ws-p103",
+      workspacePath: wsDir,
+      filePath: ensured.absolutePath,
+    });
+    expect(attachRes.status).toBe("stale_rejected");
+    expect(fs.readFileSync(ensured.absolutePath, "utf-8")).toBe(externalBytes);
+
+    // 5. External file deletion refuses automatic recreation
+    fs.rmSync(ensured.absolutePath, { force: true });
+    expect(() => mgr.assertBackingFileClean(ensured.board.id)).toThrow(/moved or deleted on disk/i);
+    ensured.board.store.addNoteNode({ title: "After Delete", content: "", x: 20, y: 20 });
+    expect(fs.existsSync(ensured.absolutePath)).toBe(false);
+    expect(mgr.getFileWriteError(ensured.board.id)).toMatch(/moved or deleted on disk/i);
+  });
+
+  it("P1-05: soft deleteBoard on file-backed board preserves media & history for reattach; purgeData removes storage", async () => {
+    const root = makeTempDir("dc-boards-p105-");
+    const wsDir = makeTempDir("dc-ws-p105-");
+    const mgr = new BoardManager({ rootDir: root });
+
+    const ensured = mgr.ensureWorkspaceBoard({
+      workspaceId: "ws-p105",
+      workspacePath: wsDir,
+      relativePath: ".orca/design.canvas.json",
+      autoExclude: false,
+    });
+    const boardId = ensured.board.id;
+    const filePath = ensured.absolutePath;
+    const boardDataDir = path.join(root, "boards", boardId);
+
+    // Upload a real 1x1 PNG asset & create history entries
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const imgNode = await ensured.board.store.addImageNodeFromBuffer({
+      buffer: tinyPng,
+      filename: "hero.png",
+      mimeType: "image/png",
+      title: "Preserved Hero Asset",
+    });
+    const assetDiskPath = ensured.board.store.getAssetDiskPath(imgNode);
+    expect(fs.existsSync(assetDiskPath)).toBe(true);
+    const historyCountBefore = ensured.board.store.listHistory().total;
+    expect(historyCountBefore).toBeGreaterThanOrEqual(2);
+
+    // Soft unlink (default purgeData: false) tombstones discovery while keeping boardDataDir intact!
+    const softDel = mgr.deleteBoard(boardId);
+    expect(softDel.deleted).toBe(true);
+    expect(fs.existsSync(boardDataDir)).toBe(true);
+    expect(fs.existsSync(assetDiskPath)).toBe(true);
+    expect(mgr.discoverWorkspaceBoards("ws-p105", wsDir).some((b) => b.filePath === filePath)).toBe(false);
+
+    // Deliberate reattach clears tombstone and reconnects cleanly to ALL intact assets & history!
+    const parsedFromDisk = JSON.parse(fs.readFileSync(filePath, "utf-8")) as Record<string, unknown>;
+    const reattached = mgr.attachEditorDocument({
+      document: parsedFromDisk,
+      workspaceId: "ws-p105",
+      workspacePath: wsDir,
+      filePath,
+    });
+    expect(reattached.board.id).toBe(boardId);
+    expect(reattached.fileBacked).toBe(true);
+    const reopenedImg = reattached.board.store.getNode(imgNode.id);
+    expect(reopenedImg?.type).toBe("image");
+    expect(fs.existsSync(reattached.board.store.getAssetDiskPath(reopenedImg as typeof imgNode))).toBe(true);
+    expect(reattached.board.store.listHistory().total).toBeGreaterThanOrEqual(historyCountBefore);
+
+    // Explicit purgeData: true removes boardDataDir completely
+    const purged = mgr.deleteBoard(boardId, { purgeData: true });
+    expect(purged.deleted).toBe(true);
+    expect(fs.existsSync(boardDataDir)).toBe(false);
+  });
+
+  it("P1-06 & P2-10: materializeBoardToFile updates allowedImportRoots, storage-only boards stay bounded, and drainAllCaches disposes all loaded boards", async () => {
+    const root = makeTempDir("dc-boards-p106-");
+    const wsDir = makeTempDir("dc-ws-p106-");
+    const outsideDir = makeTempDir("dc-outside-p106-");
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const outsideImg = path.join(outsideDir, "secret.png");
+    const wsImg = path.join(wsDir, "inside.png");
+    fs.writeFileSync(outsideImg, tinyPng);
+    fs.writeFileSync(wsImg, tinyPng);
+
+    const mgr = new BoardManager({ rootDir: root });
+    const storageBoard = mgr.createBoard({ name: "Storage Bounded Board", workspaceId: "ws-p106", workspacePath: null });
+
+    // Storage-only board has default allowedImportRoots = [rootDir], blocking outsideDir imports
+    await expect(
+      storageBoard.store.addImageNodeFromPath({ filePath: outsideImg }),
+    ).rejects.toThrow(/outside allowed/i);
+
+    // Materializing to wsDir updates allowedImportRoots to [canonicalWsPath]
+    mgr.materializeBoardToFile(storageBoard.id, {
+      workspaceId: "ws-p106",
+      workspacePath: wsDir,
+      autoExclude: false,
+    });
+    const imported = await storageBoard.store.addImageNodeFromPath({ filePath: wsImg });
+    expect(imported.type).toBe("image");
+    await expect(
+      storageBoard.store.addImageNodeFromPath({ filePath: outsideImg }),
+    ).rejects.toThrow(/outside allowed/i);
+
+    // P2-10: drainAllCaches disposes every loaded store and snapshotCache cleanly
+    await mgr.drainAllCaches(1000);
+    expect(storageBoard.store.isDisposed()).toBe(true);
+    expect(storageBoard.snapshotCache.isDisposed()).toBe(true);
   });
 });

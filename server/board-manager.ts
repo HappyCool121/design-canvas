@@ -35,12 +35,22 @@ interface BoardRegistryFile {
   dismissedFilePaths?: string[];
 }
 
+export type AttachEditorStatus = "attached" | "hydrated" | "stale_rejected" | "detached_conflict";
+
+export interface AttachEditorResult {
+  board: ManagedBoard;
+  status: AttachEditorStatus;
+  attachStatus: AttachEditorStatus;
+  fileBacked: boolean;
+}
+
 export interface ManagedBoard {
   id: string;
   store: CanvasStore;
   snapshotCache: SnapshotCache;
   record: BoardRecord;
   lastKnownFileHash: string | null;
+  ephemeral?: boolean;
 }
 
 const SKIP_SCAN_DIRS = new Set([
@@ -137,6 +147,45 @@ function validateParsedCanvasFile(parsed: unknown): parsed is Partial<CanvasDocu
   return true;
 }
 
+function extractSemanticDocumentFingerprint(doc: CanvasDocument): string {
+  return JSON.stringify({
+    name: doc.name,
+    nodes: doc.nodes,
+    groups: doc.groups,
+    threads: doc.threads,
+    focusSessions: doc.focusSessions.map((s) => ({
+      id: s.id,
+      name: s.name,
+      color: s.color,
+      nodeIds: s.nodeIds,
+      groupIds: s.groupIds,
+      note: s.note,
+      restrictionMode: s.restrictionMode,
+      allowCreate: s.allowCreate,
+      exclusiveWriteLock: s.exclusiveWriteLock,
+      assignedAgent: s.assignedAgent ?? null,
+    })),
+  });
+}
+
+function isPlausibleDocumentSuccessor(liveDoc: CanvasDocument, incoming: CanvasDocument): boolean {
+  const liveNodeIds = new Set(liveDoc.nodes.map((n) => n.id));
+  const liveGroupIds = new Set(liveDoc.groups.map((g) => g.id));
+  const liveThreadIds = new Set(liveDoc.threads.map((t) => t.id));
+  const hasLiveEntities = liveNodeIds.size > 0 || liveGroupIds.size > 0 || liveThreadIds.size > 0;
+  const hasIncomingEntities =
+    incoming.nodes.length > 0 || incoming.groups.length > 0 || incoming.threads.length > 0;
+  if (hasLiveEntities && hasIncomingEntities) {
+    const sharesNode = incoming.nodes.some((n) => liveNodeIds.has(n.id));
+    const sharesGroup = incoming.groups.some((g) => liveGroupIds.has(g.id));
+    const sharesThread = incoming.threads.some((t) => liveThreadIds.has(t.id));
+    if (!sharesNode && !sharesGroup && !sharesThread) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function defaultBoardsRoot(): string {
   if (process.env.CANVAS_DATA_DIR) {
     return path.resolve(process.env.CANVAS_DATA_DIR);
@@ -204,6 +253,7 @@ export class BoardManager {
   private readonly loaded = new Map<string, ManagedBoard>();
   private readonly storeUnsubs = new Map<string, Array<() => void>>();
   private readonly lastFileWriteErrors = new Map<string, string | null>();
+  private readonly boardAttachedClients = new Map<string, Set<string>>();
   private readonly events = new EventEmitter();
   private registry: BoardRegistryFile;
   private activeWorkspaceId: string | null = null;
@@ -369,7 +419,7 @@ export class BoardManager {
       managed.store.onChange((document) => {
         if (!this.loaded.has(managed.id)) return;
         this.syncRecordStats(managed.record, document);
-        if (!this.singleStoreMode) {
+        if (!this.singleStoreMode && !managed.ephemeral) {
           this.registry.boards[managed.id] = managed.record;
           this.saveRegistry();
         }
@@ -412,15 +462,92 @@ export class BoardManager {
     return this.lastFileWriteErrors.get(safeId) ?? null;
   }
 
+  /**
+   * P1-03: Pre-flight backing-file integrity check executed BEFORE mutating a file-backed board.
+   * Verifies the backing file still exists (when previously tracked), is a writable regular file,
+   * parses as valid canvas JSON, and matches `lastKnownFileHash`.
+   * Sets `fileWriteError` and throws BEFORE the in-memory store commits if any check fails.
+   */
+  public assertBackingFileClean(boardId: string): void {
+    const safeId = sanitizeBoardId(boardId);
+    const managed = this.loaded.get(safeId) ?? this.findBoard(boardId);
+    if (!managed || !managed.record.filePath) return;
+
+    const filePath = managed.record.filePath;
+    if (!fs.existsSync(filePath)) {
+      if (managed.lastKnownFileHash !== null) {
+        const msg = "Backing file was moved or deleted on disk; refusing to recreate automatically.";
+        this.recordFileWriteError(managed.id, msg);
+        throw new Error(msg);
+      }
+      return;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch (err) {
+      const msg = `Failed to inspect backing canvas file "${filePath}": ${err instanceof Error ? err.message : String(err)}`;
+      this.recordFileWriteError(managed.id, msg);
+      throw new Error(msg);
+    }
+    if (!stat.isFile()) {
+      const msg = `Failed to write backing canvas file "${filePath}": target is not a regular file.`;
+      this.recordFileWriteError(managed.id, msg);
+      throw new Error(msg);
+    }
+
+    try {
+      fs.accessSync(filePath, fs.constants.R_OK | fs.constants.W_OK);
+      fs.accessSync(path.dirname(filePath), fs.constants.W_OK);
+    } catch (err) {
+      const msg = `Backing canvas file "${filePath}" is not writable: ${err instanceof Error ? err.message : String(err)}`;
+      this.recordFileWriteError(managed.id, msg);
+      throw new Error(msg);
+    }
+
+    let currentBuf: Buffer;
+    let parsedDisk: unknown;
+    try {
+      currentBuf = fs.readFileSync(filePath);
+      parsedDisk = JSON.parse(currentBuf.toString("utf-8"));
+    } catch {
+      const msg = "Backing file was externally modified with invalid JSON; refusing to overwrite.";
+      this.recordFileWriteError(managed.id, msg);
+      throw new Error(msg);
+    }
+    if (!validateParsedCanvasFile(parsedDisk)) {
+      const msg = "Backing file was externally modified with invalid JSON; refusing to overwrite.";
+      this.recordFileWriteError(managed.id, msg);
+      throw new Error(msg);
+    }
+
+    const currentHash = computeFileSha256(currentBuf);
+    if (managed.lastKnownFileHash !== null && currentHash !== managed.lastKnownFileHash) {
+      const msg = "Backing file changed externally on disk; reload or reconcile before saving.";
+      this.recordFileWriteError(managed.id, msg);
+      throw new Error(msg);
+    }
+  }
+
   private writeDocumentToFileSafe(boardId: string, filePath: string, doc: CanvasDocument): boolean {
     let tmp: string | null = null;
     const managed = this.loaded.get(boardId);
     try {
       const dir = path.dirname(filePath);
-      fs.mkdirSync(dir, { recursive: true });
       const serialized = JSON.stringify(doc, null, 2) + "\n";
       const nextHash = computeFileSha256(serialized);
-      if (fs.existsSync(filePath)) {
+      if (!fs.existsSync(filePath)) {
+        if (managed && managed.lastKnownFileHash !== null) {
+          this.recordFileWriteError(
+            boardId,
+            "Backing file was moved or deleted on disk; refusing to recreate automatically.",
+          );
+          return false;
+        }
+        fs.mkdirSync(dir, { recursive: true });
+      } else {
+        fs.mkdirSync(dir, { recursive: true });
         const currentBuf = fs.readFileSync(filePath);
         const currentText = currentBuf.toString("utf-8");
         const currentHash = computeFileSha256(currentBuf);
@@ -449,7 +576,7 @@ export class BoardManager {
         if (lastHash !== null && currentHash !== lastHash) {
           this.recordFileWriteError(
             boardId,
-            "Backing file changed externally on disk; reload or save explicitly before overwriting.",
+            "Backing file changed externally on disk; reload or reconcile before saving.",
           );
           return false;
         }
@@ -594,12 +721,14 @@ export class BoardManager {
         existing.record.workspacePath = canonicalizeFilePath(seed.workspacePath);
         existing.store.setAllowedImportRoots([existing.record.workspacePath]);
         modified = true;
+      } else if (existing.record.workspacePath) {
+        existing.store.setAllowedImportRoots([canonicalizeFilePath(existing.record.workspacePath)]);
       }
       if (seed?.filePath && !existing.record.filePath) {
         existing.record.filePath = canonicalizeFilePath(seed.filePath);
         modified = true;
       }
-      if (modified) {
+      if (modified && !existing.ephemeral) {
         this.registry.boards[safeId] = existing.record;
         this.saveRegistry();
       }
@@ -635,10 +764,11 @@ export class BoardManager {
     const store = new CanvasStore(dataDir, {
       boardId: safeId,
       defaultName: record.name,
-      allowedImportRoots: record.workspacePath ? [record.workspacePath] : undefined,
+      allowedImportRoots: record.workspacePath ? [record.workspacePath] : [this.rootDir],
     });
     const snapshotCache = new SnapshotCache(dataDir);
-    this.syncRecordStats(record, store.getCanvas());
+    const loadedDoc = store.getCanvas();
+    this.syncRecordStats(record, loadedDoc);
 
     let lastKnownFileHash: string | null = null;
     if (record.filePath && fs.existsSync(record.filePath)) {
@@ -648,7 +778,30 @@ export class BoardManager {
           const rawBuf = fs.readFileSync(record.filePath);
           const parsedDisk: unknown = JSON.parse(rawBuf.toString("utf-8"));
           if (validateParsedCanvasFile(parsedDisk)) {
-            lastKnownFileHash = computeFileSha256(rawBuf);
+            // P1-03: Pair (document, lastKnownFileHash) strictly — only adopt the disk hash if the disk
+            // snapshot semantically matches the loaded store document.
+            const normalizedDisk = normalizeCanvasDocument(parsedDisk, safeId, record.name);
+            if (
+              extractSemanticDocumentFingerprint(normalizedDisk) ===
+              extractSemanticDocumentFingerprint(loadedDoc)
+            ) {
+              lastKnownFileHash = computeFileSha256(rawBuf);
+            } else {
+              const storeHasLiveState =
+                loadedDoc.currentVersion > 1 ||
+                loadedDoc.nodes.length > 0 ||
+                loadedDoc.groups.length > 0 ||
+                loadedDoc.threads.length > 0;
+              if (storeHasLiveState) {
+                // Store has live state that diverges from disk: mark hash as our live doc's hash so writes
+                // refuse to overwrite unmerged disk bytes and surface the conflict cleanly.
+                lastKnownFileHash = computeFileSha256(JSON.stringify(loadedDoc, null, 2) + "\n");
+                this.recordFileWriteError(
+                  safeId,
+                  "Backing file changed externally on disk; reload or reconcile before saving.",
+                );
+              }
+            }
           } else {
             this.recordFileWriteError(
               safeId,
@@ -860,6 +1013,7 @@ export class BoardManager {
     managed.record.filePath = chosen.absPath;
     managed.record.workspaceId = params.workspaceId;
     managed.record.workspacePath = canonicalWsPath;
+    managed.store.setAllowedImportRoots([canonicalWsPath]);
     managed.lastKnownFileHash = computeFileSha256(serialized);
     this.registry.boards[managed.id] = managed.record;
     this.recordFileWriteError(managed.id, null);
@@ -878,8 +1032,8 @@ export class BoardManager {
   /**
    * Attaches a CanvasDocument opened in an Orca Custom Editor tab to this BoardManager.
    * Ensures live MCP / Sidebar / Embedded Browser sync for that boardId while isolating
-   * duplicate document IDs across different Git worktrees / file paths (H3) and enforcing
-   * read-only (H5) and revision-checked hydration (H6).
+   * duplicate document IDs across different Git worktrees / file paths (H3 / P1-02), enforcing
+   * read-only (H5), revision-checked hydration (H6 / P1-03), and returning explicit attachStatus.
    */
   public attachEditorDocument(params: {
     boardId?: string;
@@ -889,9 +1043,12 @@ export class BoardManager {
     filePath?: string | null;
     baseVersion?: number;
     readOnly?: boolean;
-  }): ManagedBoard {
+    clientId?: string;
+  }): AttachEditorResult {
     const isReadOnly = Boolean(params.readOnly);
-    const canonicalFilePath = params.filePath ? canonicalizeFilePath(params.filePath) : null;
+    const trimmedFilePath = params.filePath?.trim() || "";
+    const canonicalFilePath = trimmedFilePath ? canonicalizeFilePath(trimmedFilePath) : null;
+    const trimmedClientId = params.clientId?.trim() || undefined;
     let effectiveWorkspaceId = params.workspaceId;
     let canonicalWsPath = params.workspacePath ? canonicalizeFilePath(params.workspacePath) : null;
 
@@ -912,10 +1069,86 @@ export class BoardManager {
       }
     }
 
-    const maybeHydrate = (managed: ManagedBoard, resolvedId: string) => {
-      if (isReadOnly) return;
+    const recordClientAttachment = (boardId: string) => {
+      if (!trimmedClientId) return;
+      let set = this.boardAttachedClients.get(boardId);
+      if (!set) {
+        set = new Set<string>();
+        this.boardAttachedClients.set(boardId, set);
+      }
+      set.add(trimmedClientId);
+    };
+
+    const createOrReuseDetachedBoard = (): AttachEditorResult => {
+      const detachedId = `detached_${sanitizeBoardId(trimmedClientId || nanoid(8))}`;
+      const existingDetached = this.loaded.get(detachedId);
+      if (existingDetached) {
+        maybeHydrate(existingDetached, detachedId);
+        return {
+          board: existingDetached,
+          status: "detached_conflict",
+          attachStatus: "detached_conflict",
+          fileBacked: false,
+        };
+      }
+
+      const now = new Date().toISOString();
+      const dataDir = path.join(this.rootDir, "detached", detachedId);
+      const normalized = normalizeCanvasDocument(
+        { ...params.document, id: detachedId },
+        detachedId,
+        params.document.name?.trim() || "Untitled Design Board",
+      );
+      const store = new CanvasStore(dataDir, {
+        boardId: detachedId,
+        defaultName: normalized.name,
+        allowedImportRoots: canonicalWsPath ? [canonicalWsPath] : [this.rootDir],
+      });
+      const snapshotCache = new SnapshotCache(dataDir);
+      const record: BoardRecord = {
+        id: detachedId,
+        name: normalized.name,
+        workspaceId: effectiveWorkspaceId ?? null,
+        workspacePath: canonicalWsPath,
+        filePath: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.hydrateDocument({ ...params.document, id: detachedId });
+      const detachedBoard: ManagedBoard = {
+        id: detachedId,
+        store,
+        snapshotCache,
+        record,
+        lastKnownFileHash: null,
+        ephemeral: true,
+      };
+      this.registerLoadedBoard(detachedBoard);
+      recordClientAttachment(detachedId);
+      return {
+        board: detachedBoard,
+        status: "detached_conflict",
+        attachStatus: "detached_conflict",
+        fileBacked: false,
+      };
+    };
+
+    const maybeHydrate = (managed: ManagedBoard, resolvedId: string): AttachEditorStatus => {
+      if (isReadOnly) return "attached";
 
       const liveDoc = managed.store.getCanvas();
+      const normalizedIncoming = normalizeCanvasDocument(
+        { ...params.document, id: resolvedId },
+        resolvedId,
+        managed.record.name,
+      );
+      if (
+        extractSemanticDocumentFingerprint(normalizedIncoming) ===
+        extractSemanticDocumentFingerprint(liveDoc)
+      ) {
+        return "attached";
+      }
+
       const hasLiveState =
         liveDoc.currentVersion > 1 ||
         liveDoc.nodes.length > 0 ||
@@ -927,29 +1160,60 @@ export class BoardManager {
           typeof params.document.currentVersion === "number" && Number.isFinite(params.document.currentVersion)
             ? params.document.currentVersion
             : undefined;
-        // H6: Reject stale attachments (lower version or mismatched/missing baseVersion) so stale tabs never overwrite newer live edits
+        // H6 / P1-03: Reject stale attachments (lower version or mismatched/missing baseVersion) explicitly
         if (incomingVersion !== undefined && incomingVersion < liveDoc.currentVersion) {
-          return;
+          return "stale_rejected";
         }
         if (params.baseVersion === undefined || params.baseVersion !== liveDoc.currentVersion) {
-          return;
+          return "stale_rejected";
         }
       }
 
-      // If hydrating an intentional edit on top of a valid backing file, sync lastKnownFileHash before write
-      if (managed.record.filePath && fs.existsSync(managed.record.filePath)) {
-        try {
-          const currentBuf = fs.readFileSync(managed.record.filePath);
-          const parsedDisk: unknown = JSON.parse(currentBuf.toString("utf-8"));
-          if (validateParsedCanvasFile(parsedDisk)) {
-            managed.lastKnownFileHash = computeFileSha256(currentBuf);
+      // P1-03: NEVER overwrite lastKnownFileHash to unmerged disk bytes before writing.
+      // Verify backing file matches our last accepted snapshot before hydrating a file-backed board.
+      if (managed.record.filePath) {
+        const filePath = managed.record.filePath;
+        if (!fs.existsSync(filePath)) {
+          if (managed.lastKnownFileHash !== null) {
+            this.recordFileWriteError(
+              managed.id,
+              "Backing file was moved or deleted on disk; refusing to recreate automatically.",
+            );
+            return "stale_rejected";
           }
-        } catch {
-          // Leave lastKnownFileHash unchanged so writeDocumentToFileSafe refuses to clobber corrupted bytes
+        } else {
+          let currentBuf: Buffer;
+          let parsedDisk: unknown;
+          try {
+            currentBuf = fs.readFileSync(filePath);
+            parsedDisk = JSON.parse(currentBuf.toString("utf-8"));
+          } catch {
+            this.recordFileWriteError(
+              managed.id,
+              "Backing file was externally modified with invalid JSON; refusing to overwrite.",
+            );
+            return "stale_rejected";
+          }
+          if (!validateParsedCanvasFile(parsedDisk)) {
+            this.recordFileWriteError(
+              managed.id,
+              "Backing file was externally modified with invalid JSON; refusing to overwrite.",
+            );
+            return "stale_rejected";
+          }
+          const currentDiskHash = computeFileSha256(currentBuf);
+          if (managed.lastKnownFileHash !== null && currentDiskHash !== managed.lastKnownFileHash) {
+            this.recordFileWriteError(
+              managed.id,
+              "Backing file changed externally on disk; reload or reconcile before saving.",
+            );
+            return "stale_rejected";
+          }
         }
       }
 
       managed.store.hydrateDocument({ ...params.document, id: resolvedId });
+      return "hydrated";
     };
 
     if (canonicalFilePath) {
@@ -966,11 +1230,17 @@ export class BoardManager {
           workspacePath: existingByPath.workspacePath ?? canonicalWsPath,
           filePath: canonicalFilePath,
         });
-        maybeHydrate(managed, existingByPath.id);
+        const status = maybeHydrate(managed, existingByPath.id);
+        recordClientAttachment(managed.id);
         if (!isReadOnly && !this.singleStoreMode) {
           this.setActiveBoard(managed.id, existingByPath.workspaceId ?? effectiveWorkspaceId ?? null);
         }
-        return managed;
+        return {
+          board: managed,
+          status,
+          attachStatus: status,
+          fileBacked: Boolean(managed.record.filePath),
+        };
       }
     }
 
@@ -978,15 +1248,57 @@ export class BoardManager {
     let resolvedId =
       rawId && rawId.trim() && rawId !== "__new__" ? sanitizeBoardId(rawId) : `board_${nanoid(10)}`;
 
-    // H3: Isolate duplicate document IDs across different files / Git worktrees even if the prior file no longer exists on disk
+    // P1-02: Pathless Custom Editor attach safety when a file-backed board already owns resolvedId
     const existingRecord = this.registry.boards[resolvedId];
+    const existingLoaded = this.loaded.get(resolvedId);
+    const existingFilePath = existingLoaded?.record.filePath ?? existingRecord?.filePath ?? null;
+    if (!canonicalFilePath && existingFilePath) {
+      const existing = existingLoaded ?? this.getOrLoadBoard(resolvedId);
+      const existingWs = existing.record.workspacePath
+        ? canonicalizeFilePath(existing.record.workspacePath)
+        : null;
+      const liveDoc = existing.store.getCanvas();
+      const normalizedIncoming = normalizeCanvasDocument(
+        { ...params.document, id: resolvedId },
+        resolvedId,
+        existing.record.name,
+      );
+      const workspaceDiffers = Boolean(canonicalWsPath && existingWs && existingWs !== canonicalWsPath);
+      const incomingContentMatchesLive =
+        extractSemanticDocumentFingerprint(normalizedIncoming) ===
+        extractSemanticDocumentFingerprint(liveDoc);
+      const clientPreviouslyAttached = Boolean(
+        trimmedClientId && this.boardAttachedClients.get(existing.id)?.has(trimmedClientId),
+      );
+      const validMatchingSuccessor =
+        params.baseVersion !== undefined &&
+        params.baseVersion === liveDoc.currentVersion &&
+        (clientPreviouslyAttached || isPlausibleDocumentSuccessor(liveDoc, normalizedIncoming));
+
+      if (workspaceDiffers || (!incomingContentMatchesLive && !validMatchingSuccessor && !clientPreviouslyAttached)) {
+        // NEVER overwrite `existing` or write to `existing.record.filePath`!
+        // Route into an isolated session-scoped detached board with `fileBacked: false`.
+        return createOrReuseDetachedBoard();
+      }
+
+      const status = maybeHydrate(existing, existing.id);
+      recordClientAttachment(existing.id);
+      if (!isReadOnly && !this.singleStoreMode) {
+        this.setActiveBoard(existing.id, existing.record.workspaceId ?? effectiveWorkspaceId ?? null);
+      }
+      return {
+        board: existing,
+        status,
+        attachStatus: status,
+        fileBacked: Boolean(existing.record.filePath),
+      };
+    }
+
+    // H3: Isolate duplicate document IDs across different files / Git worktrees even if the prior file no longer exists on disk
     if (existingRecord) {
       const existingFile = existingRecord.filePath ? canonicalizeFilePath(existingRecord.filePath) : null;
-      const existingWs = existingRecord.workspacePath ? canonicalizeFilePath(existingRecord.workspacePath) : null;
       if (canonicalFilePath && existingFile && existingFile !== canonicalFilePath) {
         resolvedId = deriveWorktreeBoardId(canonicalFilePath);
-      } else if (!canonicalFilePath && canonicalWsPath && existingWs && existingWs !== canonicalWsPath && existingFile) {
-        resolvedId = deriveWorktreeBoardId(`${canonicalWsPath}::${resolvedId}`);
       }
     }
 
@@ -996,11 +1308,17 @@ export class BoardManager {
       workspacePath: canonicalWsPath,
       filePath: canonicalFilePath,
     });
-    maybeHydrate(managed, resolvedId);
-    if (!isReadOnly && !this.singleStoreMode) {
+    const status = maybeHydrate(managed, resolvedId);
+    recordClientAttachment(managed.id);
+    if (!isReadOnly && !this.singleStoreMode && !managed.ephemeral) {
       this.setActiveBoard(managed.id, effectiveWorkspaceId ?? null);
     }
-    return managed;
+    return {
+      board: managed,
+      status,
+      attachStatus: status,
+      fileBacked: Boolean(managed.record.filePath),
+    };
   }
 
   /**
@@ -1083,6 +1401,7 @@ export class BoardManager {
           }
         }
 
+        const diskHash = computeFileSha256(rawBuf);
         const wasLoaded = this.loaded.has(boardId);
         const normalized = normalizeCanvasDocument(parsed, boardId, fallbackName);
         const managed = this.getOrLoadBoard(boardId, {
@@ -1094,10 +1413,36 @@ export class BoardManager {
         managed.record.workspaceId = workspaceId;
         managed.record.workspacePath = canonicalWsPath;
         managed.record.filePath = canonicalPath;
-        managed.lastKnownFileHash = computeFileSha256(rawBuf);
-        const liveDoc = managed.store.getCanvas();
-        if (!wasLoaded || normalized.currentVersion >= liveDoc.currentVersion) {
-          managed.store.hydrateDocument(normalized);
+        managed.store.setAllowedImportRoots([canonicalWsPath]);
+        if (!wasLoaded) {
+          const liveDoc = managed.store.getCanvas();
+          const liveIsEmpty =
+            liveDoc.currentVersion <= 1 &&
+            liveDoc.nodes.length === 0 &&
+            liveDoc.groups.length === 0 &&
+            liveDoc.threads.length === 0;
+          const contentMatches =
+            extractSemanticDocumentFingerprint(normalized) ===
+            extractSemanticDocumentFingerprint(liveDoc);
+          if (contentMatches) {
+            managed.lastKnownFileHash = diskHash;
+            this.recordFileWriteError(boardId, null);
+          } else if (liveIsEmpty || normalized.currentVersion > liveDoc.currentVersion) {
+            // Pair hash with the disk snapshot we are explicitly adopting on initial load
+            managed.lastKnownFileHash = diskHash;
+            managed.store.hydrateDocument(normalized);
+          } else {
+            this.recordFileWriteError(
+              boardId,
+              "Backing file changed externally on disk; reload or reconcile before saving.",
+            );
+          }
+        } else if (managed.lastKnownFileHash !== null && diskHash !== managed.lastKnownFileHash) {
+          // P1-03: NEVER re-hydrate or blindly refresh lastKnownFileHash on an already-loaded board
+          this.recordFileWriteError(
+            boardId,
+            "Backing file changed externally on disk; reload or reconcile before saving.",
+          );
         }
         this.registry.boards[boardId] = managed.record;
         changed = true;
@@ -1169,8 +1514,30 @@ export class BoardManager {
             throw new Error(msg);
           }
           const board = this.getOrLoadBoard(existingActiveId);
-          board.lastKnownFileHash = computeFileSha256(rawBuf);
-          this.recordFileWriteError(existingActiveId, null);
+          const currentDiskHash = computeFileSha256(rawBuf);
+          if (board.lastKnownFileHash !== null && currentDiskHash !== board.lastKnownFileHash) {
+            // P1-03: NEVER overwrite lastKnownFileHash to unmerged disk bytes!
+            this.recordFileWriteError(
+              existingActiveId,
+              "Backing file changed externally on disk; reload or reconcile before saving.",
+            );
+          } else if (board.lastKnownFileHash === null) {
+            const normalizedDisk = normalizeCanvasDocument(parsed, existingActiveId, board.record.name);
+            if (
+              extractSemanticDocumentFingerprint(normalizedDisk) ===
+              extractSemanticDocumentFingerprint(board.store.getCanvas())
+            ) {
+              board.lastKnownFileHash = currentDiskHash;
+              this.recordFileWriteError(existingActiveId, null);
+            } else {
+              this.recordFileWriteError(
+                existingActiveId,
+                "Backing file changed externally on disk; reload or reconcile before saving.",
+              );
+            }
+          } else {
+            this.recordFileWriteError(existingActiveId, null);
+          }
           return { board, relativePath: rel, absolutePath: canonicalExisting };
         }
       }
@@ -1226,7 +1593,13 @@ export class BoardManager {
       const match = this.findRecordByCanonicalFilePath(absPath);
       if (match) {
         const board = this.setActiveBoard(match.id, params.workspaceId);
-        board.lastKnownFileHash = computeFileSha256(rawBuf);
+        const currentDiskHash = computeFileSha256(rawBuf);
+        if (board.lastKnownFileHash !== null && currentDiskHash !== board.lastKnownFileHash) {
+          this.recordFileWriteError(
+            board.id,
+            "Backing file changed externally on disk; reload or reconcile before saving.",
+          );
+        }
         return { board, relativePath: relPath, absolutePath: absPath };
       }
 
@@ -1237,8 +1610,7 @@ export class BoardManager {
         workspacePath: canonicalWsPath,
         filePath: absPath,
       });
-      attached.lastKnownFileHash = computeFileSha256(rawBuf);
-      return { board: attached, relativePath: relPath, absolutePath: absPath };
+      return { board: attached.board, relativePath: relPath, absolutePath: absPath };
     }
 
     // If workspace already has a storage-only active board (no file yet), materialize it at targetRelPath
@@ -1282,7 +1654,10 @@ export class BoardManager {
     return { board, relativePath: targetRelPath, absolutePath: targetAbsPath };
   }
 
-  public deleteBoard(boardId: string): { deleted: boolean; nextActiveBoardId: string } {
+  public deleteBoard(
+    boardId: string,
+    options?: { purgeData?: boolean },
+  ): { deleted: boolean; nextActiveBoardId: string } {
     if (this.singleStoreMode) {
       throw new Error("Cannot delete the sole board in standalone mode.");
     }
@@ -1324,6 +1699,7 @@ export class BoardManager {
     }
     this.loaded.delete(safeId);
     this.lastFileWriteErrors.delete(safeId);
+    this.boardAttachedClients.delete(safeId);
     delete this.registry.boards[safeId];
 
     const remainingIds = Object.keys(this.registry.boards);
@@ -1344,13 +1720,17 @@ export class BoardManager {
       this.registry.lastActiveBoardId = fallbackId;
     }
 
-    // Remove board storage dir under ~/.orca-design-canvas/boards/<id> (never delete workspace .canvas.json files on disk)
-    const dataDir = path.join(this.boardsDir, safeId);
-    if (fs.existsSync(dataDir)) {
-      try {
-        fs.rmSync(dataDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup
+    // P1-05: Soft unlink of file-backed boards preserves ~/.orca-design-canvas/boards/<safeId>
+    // (assets + version history) unless purgeData === true; storage-only boards are purged immediately.
+    const shouldPurgeData = !targetRecord.filePath || options?.purgeData === true;
+    if (shouldPurgeData) {
+      const dataDir = path.join(this.boardsDir, safeId);
+      if (fs.existsSync(dataDir)) {
+        try {
+          fs.rmSync(dataDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup
+        }
       }
     }
 
@@ -1409,6 +1789,52 @@ export class BoardManager {
       } catch {
         // Best-effort disposal
       }
+    }
+  }
+
+  /**
+   * P2-10: Disposes all loaded stores & snapshot caches and awaits all in-flight bake drains
+   * under a bounded shutdown timeout so worker-only boards cannot outlive shutdown.
+   */
+  public async drainAllCaches(timeoutMs = 2000): Promise<void> {
+    const loadedBoards = Array.from(this.loaded.values());
+    const drainTasks: Array<Promise<unknown>> = [];
+    for (const managed of loadedBoards) {
+      try {
+        managed.store.dispose();
+      } catch {
+        // Best-effort disposal
+      }
+      try {
+        const maybePromise = managed.snapshotCache.dispose() as unknown;
+        if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
+          drainTasks.push(maybePromise as Promise<unknown>);
+        }
+      } catch {
+        // Best-effort disposal
+      }
+      try {
+        if (typeof managed.snapshotCache.drain === "function") {
+          drainTasks.push(managed.snapshotCache.drain());
+        }
+      } catch {
+        // Best-effort drain
+      }
+    }
+    if (drainTasks.length === 0) return;
+
+    const boundedMs = Math.max(0, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.allSettled(drainTasks),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, boundedMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 }
