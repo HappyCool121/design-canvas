@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type {
   AuthorRole,
   CanvasDocument,
@@ -49,12 +50,111 @@ export class SandboxError extends Error {
 export interface ActorContext {
   role: AuthorRole;
   agentName?: string;
-  /** Hard-bound focus session from transport (URL query, HTTP header, or stdio env/flag) */
+  /** Hard-bound focus session from transport (URL query, HTTP header, signed capability, or stdio env/flag) */
   boundFocusSession?: string;
   /** Soft/cooperative focus session passed via tool arguments */
   requestedFocusSession?: string;
   /** True when the transport bound this connection to a specific focus session */
   isHardBound: boolean;
+  /** Optional board ID cryptographically bound via signed capability token */
+  boundBoardId?: string;
+  /** True when the actor identity was derived from a verified signed capability token */
+  authenticatedByCapability?: boolean;
+}
+
+export interface CapabilityClaims {
+  role: "human" | "agent";
+  boardId?: string;
+  focusSessionId?: string;
+  agentName?: string;
+  iat: number;
+  exp?: number;
+}
+
+const CAPABILITY_PREFIX = "dc1";
+
+export function createCapabilitySecret(): string {
+  return crypto.randomBytes(32).toString("hex");
+}
+
+export function issueCapabilityToken(
+  secret: string,
+  claims: Omit<CapabilityClaims, "iat"> & { iat?: number },
+): string {
+  if (!secret) {
+    throw new Error("Capability secret is required to issue a token.");
+  }
+  const normalized: CapabilityClaims = {
+    role: claims.role,
+    ...(claims.boardId ? { boardId: claims.boardId.trim() } : {}),
+    ...(claims.focusSessionId ? { focusSessionId: claims.focusSessionId.trim() } : {}),
+    ...(claims.agentName ? { agentName: claims.agentName.trim() } : {}),
+    iat: typeof claims.iat === "number" && Number.isFinite(claims.iat) ? claims.iat : Math.floor(Date.now() / 1000),
+    ...(typeof claims.exp === "number" && Number.isFinite(claims.exp) ? { exp: claims.exp } : {}),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(normalized), "utf-8").toString("base64url");
+  const sigB64 = crypto.createHmac("sha256", secret).update(payloadB64).digest("base64url");
+  return `${CAPABILITY_PREFIX}.${payloadB64}.${sigB64}`;
+}
+
+export function verifyCapabilityToken(
+  secret: string | null | undefined,
+  token: string | null | undefined,
+): CapabilityClaims | null {
+  if (!secret || !token || typeof token !== "string") return null;
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(".");
+  if (parts.length !== 3 || parts[0] !== CAPABILITY_PREFIX) return null;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto.createHmac("sha256", secret).update(payloadB64).digest("base64url");
+  const providedBuf = Buffer.from(sigB64, "utf-8");
+  const expectedBuf = Buffer.from(expectedSig, "utf-8");
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf-8"));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.role !== "human" && obj.role !== "agent") return null;
+  if (typeof obj.iat !== "number" || !Number.isFinite(obj.iat)) return null;
+  if (obj.exp !== undefined) {
+    if (typeof obj.exp !== "number" || !Number.isFinite(obj.exp)) return null;
+    const now = obj.exp < 1e12 ? Date.now() / 1000 : Date.now();
+    if (now > obj.exp) return null;
+  }
+  if (obj.boardId !== undefined && typeof obj.boardId !== "string") return null;
+  if (obj.focusSessionId !== undefined && typeof obj.focusSessionId !== "string") return null;
+  if (obj.agentName !== undefined && typeof obj.agentName !== "string") return null;
+
+  return {
+    role: obj.role,
+    ...(obj.boardId?.trim() ? { boardId: obj.boardId.trim() } : {}),
+    ...(obj.focusSessionId?.trim() ? { focusSessionId: obj.focusSessionId.trim() } : {}),
+    ...(obj.agentName?.trim() ? { agentName: obj.agentName.trim() } : {}),
+    iat: obj.iat,
+    ...(typeof obj.exp === "number" ? { exp: obj.exp } : {}),
+  };
+}
+
+export function actorFromCapabilityClaims(claims: CapabilityClaims): ActorContext {
+  const isAgent = claims.role === "agent";
+  return {
+    role: claims.role,
+    agentName: claims.agentName || (isAgent ? "Design Agent" : "You"),
+    boundFocusSession: claims.focusSessionId,
+    isHardBound: isAgent && Boolean(claims.focusSessionId),
+    boundBoardId: claims.boardId,
+    authenticatedByCapability: true,
+  };
 }
 
 export const HUMAN_ACTOR: ActorContext = {
@@ -89,6 +189,8 @@ export function normalizeAgentActor(
     boundFocusSession: baseActor?.boundFocusSession,
     requestedFocusSession: overrides?.focusSession?.trim() || baseActor?.requestedFocusSession,
     isHardBound,
+    boundBoardId: baseActor?.boundBoardId,
+    authenticatedByCapability: baseActor?.authenticatedByCapability,
   };
 }
 

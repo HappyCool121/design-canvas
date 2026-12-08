@@ -5,6 +5,8 @@ import path from "node:path";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import { CanvasStore } from "./store.js";
+import { SandboxError } from "./sandbox.js";
+import { SnapshotCache } from "./snapshot-cache.js";
 
 function createTinyMp4Buffer(dir: string): { buffer: Buffer; hasFfmpeg: boolean } {
   const outPath = path.join(dir, "sample.mp4");
@@ -762,5 +764,203 @@ describe("CanvasStore", () => {
       if (prevRoot === undefined) delete process.env.CANVAS_IMPORT_ROOT;
       else process.env.CANVAS_IMPORT_ROOT = prevRoot;
     }
+  });
+
+  it("H7: conditional creation undo preserves nodes/groups/threads with later work, and guards revert with expectedHeadVersion & idempotencyKey", () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+    const agent = { role: "agent" as const, agentName: "codex-agent", isHardBound: false };
+
+    // 1. Node created by human, later edited by agent AND pinned with a comment -> creation undo must preserve it!
+    const note = store.addNoteNode({ title: "Hero Draft", content: "v1" });
+    const noteCreateVer = store.getCanvas().currentVersion;
+
+    store.updateNode(note.id, { content: "v2 agent polish" }, agent);
+    const pin = store.createThread({
+      anchor: { kind: "node-point", nodeId: note.id, nx: 0.5, ny: 0.5 },
+      body: "Keep this spacing",
+      author: "human",
+    });
+
+    const undoEdited = store.revertVersion(noteCreateVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(store.getNode(note.id)).toBeDefined();
+    expect((store.getNode(note.id) as { content: string }).content).toBe("v2 agent polish");
+    expect(store.getThread(pin.id)).toBeDefined();
+    expect(undoEdited.skippedConflicts.length).toBeGreaterThanOrEqual(2);
+    expect(undoEdited.skippedConflicts.some((c) => c.entityKind === "node" && c.entityId === note.id)).toBe(true);
+    expect(undoEdited.skippedConflicts.some((c) => c.field === "threads")).toBe(true);
+
+    // 2. Untouched created node (even if zIndex changed via bringToFront) CAN be cleanly undone!
+    const cleanNote = store.addNoteNode({ title: "Scratch Note", content: "temp" });
+    const cleanCreateVer = store.getCanvas().currentVersion;
+    store.updateNode(cleanNote.id, { bringToFront: true });
+    const undoClean = store.revertVersion(cleanCreateVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(undoClean.skippedConflicts).toHaveLength(0);
+    expect(store.getNode(cleanNote.id)).toBeUndefined();
+
+    // 3. Created group that acquired a new member later -> preserved with conflict!
+    const extraNode = store.addNoteNode({ title: "Extra Card", content: "added later" });
+    const group = store.addGroup({ title: "Section A" });
+    const groupCreateVer = store.getCanvas().currentVersion;
+    store.updateGroup(group.id, { addNodeIds: [extraNode.id] }, agent);
+
+    const undoGroup = store.revertVersion(groupCreateVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(store.getGroup(group.id)).toBeDefined();
+    expect(store.getNode(extraNode.id)?.groupId).toBe(group.id);
+    expect(undoGroup.skippedConflicts.some((c) => c.entityKind === "group" && c.field === "members")).toBe(true);
+
+    // 4. Created thread that acquired a reply later -> preserved with conflict!
+    const thread = store.createThread({
+      anchor: { kind: "canvas-point", x: 50, y: 50 },
+      body: "Initial question",
+    });
+    const threadCreateVer = store.getCanvas().currentVersion;
+    store.replyToThread(thread.id, { body: "Agent answer", author: "agent" }, agent);
+
+    const undoThread = store.revertVersion(threadCreateVer, { mode: "surgical", restoreMode: "undo-change" });
+    expect(store.getThread(thread.id)).toBeDefined();
+    expect(store.getThread(thread.id)?.messages).toHaveLength(2);
+    expect(undoThread.skippedConflicts.some((c) => c.entityKind === "thread" && c.field === "messages")).toBe(true);
+
+    // 5. expectedHeadVersion mismatch throws 409 VERSION_CONFLICT
+    const currentHead = store.getCanvas().currentVersion;
+    try {
+      store.revertVersion(noteCreateVer, {
+        mode: "surgical",
+        expectedHeadVersion: currentHead - 1,
+      });
+      expect.unreachable("Should have thrown VERSION_CONFLICT");
+    } catch (err) {
+      expect(err).toBeInstanceOf(SandboxError);
+      expect((err as SandboxError).statusCode).toBe(409);
+      expect((err as SandboxError).code).toBe("VERSION_CONFLICT");
+    }
+
+    // 6. idempotencyKey prevents double-revert and returns identical cached result on retry
+    const retryNote = store.addNoteNode({ title: "Retryable Note", content: "before" });
+    store.updateNode(retryNote.id, { content: "after" });
+    const editVer = store.getCanvas().currentVersion;
+    const headBefore = store.getCanvas().currentVersion;
+
+    const firstRevert = store.revertVersion(editVer, {
+      mode: "surgical",
+      expectedHeadVersion: headBefore,
+      idempotencyKey: "undo-op-123",
+    });
+    const versionAfterFirst = store.getCanvas().currentVersion;
+    expect(versionAfterFirst).toBe(headBefore + 1);
+
+    // Duplicate retry with the SAME expectedHeadVersion & idempotencyKey returns cached result without bumping version
+    const secondRevert = store.revertVersion(editVer, {
+      mode: "surgical",
+      expectedHeadVersion: headBefore,
+      idempotencyKey: "undo-op-123",
+    });
+    expect(store.getCanvas().currentVersion).toBe(versionAfterFirst);
+    expect(secondRevert.version.version).toBe(firstRevert.version.version);
+  });
+
+  it("M8 / L3: supports surgical sourcePatch on web-preview and emits board-qualified preview URLs in Markdown export", () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir, { boardId: "board_marketing" });
+
+    const preview = store.addWebPreviewNode({
+      title: "Hero Banner",
+      source: { kind: "html", html: "<h1>Initial HTML</h1>", css: "h1 { color: slate; }" },
+    });
+
+    // Simulate collaborator updating HTML
+    store.updateNode(preview.id, { sourcePatch: { html: "<h1>Newer Agent HTML</h1>" } });
+    // Now UI patches ONLY css via sourcePatch -> newer HTML must be preserved!
+    const afterCssPatch = store.updateNode(preview.id, {
+      sourcePatch: { css: "h1 { color: indigo; }" },
+    });
+    expect(afterCssPatch?.type).toBe("web-preview");
+    if (afterCssPatch?.type === "web-preview" && afterCssPatch.source.kind === "html") {
+      expect(afterCssPatch.source.html).toBe("<h1>Newer Agent HTML</h1>");
+      expect(afterCssPatch.source.css).toBe("h1 { color: indigo; }");
+      expect(afterCssPatch.revision).toBe(3);
+    }
+
+    // L3: Shared Markdown exporter emits board-qualified revisioned preview URL
+    const md = store.buildAgentMarkdownContext();
+    expect(md).toContain(`/previews/${preview.id}?board=board_marketing&rev=3`);
+  });
+
+  it("H9 / M2 / M9 / M11: enforces openContainedAssetFd, allowedImportRoots, bounded srcdoc inlining, strict image decode, and SnapshotCache disposal", async () => {
+    const dir = makeTempDir();
+    const wsRoot = makeTempDir();
+    const outsideDir = makeTempDir();
+    const store = new CanvasStore(dir, { allowedImportRoots: [wsRoot] });
+
+    // M9: Corrupt/header-only AVIF & truncated PNG rejected before saving node or writing asset file
+    const validPng = await sharp({
+      create: { width: 32, height: 32, channels: 4, background: { r: 99, g: 102, b: 241, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const headerOnlyAvif = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+      0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00,
+      0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x66, 0x31,
+    ]);
+    await expect(
+      store.addImageNodeFromBuffer({ buffer: headerOnlyAvif, filename: "fake.avif" }),
+    ).rejects.toThrow(/decode verification/i);
+    await expect(
+      store.addImageNodeFromBuffer({ buffer: validPng.subarray(0, 33), filename: "trunc.png" }),
+    ).rejects.toThrow(/decode verification/i);
+    expect(store.getCanvas().nodes).toHaveLength(0);
+    expect(fs.readdirSync(store.assetsDir)).toHaveLength(0);
+
+    // H9: setAllowedImportRoots blocks outside files and escaping symlinks
+    const insidePath = path.join(wsRoot, "ok.png");
+    const outsidePath = path.join(outsideDir, "secret.png");
+    fs.writeFileSync(insidePath, validPng);
+    fs.writeFileSync(outsidePath, validPng);
+    const escapingLink = path.join(wsRoot, "escape.png");
+    fs.symlinkSync(outsidePath, escapingLink);
+
+    const imported = await store.addImageNodeFromPath({ filePath: insidePath });
+    expect(imported.naturalWidth).toBe(32);
+    await expect(store.addImageNodeFromPath({ filePath: outsidePath })).rejects.toThrow(/outside allowed/i);
+    await expect(store.addImageNodeFromPath({ filePath: escapingLink })).rejects.toThrow(/outside allowed/i);
+
+    // H9: openContainedAssetFd returns valid fd + stable fileKey and rejects escaping symlink
+    const assetName = path.basename(imported.assetUrl);
+    const opened = store.openContainedAssetFd(assetName);
+    try {
+      expect(opened.stat.isFile()).toBe(true);
+      expect(opened.fileKey).toBe(`${opened.stat.dev}:${opened.stat.ino}:${opened.stat.mtimeMs}:${opened.stat.size}`);
+    } finally {
+      fs.closeSync(opened.fd);
+    }
+    fs.symlinkSync(outsidePath, path.join(store.assetsDir, "bad-link.png"));
+    expect(() => store.openContainedAssetFd("bad-link.png")).toThrow(/escapes board assets directory/i);
+
+    // M2: renderPreviewHtmlWithStats deduplicates reads and enforces aggregate byte budget
+    const preview = store.addWebPreviewNode({
+      title: "Repeated Asset Prototype",
+      source: {
+        kind: "html",
+        html: `<img src="/assets/${assetName}" /><img src="/assets/${assetName}" /><img src="/assets/${assetName}" /><img src="/assets/${assetName}" />`,
+      },
+    });
+    const tightBudget = store.renderPreviewHtmlWithStats(preview, { maxTotalInlinedBytes: 350 });
+    const generousBudget = store.renderPreviewHtmlWithStats(preview, { maxTotalInlinedBytes: 512 * 1024 });
+    expect(tightBudget.omittedAssets).toBeGreaterThan(0);
+    expect(tightBudget.totalBytes).toBeLessThan(generousBudget.totalBytes);
+    expect(generousBudget.omittedAssets).toBe(0);
+    expect(generousBudget.html).toContain("data:image/png;base64,");
+    expect(generousBudget.html).not.toContain(`/assets/${assetName}`);
+
+    // M11: SnapshotCache.dispose() immediately rejects new snapshot bakes and drain() resolves cleanly
+    const cache = new SnapshotCache(dir);
+    cache.dispose();
+    expect(cache.isDisposed()).toBe(true);
+    await expect(
+      cache.getOrBakeSnapshot({ node: preview, targetUrl: "http://127.0.0.1:1/previews/x" }),
+    ).rejects.toThrow(/disposed/i);
+    await cache.drain();
   });
 });

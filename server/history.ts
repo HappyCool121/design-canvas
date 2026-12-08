@@ -1369,6 +1369,100 @@ function applyThreadFieldUndo(
   }
 }
 
+function getNodeChangesSinceCreation(live: CanvasNode, created: CanvasNode): string[] {
+  const changed: string[] = [];
+  if (!deepEqual(live.title, created.title)) changed.push("title");
+  if (!deepEqual(live.description, created.description)) changed.push("description");
+  if (
+    !deepEqual(
+      { x: Math.round(live.x), y: Math.round(live.y) },
+      { x: Math.round(created.x), y: Math.round(created.y) },
+    )
+  ) {
+    changed.push("position");
+  }
+  if (
+    !deepEqual(
+      { width: Math.round(live.width), height: Math.round(live.height) },
+      { width: Math.round(created.width), height: Math.round(created.height) },
+    )
+  ) {
+    changed.push("size");
+  }
+  if (!deepEqual(live.groupId ?? null, created.groupId ?? null)) changed.push("groupId");
+
+  if (live.type === "note" && created.type === "note") {
+    if (!deepEqual(live.content, created.content)) changed.push("content");
+    if (!deepEqual(live.color, created.color)) changed.push("color");
+  } else if (live.type === "image" && created.type === "image") {
+    if (!deepEqual(normalizeImageCrop(live.crop), normalizeImageCrop(created.crop))) changed.push("crop");
+  } else if (live.type === "video" && created.type === "video") {
+    if (!deepEqual(live.loop, created.loop)) changed.push("loop");
+    if (!deepEqual(live.muted, created.muted)) changed.push("muted");
+  } else if (live.type === "web-preview" && created.type === "web-preview") {
+    if (!deepEqual(live.source, created.source)) changed.push("source");
+    if (!deepEqual(live.viewportPreset, created.viewportPreset)) changed.push("viewportPreset");
+    if (
+      !deepEqual(
+        { width: live.viewportWidth, height: live.viewportHeight },
+        { width: created.viewportWidth, height: created.viewportHeight },
+      )
+    ) {
+      changed.push("viewportSize");
+    }
+    if (!deepEqual(Boolean(live.aspectLocked), Boolean(created.aspectLocked))) changed.push("aspectLocked");
+    if (!deepEqual(live.renderMode ?? "auto", created.renderMode ?? "auto")) changed.push("renderMode");
+  }
+  return changed;
+}
+
+function getGroupChangesSinceCreation(live: CanvasGroup, created: CanvasGroup): string[] {
+  const changed: string[] = [];
+  if (!deepEqual(live.title, created.title)) changed.push("title");
+  if (!deepEqual(live.description, created.description)) changed.push("description");
+  if (!deepEqual(live.color, created.color)) changed.push("color");
+  if (!deepEqual(Boolean(live.collapsed), Boolean(created.collapsed))) changed.push("collapsed");
+  if (
+    !deepEqual(
+      { x: Math.round(live.x), y: Math.round(live.y) },
+      { x: Math.round(created.x), y: Math.round(created.y) },
+    )
+  ) {
+    changed.push("position");
+  }
+  if (
+    !deepEqual(
+      { width: Math.round(live.width), height: Math.round(live.height) },
+      { width: Math.round(created.width), height: Math.round(created.height) },
+    )
+  ) {
+    changed.push("size");
+  }
+  return changed;
+}
+
+function getThreadChangesSinceCreation(live: CommentThread, created: CommentThread): string[] {
+  const changed: string[] = [];
+  if (!deepEqual(live.status, created.status)) changed.push("status");
+  if (!deepEqual(live.messages, created.messages)) changed.push("messages");
+  if (!deepEqual(live.anchor, created.anchor)) changed.push("anchor");
+  return changed;
+}
+
+function getFocusChangesSinceCreation(live: FocusSession, created: FocusSession): string[] {
+  const changed: string[] = [];
+  if (!deepEqual(live.name, created.name)) changed.push("name");
+  if (!deepEqual(live.color, created.color)) changed.push("color");
+  if (!deepEqual(live.note, created.note)) changed.push("note");
+  if (!deepEqual(live.restrictionMode, created.restrictionMode)) changed.push("restrictionMode");
+  if (!deepEqual(live.allowCreate, created.allowCreate)) changed.push("allowCreate");
+  if (!deepEqual(live.exclusiveWriteLock, created.exclusiveWriteLock)) changed.push("exclusiveWriteLock");
+  if (!deepEqual(live.assignedAgent ?? null, created.assignedAgent ?? null)) changed.push("assignedAgent");
+  if (!deepEqual([...live.nodeIds].sort(), [...created.nodeIds].sort())) changed.push("nodeIds");
+  if (!deepEqual([...live.groupIds].sort(), [...created.groupIds].sort())) changed.push("groupIds");
+  return changed;
+}
+
 export function buildSurgicalRevertDocument(
   currentDoc: CanvasDocument,
   targetDetail: CanvasVersionDetail,
@@ -1519,6 +1613,13 @@ export function buildSurgicalRevertDocument(
   const order: Record<HistoryEntityKind, number> = { canvas: 0, group: 1, node: 2, thread: 3, focus: 4 };
   selectedChanges.sort((a, b) => order[a.entityKind] - order[b.entityKind]);
 
+  const sameVersionCreatedThreadIds = new Set(
+    targetDetail.changes
+      .filter((c) => c.entityKind === "thread" && c.operation === "created")
+      .map((c) => c.entityId),
+  );
+  const preservedCreatedGroupIds = new Set<string>();
+
   for (const ch of selectedChanges) {
     if (ch.entityKind === "canvas" && ch.operation === "updated" && ch.before) {
       const prev = ch.before as { name?: string };
@@ -1538,12 +1639,49 @@ export function buildSurgicalRevertDocument(
       }
     } else if (ch.entityKind === "group") {
       if (ch.operation === "created") {
-        nextDoc.groups = nextDoc.groups.filter((g) => g.id !== ch.entityId);
-        for (const n of nextDoc.nodes) {
-          if (n.groupId === ch.entityId) n.groupId = null;
-        }
-        for (const s of nextDoc.focusSessions) {
-          s.groupIds = s.groupIds.filter((id) => id !== ch.entityId);
+        const liveGroup = nextDoc.groups.find((g) => g.id === ch.entityId);
+        if (liveGroup) {
+          const createdAfter = (ch.after as CanvasGroup | null) ?? null;
+          const changedFields = createdAfter ? getGroupChangesSinceCreation(liveGroup, createdAfter) : [];
+          const initialMemberIds = new Set<string>(
+            targetDetail.snapshot
+              ? targetDetail.snapshot.nodes.filter((n) => n.groupId === ch.entityId).map((n) => n.id)
+              : targetDetail.changes
+                  .filter((c) => c.entityKind === "node" && (c.after as CanvasNode | null)?.groupId === ch.entityId)
+                  .map((c) => c.entityId),
+          );
+          const addedMembers = nextDoc.nodes.filter(
+            (n) => n.groupId === ch.entityId && !initialMemberIds.has(n.id),
+          );
+          if (changedFields.length > 0 || addedMembers.length > 0) {
+            preservedCreatedGroupIds.add(liveGroup.id);
+            if (changedFields.length > 0) {
+              skippedConflicts.push({
+                entityKind: "group",
+                entityId: liveGroup.id,
+                entityTitle: liveGroup.title,
+                field: changedFields.join(", "),
+                reason: `Group "${liveGroup.title}" was modified after creation (${changedFields.join(", ")}) and was preserved instead of deleted.`,
+              });
+            }
+            if (addedMembers.length > 0) {
+              skippedConflicts.push({
+                entityKind: "group",
+                entityId: liveGroup.id,
+                entityTitle: liveGroup.title,
+                field: "members",
+                reason: `Group "${liveGroup.title}" contains ${addedMembers.length} member node(s) added after creation and was preserved instead of deleted.`,
+              });
+            }
+          } else {
+            nextDoc.groups = nextDoc.groups.filter((g) => g.id !== ch.entityId);
+            for (const n of nextDoc.nodes) {
+              if (n.groupId === ch.entityId) n.groupId = null;
+            }
+            for (const s of nextDoc.focusSessions) {
+              s.groupIds = s.groupIds.filter((id) => id !== ch.entityId);
+            }
+          }
         }
       } else if (ch.operation === "deleted" && ch.before) {
         const restoredGroup = structuredClone(ch.before as CanvasGroup);
@@ -1570,13 +1708,44 @@ export function buildSurgicalRevertDocument(
     } else if (ch.entityKind === "node") {
       if (ch.operation === "created") {
         const existing = nextDoc.nodes.find((n) => n.id === ch.entityId);
-        if (existing?.type === "web-preview") affectedWebPreviewIds.add(existing.id);
-        nextDoc.nodes = nextDoc.nodes.filter((n) => n.id !== ch.entityId);
-        nextDoc.threads = nextDoc.threads.filter(
-          (t) => !(t.anchor.kind === "node-point" && t.anchor.nodeId === ch.entityId),
-        );
-        for (const s of nextDoc.focusSessions) {
-          s.nodeIds = s.nodeIds.filter((id) => id !== ch.entityId);
+        if (existing) {
+          const createdAfter = (ch.after as CanvasNode | null) ?? null;
+          const changedFields = createdAfter ? getNodeChangesSinceCreation(existing, createdAfter) : [];
+          const laterThreads = nextDoc.threads.filter(
+            (t) =>
+              t.anchor.kind === "node-point" &&
+              t.anchor.nodeId === ch.entityId &&
+              !sameVersionCreatedThreadIds.has(t.id),
+          );
+          if (changedFields.length > 0 || laterThreads.length > 0) {
+            if (changedFields.length > 0) {
+              skippedConflicts.push({
+                entityKind: "node",
+                entityId: existing.id,
+                entityTitle: existing.title,
+                field: changedFields.join(", "),
+                reason: `Node "${existing.title}" was modified after creation (${changedFields.join(", ")}) and was preserved instead of deleted.`,
+              });
+            }
+            if (laterThreads.length > 0) {
+              skippedConflicts.push({
+                entityKind: "node",
+                entityId: existing.id,
+                entityTitle: existing.title,
+                field: "threads",
+                reason: `Node "${existing.title}" has ${laterThreads.length} comment thread(s) anchored after creation and was preserved instead of deleted.`,
+              });
+            }
+          } else {
+            if (existing.type === "web-preview") affectedWebPreviewIds.add(existing.id);
+            nextDoc.nodes = nextDoc.nodes.filter((n) => n.id !== ch.entityId);
+            nextDoc.threads = nextDoc.threads.filter(
+              (t) => !(t.anchor.kind === "node-point" && t.anchor.nodeId === ch.entityId),
+            );
+            for (const s of nextDoc.focusSessions) {
+              s.nodeIds = s.nodeIds.filter((id) => id !== ch.entityId);
+            }
+          }
         }
       } else if (ch.operation === "deleted" && ch.before) {
         const restoredNode = structuredClone(ch.before as CanvasNode);
@@ -1598,22 +1767,44 @@ export function buildSurgicalRevertDocument(
       } else if (ch.operation === "updated" && ch.before) {
         const live = nextDoc.nodes.find((n) => n.id === ch.entityId);
         if (live) {
-          const previewChanged = applyNodeFieldUndo(
-            live,
-            ch.before as CanvasNode,
-            (ch.after as CanvasNode | null) ?? null,
-            ch.fields,
-            skippedConflicts,
-          );
-          if (live.groupId && !nextDoc.groups.some((g) => g.id === live.groupId)) {
-            live.groupId = null;
+          const afterNode = (ch.after as CanvasNode | null) ?? null;
+          const isOnlyPreservedGroupAttach =
+            ch.fields.length === 1 &&
+            ch.fields[0].field === "groupId" &&
+            Boolean(afterNode?.groupId && preservedCreatedGroupIds.has(afterNode.groupId));
+          if (!isOnlyPreservedGroupAttach) {
+            const previewChanged = applyNodeFieldUndo(
+              live,
+              ch.before as CanvasNode,
+              afterNode,
+              ch.fields,
+              skippedConflicts,
+            );
+            if (live.groupId && !nextDoc.groups.some((g) => g.id === live.groupId)) {
+              live.groupId = null;
+            }
+            if (previewChanged) affectedWebPreviewIds.add(live.id);
           }
-          if (previewChanged) affectedWebPreviewIds.add(live.id);
         }
       }
     } else if (ch.entityKind === "thread") {
       if (ch.operation === "created") {
-        nextDoc.threads = nextDoc.threads.filter((t) => t.id !== ch.entityId);
+        const liveThread = nextDoc.threads.find((t) => t.id === ch.entityId);
+        if (liveThread) {
+          const createdAfter = (ch.after as CommentThread | null) ?? null;
+          const changedFields = createdAfter ? getThreadChangesSinceCreation(liveThread, createdAfter) : [];
+          if (changedFields.length > 0) {
+            skippedConflicts.push({
+              entityKind: "thread",
+              entityId: liveThread.id,
+              entityTitle: `Pin #${liveThread.pinNumber}`,
+              field: changedFields.join(", "),
+              reason: `Comment thread Pin #${liveThread.pinNumber} was modified after creation (${changedFields.join(", ")}) and was preserved instead of deleted.`,
+            });
+          } else {
+            nextDoc.threads = nextDoc.threads.filter((t) => t.id !== ch.entityId);
+          }
+        }
       } else if (ch.operation === "deleted" && ch.before) {
         const restoredThread = structuredClone(ch.before as CommentThread);
         const anchorValid =
@@ -1639,10 +1830,23 @@ export function buildSurgicalRevertDocument(
       const validNodeIds = new Set(nextDoc.nodes.map((n) => n.id));
       const validGroupIds = new Set(nextDoc.groups.map((g) => g.id));
       if (ch.operation === "created") {
-        if (nextDoc.focusSessions.length > 1) {
-          nextDoc.focusSessions = nextDoc.focusSessions.filter((s) => s.id !== ch.entityId);
-          if (nextDoc.activeFocusSessionId === ch.entityId) {
-            nextDoc.activeFocusSessionId = nextDoc.focusSessions[0]?.id ?? null;
+        const liveSession = nextDoc.focusSessions.find((s) => s.id === ch.entityId);
+        if (liveSession) {
+          const createdAfter = (ch.after as FocusSession | null) ?? null;
+          const changedFields = createdAfter ? getFocusChangesSinceCreation(liveSession, createdAfter) : [];
+          if (changedFields.length > 0) {
+            skippedConflicts.push({
+              entityKind: "focus",
+              entityId: liveSession.id,
+              entityTitle: liveSession.name,
+              field: changedFields.join(", "),
+              reason: `Focus session "${liveSession.name}" was modified after creation (${changedFields.join(", ")}) and was preserved instead of deleted.`,
+            });
+          } else if (nextDoc.focusSessions.length > 1) {
+            nextDoc.focusSessions = nextDoc.focusSessions.filter((s) => s.id !== ch.entityId);
+            if (nextDoc.activeFocusSessionId === ch.entityId) {
+              nextDoc.activeFocusSessionId = nextDoc.focusSessions[0]?.id ?? null;
+            }
           }
         }
       } else if (ch.operation === "deleted" && ch.before) {

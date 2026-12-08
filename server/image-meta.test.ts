@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import sharp from "sharp";
-import { detectImageFormat, isValidImageBuffer, probeImageDimensions, sniffImageMimeType } from "./image-meta.js";
+import {
+  detectImageFormat,
+  isValidImageBuffer,
+  probeImageDimensions,
+  sniffImageMimeType,
+  verifyImageBuffer,
+} from "./image-meta.js";
 import { renderAnnotatedBuffer } from "./annotator.js";
 import type { CommentThread } from "../shared/types.js";
 
@@ -123,5 +129,62 @@ describe("probeImageDimensions (zero-dependency image header parser)", () => {
       if (prev === undefined) delete process.env.CANVAS_DISABLE_SHARP;
       else process.env.CANVAS_DISABLE_SHARP = prev;
     }
+  });
+
+  it("M9: verifies real raster decode via sharp and rejects truncated/header-only PNG, AVIF, and malformed SVG", async () => {
+    const validPng = await sharp({
+      create: { width: 48, height: 32, channels: 4, background: { r: 79, g: 70, b: 229, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const verifiedPng = await verifyImageBuffer(validPng);
+    expect(verifiedPng).toEqual({
+      format: "png",
+      width: 48,
+      height: 32,
+      mimeType: "image/png",
+    });
+
+    const validAvif = await sharp({
+      create: { width: 40, height: 24, channels: 4, background: { r: 16, g: 185, b: 129, alpha: 1 } },
+    })
+      .avif()
+      .toBuffer();
+    const verifiedAvif = await verifyImageBuffer(validAvif);
+    expect(verifiedAvif).toEqual({
+      format: "avif",
+      width: 40,
+      height: 24,
+      mimeType: "image/avif",
+    });
+
+    // Header-only PNG (signature + IHDR only, no IDAT/IEND) -> rejected!
+    const headerOnlyPng = validPng.subarray(0, 33);
+    await expect(verifyImageBuffer(headerOnlyPng)).rejects.toThrow();
+
+    // Partially truncated PNG (IHDR intact, IDAT cut mid-stream) -> rejected!
+    const halfPng = validPng.subarray(0, Math.floor(validPng.length * 0.55));
+    await expect(verifyImageBuffer(halfPng)).rejects.toThrow();
+
+    // Container-only AVIF header (ftypavif with no real image payload) -> rejected!
+    const headerOnlyAvif = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+      0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00,
+      0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x66, 0x31,
+    ]);
+    await expect(verifyImageBuffer(headerOnlyAvif)).rejects.toThrow();
+
+    // Malformed unclosed SVG -> rejected; well-formed SVG -> accepted
+    const unclosedSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect ');
+    await expect(verifyImageBuffer(unclosedSvg)).rejects.toThrow(/malformed|closing/i);
+
+    const validSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60"/></svg>');
+    await expect(verifyImageBuffer(validSvg)).resolves.toEqual({
+      format: "svg",
+      width: 120,
+      height: 60,
+      mimeType: "image/svg+xml",
+    });
   });
 });
