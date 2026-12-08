@@ -102,8 +102,20 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
   const [nameDraft, setNameDraft] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
   const [agentDraft, setAgentDraft] = useState("");
-  const lastSessionIdRef = useRef<string | null>(null);
+  const sessionKey = activeSession ? `${document?.id ?? "default"}:${activeSession.id}` : null;
+  const lastSessionKeyRef = useRef<string | null>(null);
   const dirtyFieldsRef = useRef<Set<"name" | "note" | "agent">>(new Set());
+  const fieldEditGenRef = useRef<Record<"name" | "note" | "agent", number>>({
+    name: 0,
+    note: 0,
+    agent: 0,
+  });
+  const inFlightGenRef = useRef<Partial<Record<"name" | "note" | "agent", number>>>({});
+
+  const markFieldDirty = (field: "name" | "note" | "agent") => {
+    dirtyFieldsRef.current.add(field);
+    fieldEditGenRef.current[field] += 1;
+  };
   const [copiedMcp, setCopiedMcp] = useState(false);
   const [launchAgentKind, setLaunchAgentKind] = useState<string>(orcaContext?.defaultAgent || "claude");
   const [orcaInstruction, setOrcaInstruction] = useState("");
@@ -117,10 +129,10 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
   }, [orcaContext?.defaultAgent]);
 
   useEffect(() => {
-    const nextId = activeSession?.id ?? null;
-    if (nextId !== lastSessionIdRef.current) {
-      lastSessionIdRef.current = nextId;
+    if (sessionKey !== lastSessionKeyRef.current) {
+      lastSessionKeyRef.current = sessionKey;
       dirtyFieldsRef.current.clear();
+      inFlightGenRef.current = {};
       setNameDraft(activeSession?.name ?? "");
       setNoteDraft(activeSession?.note ?? "");
       setAgentDraft(activeSession?.assignedAgent ?? "");
@@ -135,7 +147,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
     if (!dirtyFieldsRef.current.has("agent")) {
       setAgentDraft(activeSession?.assignedAgent ?? "");
     }
-  }, [activeSession?.id, activeSession?.name, activeSession?.note, activeSession?.assignedAgent]);
+  }, [sessionKey, activeSession?.name, activeSession?.note, activeSession?.assignedAgent]);
 
   const focusedGroups = (activeSession?.groupIds ?? [])
     .map((id) => document?.groups.find((g) => g.id === id))
@@ -169,31 +181,84 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
     }
   };
 
-  const commitSessionName = () => {
+  const commitSessionName = async () => {
     if (!activeSession) return;
-    dirtyFieldsRef.current.delete("name");
+    const targetSessionId = activeSession.id;
+    const targetSessionKey = sessionKey;
+    const gen = fieldEditGenRef.current.name;
+    if (inFlightGenRef.current.name === gen) return;
     const trimmed = nameDraft.trim();
-    if (trimmed && trimmed !== activeSession.name) {
-      void updateFocusSession(activeSession.id, { name: trimmed });
-    } else {
+    if (!trimmed) {
+      dirtyFieldsRef.current.delete("name");
       setNameDraft(activeSession.name);
+      return;
+    }
+    if (trimmed === activeSession.name) {
+      dirtyFieldsRef.current.delete("name");
+      setNameDraft(trimmed);
+      return;
+    }
+
+    inFlightGenRef.current.name = gen;
+    let updated: Awaited<ReturnType<typeof updateFocusSession>> = null;
+    try {
+      updated = await updateFocusSession(targetSessionId, { name: trimmed });
+    } finally {
+      if (inFlightGenRef.current.name === gen) delete inFlightGenRef.current.name;
+    }
+    if (updated && lastSessionKeyRef.current === targetSessionKey && fieldEditGenRef.current.name === gen) {
+      dirtyFieldsRef.current.delete("name");
+      setNameDraft(updated.name);
     }
   };
 
-  const commitSessionNote = () => {
+  const commitSessionNote = async () => {
     if (!activeSession) return;
-    dirtyFieldsRef.current.delete("note");
-    if (noteDraft !== activeSession.note) {
-      void updateFocusSession(activeSession.id, { note: noteDraft });
+    const targetSessionId = activeSession.id;
+    const targetSessionKey = sessionKey;
+    const gen = fieldEditGenRef.current.note;
+    if (inFlightGenRef.current.note === gen) return;
+    if (noteDraft === activeSession.note) {
+      dirtyFieldsRef.current.delete("note");
+      return;
+    }
+
+    inFlightGenRef.current.note = gen;
+    let updated: Awaited<ReturnType<typeof updateFocusSession>> = null;
+    try {
+      updated = await updateFocusSession(targetSessionId, { note: noteDraft });
+    } finally {
+      if (inFlightGenRef.current.note === gen) delete inFlightGenRef.current.note;
+    }
+    if (updated && lastSessionKeyRef.current === targetSessionKey && fieldEditGenRef.current.note === gen) {
+      dirtyFieldsRef.current.delete("note");
+      setNoteDraft(updated.note);
     }
   };
 
-  const commitAssignedAgent = () => {
+  const commitAssignedAgent = async () => {
     if (!activeSession) return;
-    dirtyFieldsRef.current.delete("agent");
+    const targetSessionId = activeSession.id;
+    const targetSessionKey = sessionKey;
+    const gen = fieldEditGenRef.current.agent;
+    if (inFlightGenRef.current.agent === gen) return;
     const trimmed = agentDraft.trim() || null;
-    if (trimmed !== (activeSession.assignedAgent ?? null)) {
-      void updateFocusSession(activeSession.id, { assignedAgent: trimmed });
+    if (trimmed === (activeSession.assignedAgent ?? null)) {
+      dirtyFieldsRef.current.delete("agent");
+      setAgentDraft(trimmed ?? "");
+      return;
+    }
+
+    inFlightGenRef.current.agent = gen;
+    let updated: Awaited<ReturnType<typeof updateFocusSession>> = null;
+    try {
+      updated = await updateFocusSession(targetSessionId, { assignedAgent: trimmed });
+    } finally {
+      if (inFlightGenRef.current.agent === gen) delete inFlightGenRef.current.agent;
+    }
+    if (updated && lastSessionKeyRef.current === targetSessionKey && fieldEditGenRef.current.agent === gen) {
+      dirtyFieldsRef.current.delete("agent");
+      setAgentDraft(updated.assignedAgent ?? "");
     }
   };
 
@@ -426,11 +491,11 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
             <input
               value={nameDraft}
               onChange={(e) => {
-                dirtyFieldsRef.current.add("name");
+                markFieldDirty("name");
                 setNameDraft(e.target.value);
               }}
-              onBlur={commitSessionName}
-              onKeyDown={(e) => e.key === "Enter" && commitSessionName()}
+              onBlur={() => void commitSessionName()}
+              onKeyDown={(e) => e.key === "Enter" && void commitSessionName()}
               placeholder="Focus session name"
               className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
             />
@@ -454,11 +519,11 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 <input
                   value={agentDraft}
                   onChange={(e) => {
-                    dirtyFieldsRef.current.add("agent");
+                    markFieldDirty("agent");
                     setAgentDraft(e.target.value);
                   }}
-                  onBlur={commitAssignedAgent}
-                  onKeyDown={(e) => e.key === "Enter" && commitAssignedAgent()}
+                  onBlur={() => void commitAssignedAgent()}
+                  onKeyDown={(e) => e.key === "Enter" && void commitAssignedAgent()}
                   placeholder="Assign agent…"
                   className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder:text-slate-400 focus:outline-none"
                 />
@@ -885,10 +950,10 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
               rows={3}
               value={noteDraft}
               onChange={(e) => {
-                dirtyFieldsRef.current.add("note");
+                markFieldDirty("note");
                 setNoteDraft(e.target.value);
               }}
-              onBlur={commitSessionNote}
+              onBlur={() => void commitSessionNote()}
               placeholder="Optional instructions for agents working in this focus session…"
               className="mt-1 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
             />

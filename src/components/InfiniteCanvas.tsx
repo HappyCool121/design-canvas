@@ -1259,6 +1259,7 @@ export function InfiniteCanvas({
       ? document?.nodes.find((n) => n.id === popoverAnchor.nodeId)
       : undefined;
 
+  const boardKey = document?.id ?? "default";
   const isEmpty = nodes.length === 0 && groups.length === 0 && (document?.threads.length ?? 0) === 0;
 
   return (
@@ -1328,7 +1329,7 @@ export function InfiniteCanvas({
           const isDimmed = focusSpotlightDim && hasAnyFocus && !isGroupInDimTarget;
           return (
             <CanvasGroupBox
-              key={group.id}
+              key={`${boardKey}:${group.id}`}
               group={group}
               members={members}
               openPinCount={openPinsByGroup.get(group.id) ?? 0}
@@ -1348,9 +1349,15 @@ export function InfiniteCanvas({
               activeAgentPresence={activeAgentPresence[group.id]}
               onSelect={() => selectGroup(group.id)}
               onBringToFront={() => {
+                if (isReadOnlyEditor) return;
                 const maxZ = Math.max(0, ...groups.map((g) => g.zIndex));
-                if (group.zIndex < maxZ) {
-                  updateGroupLocal(group.id, { zIndex: maxZ + 1 });
+                const isTiedAtTop = groups.some((g) => g.id !== group.id && g.zIndex === maxZ);
+                if (group.zIndex < maxZ || (group.zIndex === maxZ && isTiedAtTop)) {
+                  const nextZ = maxZ + 1;
+                  if (nextZ > group.zIndex) {
+                    updateGroupLocal(group.id, { zIndex: nextZ });
+                    void persistGroupPatch(group.id, { bringToFront: true });
+                  }
                 }
               }}
               onLocalMoveWithMembers={(nextX, nextY, dx, dy) =>
@@ -1403,7 +1410,7 @@ export function InfiniteCanvas({
 
           return (
             <CanvasNodeCard
-              key={node.id}
+              key={`${boardKey}:${node.id}`}
               node={node}
               threads={threadsByNode.get(node.id) ?? []}
               zoom={viewport.zoom}
@@ -1510,7 +1517,7 @@ export function InfiniteCanvas({
             if (thread.anchor.kind !== "canvas-point") return null;
             return (
               <div
-                key={thread.id}
+                key={`${boardKey}:${thread.id}`}
                 style={{ left: thread.anchor.x, top: thread.anchor.y, zIndex: 999 }}
                 className="absolute"
               >

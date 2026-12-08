@@ -26,15 +26,21 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   onWakeLive,
 }: WebPreviewNodeBodyProps) {
   const openInOrcaBrowser = useCanvasStore((s) => s.openInOrcaBrowser);
-  const serverPort = useCanvasStore((s) => s.orcaContext?.serverPort);
-  const configuredPort = useCanvasStore((s) => s.orcaContext?.configuredPort);
+  const activeBoardId = useCanvasStore((s) => s.activeBoardId ?? s.document?.id ?? null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [snapshotLoaded, setSnapshotLoaded] = useState(false);
   const [snapshotFailed, setSnapshotFailed] = useState(false);
   const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
-  const [srcDocHtml, setSrcDocHtml] = useState<string | null>(null);
-  const [srcDocError, setSrcDocError] = useState<string | null>(null);
+  const [srcDocState, setSrcDocState] = useState<{
+    key: string;
+    html: string;
+    omittedAssets: number;
+  } | null>(null);
+  const [srcDocErrorState, setSrcDocErrorState] = useState<{
+    key: string;
+    message: string;
+  } | null>(null);
   const [srcDocRetryNonce, setSrcDocRetryNonce] = useState(0);
 
   const isolated = isOrcaIsolatedFrame();
@@ -51,14 +57,26 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   const scaleX = node.width / virtualW;
   const scaleY = node.height / virtualH;
 
+  const boardKey = activeBoardId ?? "default";
+  const expectedSrcDocKey = `${boardKey}:${node.id}:${node.revision}`;
+  const activeSrcDoc = srcDocState?.key === expectedSrcDocKey ? srcDocState.html : null;
+  const activeSrcDocOmittedAssets =
+    srcDocState?.key === expectedSrcDocKey ? srcDocState.omittedAssets : 0;
+  const activeSrcDocError =
+    srcDocErrorState?.key === expectedSrcDocKey ? srcDocErrorState.message : null;
+
   const iframeSrc =
     node.source.kind === "url"
       ? node.source.url
-      : withBoardQuery(`/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`);
+      : withBoardQuery(
+          `/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`,
+          activeBoardId ?? undefined,
+        );
 
   const effectiveRefreshNonce = (snapshotRefreshNonce ?? 0) + localRefreshNonce;
   const rawSnapshotUrl = getNodeSnapshotUrl(node, effectiveRefreshNonce || undefined);
-  const needsSrcDocFallback = isHtmlInIsolatedFrame && effectiveMountLive && Boolean(srcDocError);
+  const needsSrcDocFallback =
+    isHtmlInIsolatedFrame && effectiveMountLive && Boolean(activeSrcDocError);
   const shouldFetchSnapshot =
     !effectiveMountLive || Boolean(effectiveRefreshNonce) || needsSrcDocFallback;
   const snapshotState = useResolvedAssetState(shouldFetchSnapshot ? rawSnapshotUrl : null);
@@ -68,38 +86,54 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   // Fetch inline HTML srcDoc with /assets/* inlined when running inside Orca's zero-network editor frame
   useEffect(() => {
     if (!isHtmlInIsolatedFrame || !effectiveMountLive) {
-      setSrcDocHtml(null);
-      setSrcDocError(null);
+      setSrcDocState(null);
+      setSrcDocErrorState(null);
       return;
     }
     let cancelled = false;
-    setSrcDocError(null);
-    fetchPreviewSrcDoc(node.id)
+    const requestKey = expectedSrcDocKey;
+    const requestBoardId = activeBoardId ?? undefined;
+    setSrcDocErrorState((prev) => (prev?.key === requestKey ? null : prev));
+    fetchPreviewSrcDoc(node.id, requestBoardId)
       .then((res) => {
         if (!cancelled) {
-          setSrcDocHtml(res.html);
-          setSrcDocError(null);
+          const omitted =
+            typeof (res as { omittedAssets?: unknown }).omittedAssets === "number"
+              ? ((res as { omittedAssets?: number }).omittedAssets ?? 0)
+              : 0;
+          setSrcDocState({ key: requestKey, html: res.html, omittedAssets: omitted });
+          setSrcDocErrorState(null);
         }
       })
       .catch((err) => {
         if (!cancelled) {
-          setSrcDocHtml(null);
-          setSrcDocError(
-            err instanceof Error && err.message.trim()
-              ? err.message
-              : "Failed to load isolated HTML preview",
-          );
+          setSrcDocState((prev) => (prev?.key === requestKey ? null : prev));
+          setSrcDocErrorState({
+            key: requestKey,
+            message:
+              err instanceof Error && err.message.trim()
+                ? err.message
+                : "Failed to load isolated HTML preview",
+          });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [isHtmlInIsolatedFrame, effectiveMountLive, node.id, node.revision, srcDocRetryNonce]);
+  }, [
+    isHtmlInIsolatedFrame,
+    effectiveMountLive,
+    activeBoardId,
+    expectedSrcDocKey,
+    node.id,
+    node.revision,
+    srcDocRetryNonce,
+  ]);
 
-  // Reset loaded state when source revision changes or iframe unmounts
+  // Reset loaded state when board, source revision, or srcDoc changes or iframe unmounts
   useEffect(() => {
     setIframeLoaded(false);
-  }, [node.id, node.revision, iframeSrc, effectiveMountLive, srcDocHtml]);
+  }, [boardKey, node.id, node.revision, iframeSrc, effectiveMountLive, activeSrcDoc]);
 
   useEffect(() => {
     setSnapshotLoaded(false);
@@ -113,7 +147,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   };
 
   const handleRetrySrcDoc = () => {
-    setSrcDocError(null);
+    setSrcDocErrorState(null);
     setSrcDocRetryNonce((n) => n + 1);
   };
 
@@ -132,38 +166,13 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
 
   const showSnapshotLayer = !effectiveMountLive || !iframeLoaded;
 
-  const isSameOrWorkerOriginUrl = (() => {
-    if (node.source.kind !== "url" || typeof window === "undefined") return false;
-    try {
-      const parsed = new URL(node.source.url, window.location.href);
-      if (parsed.origin === window.location.origin) return true;
-      const host = parsed.hostname.toLowerCase();
-      const isLoopback =
-        host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
-      if (isLoopback) {
-        const workerPorts = new Set<string>();
-        if (serverPort) workerPorts.add(String(serverPort));
-        if (configuredPort) workerPorts.add(String(configuredPort));
-        if (window.location.port) workerPorts.add(window.location.port);
-        if (workerPorts.size === 0) workerPorts.add("4310");
-        const effectivePort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-        if (workerPorts.has(effectivePort)) return true;
-      }
-      return false;
-    } catch {
-      // Fail closed if URL cannot be parsed
-      return true;
-    }
-  })();
-
-  // Never grant allow-same-origin to inline HTML prototypes or URLs targeting the current origin
-  // or loopback canvas worker port so embedded scripts cannot access window.parent or bridge state.
+  // Never grant allow-same-origin to any preview iframe (URL or inline HTML).
+  // URL previews can redirect or navigate to another origin after initial load,
+  // and sandbox privileges persist across in-frame navigation.
   const iframeSandbox =
-    node.source.kind === "html" || isSameOrWorkerOriginUrl
-      ? isHtmlInIsolatedFrame
-        ? "allow-scripts allow-forms allow-modals"
-        : "allow-scripts allow-forms allow-popups allow-modals"
-      : "allow-scripts allow-forms allow-popups allow-modals allow-same-origin";
+    node.source.kind === "url"
+      ? "allow-scripts allow-forms allow-popups allow-downloads"
+      : "allow-scripts allow-forms allow-popups";
 
   return (
     <div
@@ -250,14 +259,14 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
       )}
 
       {/* Isolated HTML srcDoc loading / error fallback panel (when no baked fallback image is displayed) */}
-      {isHtmlInIsolatedFrame && effectiveMountLive && srcDocHtml === null && !snapshotLoaded && (
+      {isHtmlInIsolatedFrame && effectiveMountLive && activeSrcDoc === null && !snapshotLoaded && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-50 to-slate-100 px-4 text-center">
-          {srcDocError ? (
+          {activeSrcDocError ? (
             <>
               <AlertTriangle className="h-4 w-4 text-amber-600" />
               <span className="text-xs font-medium text-slate-700">Preview failed to load</span>
-              <span className="max-w-60 truncate text-[10px] text-slate-500" title={srcDocError}>
-                {srcDocError}
+              <span className="max-w-60 truncate text-[10px] text-slate-500" title={activeSrcDocError}>
+                {activeSrcDocError}
               </span>
               <div className="flex flex-wrap items-center justify-center gap-1.5">
                 <button
@@ -296,15 +305,16 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
       )}
 
       {/* Live Iframe Layer (unmounted completely when off-screen, frozen, eco-sleeping, zoomed out, or URL in isolated frame) */}
-      {effectiveMountLive && (!isHtmlInIsolatedFrame || srcDocHtml !== null) && (
+      {effectiveMountLive && (!isHtmlInIsolatedFrame || activeSrcDoc !== null) && (
         <iframe
           ref={iframeRef}
-          key={`${node.id}-${node.revision}-${isHtmlInIsolatedFrame ? "srcdoc" : "src"}`}
+          key={`${boardKey}-${node.id}-${node.revision}-${isHtmlInIsolatedFrame ? "srcdoc" : "src"}`}
           title={node.title}
           src={isHtmlInIsolatedFrame ? undefined : iframeSrc}
-          srcDoc={isHtmlInIsolatedFrame ? (srcDocHtml ?? undefined) : undefined}
+          srcDoc={isHtmlInIsolatedFrame ? (activeSrcDoc ?? undefined) : undefined}
           onLoad={() => setIframeLoaded(true)}
           sandbox={iframeSandbox}
+          referrerPolicy="no-referrer"
           style={{
             width: virtualW,
             height: virtualH,
@@ -315,6 +325,35 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
             interactive ? "pointer-events-auto" : "pointer-events-none"
           }`}
         />
+      )}
+
+      {/* Subtle notice when large assets were omitted from isolated srcDoc preview */}
+      {isHtmlInIsolatedFrame && effectiveMountLive && activeSrcDoc !== null && activeSrcDocOmittedAssets > 0 && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          title="Some large assets omitted in isolated view — open in Live Browser"
+          className="pointer-events-auto absolute bottom-2 right-2 z-20 flex items-center gap-1 rounded-full bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm backdrop-blur-xs"
+        >
+          <AlertTriangle className="h-2.5 w-2.5 text-amber-300" />
+          <span className="text-amber-200">
+            {activeSrcDocOmittedAssets === 1
+              ? "1 asset omitted"
+              : `${activeSrcDocOmittedAssets} assets omitted`}
+          </span>
+          <span className="text-white/30">·</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void openInOrcaBrowser();
+            }}
+            title="Some large assets omitted in isolated view — open in Live Browser"
+            className="inline-flex items-center gap-1 rounded-full px-1 py-0.5 text-emerald-300 hover:bg-white/15 cursor-pointer"
+          >
+            <ExternalLink className="h-2.5 w-2.5" />
+            <span>Live Browser</span>
+          </button>
+        </div>
       )}
 
       {/* When isolated inline HTML failed and fell back to a baked snapshot, offer 1-click Retry & Live Browser */}
@@ -331,7 +370,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
               e.stopPropagation();
               handleRetrySrcDoc();
             }}
-            title={srcDocError ?? "Retry loading isolated preview"}
+            title={activeSrcDocError ?? "Retry loading isolated preview"}
             className="inline-flex items-center gap-1 rounded-full px-1 py-0.5 hover:bg-white/15 cursor-pointer"
           >
             <RefreshCw className="h-2.5 w-2.5 text-sky-300" />

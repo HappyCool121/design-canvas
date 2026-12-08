@@ -46,6 +46,7 @@ import {
   type ViewportPreset,
   type WebPreviewRenderMode,
 } from "../../shared/types";
+import type { UpdateGroupInput, UpdateNodeInput } from "../../shared/schemas";
 import {
   computeCroppedNodeFrame,
   getCroppedPixelRect,
@@ -221,23 +222,49 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
   const [vpWDraft, setVpWDraft] = useState(1440);
   const [vpHDraft, setVpHDraft] = useState(900);
 
-  const lastNodeIdRef = useRef<string | null>(null);
-  const lastGroupIdRef = useRef<string | null>(null);
-  const dirtyFieldsRef = useRef<
-    Set<"title" | "description" | "url" | "html" | "css" | "vpW" | "vpH" | "groupTitle" | "groupDesc">
-  >(new Set());
+  type InspectorDirtyField =
+    | "title"
+    | "description"
+    | "url"
+    | "html"
+    | "css"
+    | "vpW"
+    | "vpH"
+    | "groupTitle"
+    | "groupDesc";
+
+  const selectedNodeKey = selectedNode ? `${document?.id ?? "default"}:${selectedNode.id}` : null;
+  const selectedGroupKey = selectedGroup ? `${document?.id ?? "default"}:${selectedGroup.id}` : null;
+
+  const lastNodeKeyRef = useRef<string | null>(null);
+  const lastGroupKeyRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<InspectorDirtyField>>(new Set());
+  const fieldEditGenRef = useRef<Record<InspectorDirtyField, number>>({
+    title: 0,
+    description: 0,
+    url: 0,
+    html: 0,
+    css: 0,
+    vpW: 0,
+    vpH: 0,
+    groupTitle: 0,
+    groupDesc: 0,
+  });
+  const inFlightGenRef = useRef<Partial<Record<InspectorDirtyField, number>>>({});
+
+  const markFieldDirty = (field: InspectorDirtyField) => {
+    dirtyFieldsRef.current.add(field);
+    fieldEditGenRef.current[field] += 1;
+  };
 
   useEffect(() => {
-    const nextId = selectedNode?.id ?? null;
-    if (nextId !== lastNodeIdRef.current) {
-      lastNodeIdRef.current = nextId;
-      dirtyFieldsRef.current.delete("title");
-      dirtyFieldsRef.current.delete("description");
-      dirtyFieldsRef.current.delete("url");
-      dirtyFieldsRef.current.delete("html");
-      dirtyFieldsRef.current.delete("css");
-      dirtyFieldsRef.current.delete("vpW");
-      dirtyFieldsRef.current.delete("vpH");
+    if (selectedNodeKey !== lastNodeKeyRef.current) {
+      lastNodeKeyRef.current = selectedNodeKey;
+      const nodeFields: InspectorDirtyField[] = ["title", "description", "url", "html", "css", "vpW", "vpH"];
+      for (const f of nodeFields) {
+        dirtyFieldsRef.current.delete(f);
+        delete inFlightGenRef.current[f];
+      }
       setTitleDraft(selectedNode?.title ?? "");
       setDescDraft(selectedNode?.description ?? "");
       if (selectedNode?.type === "web-preview") {
@@ -277,14 +304,15 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
         setVpHDraft(selectedNode.viewportHeight);
       }
     }
-  }, [selectedNode]);
+  }, [selectedNodeKey, selectedNode]);
 
   useEffect(() => {
-    const nextGroupId = selectedGroup?.id ?? null;
-    if (nextGroupId !== lastGroupIdRef.current) {
-      lastGroupIdRef.current = nextGroupId;
+    if (selectedGroupKey !== lastGroupKeyRef.current) {
+      lastGroupKeyRef.current = selectedGroupKey;
       dirtyFieldsRef.current.delete("groupTitle");
       dirtyFieldsRef.current.delete("groupDesc");
+      delete inFlightGenRef.current.groupTitle;
+      delete inFlightGenRef.current.groupDesc;
       setGroupTitleDraft(selectedGroup?.title ?? "");
       setGroupDescDraft(selectedGroup?.description ?? "");
       return;
@@ -295,7 +323,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
     if (!dirtyFieldsRef.current.has("groupDesc")) {
       setGroupDescDraft(selectedGroup?.description ?? "");
     }
-  }, [selectedGroup]);
+  }, [selectedGroupKey, selectedGroup]);
 
   const isSelectedNodeFocused = Boolean(
     selectedNode &&
@@ -315,108 +343,232 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
   const openThreadCount = (document?.threads ?? []).filter((t) => t.status === "open").length;
   const nodeTitleById = new Map((document?.nodes ?? []).map((n) => [n.id, n.title]));
 
-  const commitSelectedMeta = (field?: "title" | "description") => {
+  const commitSelectedMeta = async (field?: "title" | "description") => {
     if (!selectedNode) return;
-    const patch: Record<string, unknown> = {};
+    const targetNodeId = selectedNode.id;
+    const targetNodeKey = selectedNodeKey;
+    const patch: UpdateNodeInput = {};
+    const committed: Array<{ field: "title" | "description"; gen: number; value?: string }> = [];
+
     if (!field || field === "title") {
-      dirtyFieldsRef.current.delete("title");
+      const gen = fieldEditGenRef.current.title;
       const trimmedTitle = titleDraft.trim();
-      if (trimmedTitle && trimmedTitle !== selectedNode.title) {
-        patch.title = trimmedTitle;
-      } else if (!trimmedTitle) {
+      if (!trimmedTitle) {
+        dirtyFieldsRef.current.delete("title");
         setTitleDraft(selectedNode.title);
+      } else if (trimmedTitle !== selectedNode.title) {
+        if (inFlightGenRef.current.title !== gen) {
+          patch.title = trimmedTitle;
+          committed.push({ field: "title", gen, value: trimmedTitle });
+        }
+      } else {
+        dirtyFieldsRef.current.delete("title");
+        setTitleDraft(trimmedTitle);
       }
     }
     if (!field || field === "description") {
-      dirtyFieldsRef.current.delete("description");
+      const gen = fieldEditGenRef.current.description;
       if (descDraft !== selectedNode.description) {
-        patch.description = descDraft;
+        if (inFlightGenRef.current.description !== gen) {
+          patch.description = descDraft;
+          committed.push({ field: "description", gen });
+        }
+      } else {
+        dirtyFieldsRef.current.delete("description");
       }
     }
-    if (Object.keys(patch).length > 0) {
-      updateNodeLocal(selectedNode.id, patch);
-      void persistNodePatch(selectedNode.id, patch);
+
+    if (committed.length === 0) return;
+
+    for (const item of committed) {
+      inFlightGenRef.current[item.field] = item.gen;
+    }
+    let ok = false;
+    try {
+      ok = await persistNodePatch(targetNodeId, patch);
+    } finally {
+      for (const item of committed) {
+        if (inFlightGenRef.current[item.field] === item.gen) {
+          delete inFlightGenRef.current[item.field];
+        }
+      }
+    }
+    if (ok && lastNodeKeyRef.current === targetNodeKey) {
+      for (const item of committed) {
+        if (fieldEditGenRef.current[item.field] === item.gen) {
+          dirtyFieldsRef.current.delete(item.field);
+          if (item.field === "title" && item.value !== undefined) {
+            setTitleDraft(item.value);
+          }
+        }
+      }
     }
   };
 
-  const commitGroupMeta = (field?: "groupTitle" | "groupDesc") => {
+  const commitGroupMeta = async (field?: "groupTitle" | "groupDesc") => {
     if (!selectedGroup) return;
-    const patch: Record<string, unknown> = {};
+    const targetGroupId = selectedGroup.id;
+    const targetGroupKey = selectedGroupKey;
+    const patch: UpdateGroupInput = {};
+    const committed: Array<{ field: "groupTitle" | "groupDesc"; gen: number; value?: string }> = [];
+
     if (!field || field === "groupTitle") {
-      dirtyFieldsRef.current.delete("groupTitle");
+      const gen = fieldEditGenRef.current.groupTitle;
       const trimmed = groupTitleDraft.trim();
-      if (trimmed && trimmed !== selectedGroup.title) {
-        patch.title = trimmed;
-      } else if (!trimmed) {
+      if (!trimmed) {
+        dirtyFieldsRef.current.delete("groupTitle");
         setGroupTitleDraft(selectedGroup.title);
+      } else if (trimmed !== selectedGroup.title) {
+        if (inFlightGenRef.current.groupTitle !== gen) {
+          patch.title = trimmed;
+          committed.push({ field: "groupTitle", gen, value: trimmed });
+        }
+      } else {
+        dirtyFieldsRef.current.delete("groupTitle");
+        setGroupTitleDraft(trimmed);
       }
     }
     if (!field || field === "groupDesc") {
-      dirtyFieldsRef.current.delete("groupDesc");
+      const gen = fieldEditGenRef.current.groupDesc;
       if (groupDescDraft !== selectedGroup.description) {
-        patch.description = groupDescDraft;
+        if (inFlightGenRef.current.groupDesc !== gen) {
+          patch.description = groupDescDraft;
+          committed.push({ field: "groupDesc", gen });
+        }
+      } else {
+        dirtyFieldsRef.current.delete("groupDesc");
       }
     }
-    if (Object.keys(patch).length > 0) {
-      updateGroupLocal(selectedGroup.id, patch);
-      void persistGroupPatch(selectedGroup.id, patch);
+
+    if (committed.length === 0) return;
+
+    for (const item of committed) {
+      inFlightGenRef.current[item.field] = item.gen;
+    }
+    let ok = false;
+    try {
+      ok = await persistGroupPatch(targetGroupId, patch);
+    } finally {
+      for (const item of committed) {
+        if (inFlightGenRef.current[item.field] === item.gen) {
+          delete inFlightGenRef.current[item.field];
+        }
+      }
+    }
+    if (ok && lastGroupKeyRef.current === targetGroupKey) {
+      for (const item of committed) {
+        if (fieldEditGenRef.current[item.field] === item.gen) {
+          dirtyFieldsRef.current.delete(item.field);
+          if (item.field === "groupTitle" && item.value !== undefined) {
+            setGroupTitleDraft(item.value);
+          }
+        }
+      }
     }
   };
 
-  const applyPreset = (preset: ViewportPreset) => {
+  const applyPreset = async (preset: ViewportPreset) => {
     if (!selectedNode || selectedNode.type !== "web-preview") return;
-    dirtyFieldsRef.current.delete("vpW");
-    dirtyFieldsRef.current.delete("vpH");
+    const targetNodeId = selectedNode.id;
+    const targetNodeKey = selectedNodeKey;
+    const vpWGen = fieldEditGenRef.current.vpW;
+    const vpHGen = fieldEditGenRef.current.vpH;
+    let patch: UpdateNodeInput;
+    let nextW: number;
+    let nextH: number;
     if (preset === "responsive") {
-      const patch = {
-        viewportPreset: "responsive" as const,
-        viewportWidth: Math.round(selectedNode.width),
-        viewportHeight: Math.round(selectedNode.height),
+      nextW = Math.round(selectedNode.width);
+      nextH = Math.round(selectedNode.height);
+      patch = {
+        viewportPreset: "responsive",
+        viewportWidth: nextW,
+        viewportHeight: nextH,
       };
-      updateNodeLocal(selectedNode.id, patch);
-      void persistNodePatch(selectedNode.id, patch);
-      return;
-    }
-    if (preset === "custom") {
-      const patch = {
-        viewportPreset: "custom" as const,
-        viewportWidth: vpWDraft,
-        viewportHeight: vpHDraft,
+    } else if (preset === "custom") {
+      nextW = Math.max(240, Math.min(3840, Math.round(vpWDraft || 1280)));
+      nextH = Math.max(200, Math.min(3840, Math.round(vpHDraft || 800)));
+      patch = {
+        viewportPreset: "custom",
+        viewportWidth: nextW,
+        viewportHeight: nextH,
       };
-      updateNodeLocal(selectedNode.id, patch);
-      void persistNodePatch(selectedNode.id, patch);
-      return;
+    } else {
+      const size = VIEWPORT_PRESET_SIZES[preset];
+      const maxCardW = preset === "mobile" ? 320 : preset === "tablet" ? 440 : 680;
+      const scale = Math.min(1, maxCardW / size.width);
+      nextW = size.width;
+      nextH = size.height;
+      patch = {
+        viewportPreset: preset,
+        viewportWidth: size.width,
+        viewportHeight: size.height,
+        width: Math.round(size.width * scale),
+        height: Math.round(size.height * scale),
+      };
     }
-    const size = VIEWPORT_PRESET_SIZES[preset];
-    const maxCardW = preset === "mobile" ? 320 : preset === "tablet" ? 440 : 680;
-    const scale = Math.min(1, maxCardW / size.width);
-    const patch = {
-      viewportPreset: preset,
-      viewportWidth: size.width,
-      viewportHeight: size.height,
-      width: Math.round(size.width * scale),
-      height: Math.round(size.height * scale),
-    };
-    updateNodeLocal(selectedNode.id, patch);
-    void persistNodePatch(selectedNode.id, patch);
+    const ok = await persistNodePatch(targetNodeId, patch);
+    if (ok && lastNodeKeyRef.current === targetNodeKey) {
+      if (fieldEditGenRef.current.vpW === vpWGen) {
+        dirtyFieldsRef.current.delete("vpW");
+        setVpWDraft(nextW);
+      }
+      if (fieldEditGenRef.current.vpH === vpHGen) {
+        dirtyFieldsRef.current.delete("vpH");
+        setVpHDraft(nextH);
+      }
+    }
   };
 
-  const commitCustomViewport = () => {
+  const commitCustomViewport = async () => {
     if (!selectedNode || selectedNode.type !== "web-preview") return;
-    dirtyFieldsRef.current.delete("vpW");
-    dirtyFieldsRef.current.delete("vpH");
+    const targetNodeId = selectedNode.id;
+    const targetNodeKey = selectedNodeKey;
+    const vpWGen = fieldEditGenRef.current.vpW;
+    const vpHGen = fieldEditGenRef.current.vpH;
+    if (inFlightGenRef.current.vpW === vpWGen && inFlightGenRef.current.vpH === vpHGen) return;
+
     const nextW = Math.max(240, Math.min(3840, Math.round(vpWDraft || 1280)));
     const nextH = Math.max(200, Math.min(3840, Math.round(vpHDraft || 800)));
+    if (
+      selectedNode.viewportPreset === "custom" &&
+      nextW === selectedNode.viewportWidth &&
+      nextH === selectedNode.viewportHeight
+    ) {
+      dirtyFieldsRef.current.delete("vpW");
+      dirtyFieldsRef.current.delete("vpH");
+      setVpWDraft(nextW);
+      setVpHDraft(nextH);
+      return;
+    }
+
     const currentScale = selectedNode.width / Math.max(1, selectedNode.viewportWidth);
-    const patch = {
-      viewportPreset: "custom" as const,
+    const patch: UpdateNodeInput = {
+      viewportPreset: "custom",
       viewportWidth: nextW,
       viewportHeight: nextH,
       width: Math.max(200, Math.round(nextW * currentScale)),
       height: Math.max(150, Math.round(nextH * currentScale)),
     };
-    updateNodeLocal(selectedNode.id, patch);
-    void persistNodePatch(selectedNode.id, patch);
+
+    inFlightGenRef.current.vpW = vpWGen;
+    inFlightGenRef.current.vpH = vpHGen;
+    let ok = false;
+    try {
+      ok = await persistNodePatch(targetNodeId, patch);
+    } finally {
+      if (inFlightGenRef.current.vpW === vpWGen) delete inFlightGenRef.current.vpW;
+      if (inFlightGenRef.current.vpH === vpHGen) delete inFlightGenRef.current.vpH;
+    }
+    if (ok && lastNodeKeyRef.current === targetNodeKey) {
+      if (fieldEditGenRef.current.vpW === vpWGen) {
+        dirtyFieldsRef.current.delete("vpW");
+        setVpWDraft(nextW);
+      }
+      if (fieldEditGenRef.current.vpH === vpHGen) {
+        dirtyFieldsRef.current.delete("vpH");
+        setVpHDraft(nextH);
+      }
+    }
   };
 
   const applyDynamicScale = (scalePct: number) => {
@@ -436,34 +588,162 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
     void persistNodePatch(selectedNode.id, { aspectLocked: nextLocked });
   };
 
-  const commitPreviewSource = (field?: "url" | "html" | "css") => {
+  const commitHtmlSource = async () => {
+    if (!selectedNode || selectedNode.type !== "web-preview" || selectedNode.source.kind !== "html") {
+      return;
+    }
+    const targetNodeId = selectedNode.id;
+    const targetNodeKey = selectedNodeKey;
+    const htmlGen = fieldEditGenRef.current.html;
+    if (inFlightGenRef.current.html === htmlGen) return;
+    if (htmlDraft === selectedNode.source.html) {
+      dirtyFieldsRef.current.delete("html");
+      return;
+    }
+
+    inFlightGenRef.current.html = htmlGen;
+    let ok = false;
+    try {
+      ok = await persistNodePatch(targetNodeId, {
+        sourcePatch: { html: htmlDraft },
+        bumpRevision: true,
+        expectedVersion: document?.currentVersion,
+      });
+    } finally {
+      if (inFlightGenRef.current.html === htmlGen) {
+        delete inFlightGenRef.current.html;
+      }
+    }
+    if (ok && lastNodeKeyRef.current === targetNodeKey && fieldEditGenRef.current.html === htmlGen) {
+      dirtyFieldsRef.current.delete("html");
+    }
+  };
+
+  const commitCssSource = async () => {
+    if (!selectedNode || selectedNode.type !== "web-preview" || selectedNode.source.kind !== "html") {
+      return;
+    }
+    const targetNodeId = selectedNode.id;
+    const targetNodeKey = selectedNodeKey;
+    const cssGen = fieldEditGenRef.current.css;
+    if (inFlightGenRef.current.css === cssGen) return;
+    if (cssDraft === (selectedNode.source.css ?? "")) {
+      dirtyFieldsRef.current.delete("css");
+      return;
+    }
+
+    inFlightGenRef.current.css = cssGen;
+    let ok = false;
+    try {
+      ok = await persistNodePatch(targetNodeId, {
+        sourcePatch: { css: cssDraft },
+        bumpRevision: true,
+        expectedVersion: document?.currentVersion,
+      });
+    } finally {
+      if (inFlightGenRef.current.css === cssGen) {
+        delete inFlightGenRef.current.css;
+      }
+    }
+    if (ok && lastNodeKeyRef.current === targetNodeKey && fieldEditGenRef.current.css === cssGen) {
+      dirtyFieldsRef.current.delete("css");
+    }
+  };
+
+  const commitPreviewSource = async (field?: "url" | "html" | "css") => {
     if (!selectedNode || selectedNode.type !== "web-preview") return;
     if (selectedNode.source.kind === "url") {
-      dirtyFieldsRef.current.delete("url");
+      const targetNodeId = selectedNode.id;
+      const targetNodeKey = selectedNodeKey;
+      const urlGen = fieldEditGenRef.current.url;
+      if (inFlightGenRef.current.url === urlGen) return;
       const trimmed = urlDraft.trim();
       if (/^https?:\/\//i.test(trimmed) && trimmed !== selectedNode.source.url) {
-        void persistNodePatch(selectedNode.id, {
-          source: { kind: "url", url: trimmed },
-          bumpRevision: true,
-        });
+        inFlightGenRef.current.url = urlGen;
+        let ok = false;
+        try {
+          ok = await persistNodePatch(targetNodeId, {
+            source: { kind: "url", url: trimmed },
+            bumpRevision: true,
+            expectedVersion: document?.currentVersion,
+          });
+        } finally {
+          if (inFlightGenRef.current.url === urlGen) {
+            delete inFlightGenRef.current.url;
+          }
+        }
+        if (ok && lastNodeKeyRef.current === targetNodeKey && fieldEditGenRef.current.url === urlGen) {
+          dirtyFieldsRef.current.delete("url");
+          setUrlDraft(trimmed);
+        }
       } else if (!/^https?:\/\//i.test(trimmed)) {
+        dirtyFieldsRef.current.delete("url");
         setUrlDraft(selectedNode.source.url);
+      } else {
+        dirtyFieldsRef.current.delete("url");
+        setUrlDraft(trimmed);
       }
-    } else {
-      if (!field || field === "html") dirtyFieldsRef.current.delete("html");
-      if (!field || field === "css") dirtyFieldsRef.current.delete("css");
-      if (
-        htmlDraft !== selectedNode.source.html ||
-        cssDraft !== (selectedNode.source.css ?? "")
-      ) {
-        void persistNodePatch(selectedNode.id, {
-          source: {
-            kind: "html",
-            html: htmlDraft,
-            ...(cssDraft.length > 0 ? { css: cssDraft } : {}),
-          },
-          bumpRevision: true,
-        });
+      return;
+    }
+
+    if (field === "html") {
+      await commitHtmlSource();
+      return;
+    }
+    if (field === "css") {
+      await commitCssSource();
+      return;
+    }
+
+    // "Apply & Reload": send only whichever of html/css actually changed via sourcePatch
+    const targetNodeId = selectedNode.id;
+    const targetNodeKey = selectedNodeKey;
+    const htmlGen = fieldEditGenRef.current.html;
+    const cssGen = fieldEditGenRef.current.css;
+    const htmlChanged =
+      htmlDraft !== selectedNode.source.html && inFlightGenRef.current.html !== htmlGen;
+    const cssChanged =
+      cssDraft !== (selectedNode.source.css ?? "") && inFlightGenRef.current.css !== cssGen;
+
+    if (htmlDraft === selectedNode.source.html) {
+      dirtyFieldsRef.current.delete("html");
+    }
+    if (cssDraft === (selectedNode.source.css ?? "")) {
+      dirtyFieldsRef.current.delete("css");
+    }
+    if (!htmlChanged && !cssChanged) return;
+
+    const sourcePatch: { html?: string; css?: string } = {};
+    if (htmlChanged) {
+      sourcePatch.html = htmlDraft;
+      inFlightGenRef.current.html = htmlGen;
+    }
+    if (cssChanged) {
+      sourcePatch.css = cssDraft;
+      inFlightGenRef.current.css = cssGen;
+    }
+
+    let ok = false;
+    try {
+      ok = await persistNodePatch(targetNodeId, {
+        sourcePatch,
+        bumpRevision: true,
+        expectedVersion: document?.currentVersion,
+      });
+    } finally {
+      if (htmlChanged && inFlightGenRef.current.html === htmlGen) {
+        delete inFlightGenRef.current.html;
+      }
+      if (cssChanged && inFlightGenRef.current.css === cssGen) {
+        delete inFlightGenRef.current.css;
+      }
+    }
+    if (ok && lastNodeKeyRef.current === targetNodeKey) {
+      if (htmlChanged && fieldEditGenRef.current.html === htmlGen) {
+        dirtyFieldsRef.current.delete("html");
+      }
+      if (cssChanged && fieldEditGenRef.current.css === cssGen) {
+        dirtyFieldsRef.current.delete("css");
       }
     }
   };
@@ -711,11 +991,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                 <input
                   value={groupTitleDraft}
                   onChange={(e) => {
-                    dirtyFieldsRef.current.add("groupTitle");
+                    markFieldDirty("groupTitle");
                     setGroupTitleDraft(e.target.value);
                   }}
-                  onBlur={() => commitGroupMeta("groupTitle")}
-                  onKeyDown={(e) => e.key === "Enter" && commitGroupMeta("groupTitle")}
+                  onBlur={() => void commitGroupMeta("groupTitle")}
+                  onKeyDown={(e) => e.key === "Enter" && void commitGroupMeta("groupTitle")}
                   placeholder="Group title"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
                 />
@@ -755,10 +1035,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     rows={4}
                     value={groupDescDraft}
                     onChange={(e) => {
-                      dirtyFieldsRef.current.add("groupDesc");
+                      markFieldDirty("groupDesc");
                       setGroupDescDraft(e.target.value);
                     }}
-                    onBlur={() => commitGroupMeta("groupDesc")}
+                    onBlur={() => void commitGroupMeta("groupDesc")}
                     placeholder="Shared context so the agent interprets every element in this box together…"
                     className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
                   />
@@ -911,12 +1191,12 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                 <input
                   value={titleDraft}
                   onChange={(e) => {
-                    dirtyFieldsRef.current.add("title");
+                    markFieldDirty("title");
                     setTitleDraft(e.target.value);
                   }}
-                  onBlur={() => commitSelectedMeta("title")}
+                  onBlur={() => void commitSelectedMeta("title")}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") commitSelectedMeta("title");
+                    if (e.key === "Enter") void commitSelectedMeta("title");
                   }}
                   placeholder="Item title"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
@@ -1163,7 +1443,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           <button
                             key={p.id}
                             type="button"
-                            onClick={() => applyPreset(p.id)}
+                            onClick={() => void applyPreset(p.id)}
                             className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
                               selectedNode.viewportPreset === p.id
                                 ? "bg-indigo-600 text-white shadow-2xs"
@@ -1185,11 +1465,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             max={3840}
                             value={vpWDraft}
                             onChange={(e) => {
-                              dirtyFieldsRef.current.add("vpW");
+                              markFieldDirty("vpW");
                               setVpWDraft(Number(e.target.value));
                             }}
-                            onBlur={commitCustomViewport}
-                            onKeyDown={(e) => e.key === "Enter" && commitCustomViewport()}
+                            onBlur={() => void commitCustomViewport()}
+                            onKeyDown={(e) => e.key === "Enter" && void commitCustomViewport()}
                             aria-label="Viewport width"
                             className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800"
                           />
@@ -1200,11 +1480,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             max={3840}
                             value={vpHDraft}
                             onChange={(e) => {
-                              dirtyFieldsRef.current.add("vpH");
+                              markFieldDirty("vpH");
                               setVpHDraft(Number(e.target.value));
                             }}
-                            onBlur={commitCustomViewport}
-                            onKeyDown={(e) => e.key === "Enter" && commitCustomViewport()}
+                            onBlur={() => void commitCustomViewport()}
+                            onKeyDown={(e) => e.key === "Enter" && void commitCustomViewport()}
                             aria-label="Viewport height"
                             className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800"
                           />
@@ -1237,11 +1517,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           <input
                             value={urlDraft}
                             onChange={(e) => {
-                              dirtyFieldsRef.current.add("url");
+                              markFieldDirty("url");
                               setUrlDraft(e.target.value);
                             }}
-                            onBlur={() => commitPreviewSource("url")}
-                            onKeyDown={(e) => e.key === "Enter" && commitPreviewSource("url")}
+                            onBlur={() => void commitPreviewSource("url")}
+                            onKeyDown={(e) => e.key === "Enter" && void commitPreviewSource("url")}
                             className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800"
                           />
                           <button
@@ -1265,7 +1545,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             </label>
                             <button
                               type="button"
-                              onClick={() => commitPreviewSource()}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => void commitPreviewSource()}
                               className="text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
                             >
                               Apply &amp; Reload
@@ -1275,10 +1556,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             rows={4}
                             value={htmlDraft}
                             onChange={(e) => {
-                              dirtyFieldsRef.current.add("html");
+                              markFieldDirty("html");
                               setHtmlDraft(e.target.value);
                             }}
-                            onBlur={() => commitPreviewSource("html")}
+                            onBlur={() => void commitHtmlSource()}
                             className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-100 focus:outline-none"
                           />
                         </div>
@@ -1290,10 +1571,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             rows={3}
                             value={cssDraft}
                             onChange={(e) => {
-                              dirtyFieldsRef.current.add("css");
+                              markFieldDirty("css");
                               setCssDraft(e.target.value);
                             }}
-                            onBlur={() => commitPreviewSource("css")}
+                            onBlur={() => void commitCssSource()}
                             placeholder="/* Additional styles injected into <style> */"
                             className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
                           />
@@ -1364,10 +1645,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     rows={4}
                     value={descDraft}
                     onChange={(e) => {
-                      dirtyFieldsRef.current.add("description");
+                      markFieldDirty("description");
                       setDescDraft(e.target.value);
                     }}
-                    onBlur={() => commitSelectedMeta("description")}
+                    onBlur={() => void commitSelectedMeta("description")}
                     placeholder="Describe what the agent should take from this item…"
                     className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
                   />

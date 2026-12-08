@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Crosshair,
@@ -69,22 +69,69 @@ export function TopBar({ containerRef }: TopBarProps) {
   const containerWidth = useContainerWidth(containerRef);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(document?.name ?? "Untitled Design Board");
+  const nameDirtyRef = useRef(false);
+  const nameEditGenRef = useRef(0);
+  const renamingRef = useRef(false);
+  const cancelledNameEditRef = useRef(false);
+  const lastBoardIdRef = useRef<string | null>(document?.id ?? null);
 
   useEffect(() => {
-    if (document?.name) setNameDraft(document.name);
-  }, [document?.name]);
+    const nextBoardId = document?.id ?? null;
+    if (nextBoardId !== lastBoardIdRef.current) {
+      lastBoardIdRef.current = nextBoardId;
+      nameDirtyRef.current = false;
+      renamingRef.current = false;
+      cancelledNameEditRef.current = false;
+      setEditingName(false);
+      setNameDraft(document?.name ?? "Untitled Design Board");
+      return;
+    }
+    if (!editingName && !nameDirtyRef.current && document?.name) {
+      setNameDraft(document.name);
+    }
+  }, [document?.id, document?.name, editingName]);
 
-  const commitName = () => {
-    setEditingName(false);
+  const commitName = async () => {
+    if (cancelledNameEditRef.current) {
+      cancelledNameEditRef.current = false;
+      return;
+    }
+    if (renamingRef.current) return;
     if (isReadOnlyEditor) {
+      nameDirtyRef.current = false;
+      setEditingName(false);
       if (document?.name) setNameDraft(document.name);
       return;
     }
     const trimmed = nameDraft.trim();
-    if (trimmed && trimmed !== document?.name) {
-      void renameBoard(trimmed);
-    } else if (document?.name) {
-      setNameDraft(document.name);
+    if (!trimmed || trimmed === document?.name) {
+      nameDirtyRef.current = false;
+      setEditingName(false);
+      if (document?.name) setNameDraft(document.name);
+      return;
+    }
+
+    const targetBoardId = document?.id ?? null;
+    const commitGen = nameEditGenRef.current;
+    renamingRef.current = true;
+    let ok = false;
+    try {
+      ok = await renameBoard(trimmed);
+    } finally {
+      renamingRef.current = false;
+    }
+
+    if (lastBoardIdRef.current !== targetBoardId) return;
+
+    if (ok) {
+      if (nameEditGenRef.current === commitGen) {
+        nameDirtyRef.current = false;
+        setNameDraft(trimmed);
+        setEditingName(false);
+      }
+    } else {
+      nameDirtyRef.current = true;
+      setEditingName(true);
     }
   };
 
@@ -195,11 +242,22 @@ export function TopBar({ containerRef }: TopBarProps) {
             <input
               autoFocus
               value={nameDraft}
-              onChange={(e) => setNameDraft(e.target.value)}
-              onBlur={commitName}
+              onChange={(e) => {
+                cancelledNameEditRef.current = false;
+                nameDirtyRef.current = true;
+                nameEditGenRef.current += 1;
+                setNameDraft(e.target.value);
+              }}
+              onBlur={() => void commitName()}
               onKeyDown={(e) => {
-                if (e.key === "Enter") commitName();
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitName();
+                }
                 if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelledNameEditRef.current = true;
+                  nameDirtyRef.current = false;
                   setNameDraft(document?.name ?? "Untitled Design Board");
                   setEditingName(false);
                 }
@@ -211,7 +269,12 @@ export function TopBar({ containerRef }: TopBarProps) {
               type="button"
               disabled={isReadOnlyEditor}
               onClick={() => {
-                if (!isReadOnlyEditor) setEditingName(true);
+                if (!isReadOnlyEditor) {
+                  cancelledNameEditRef.current = false;
+                  nameDirtyRef.current = false;
+                  setNameDraft(document?.name ?? "Untitled Design Board");
+                  setEditingName(true);
+                }
               }}
               title={
                 isReadOnlyEditor
