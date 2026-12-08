@@ -31,7 +31,7 @@ import type {
 import { BoardManager, type ManagedBoard } from "../server/board-manager.js";
 import { createCanvasApp, type CanvasAppInstance, type OrcaServerBridge } from "../server/app.js";
 import { renderAnnotatedBuffer } from "../server/annotator.js";
-import { extractVideoFrameBuffer, isVideoMimeOrExt } from "../server/video-meta.js";
+import { isVideoMimeOrExt } from "../server/video-meta.js";
 import {
   openOrFocusOrcaBrowserTab,
   probeBrowserUseAvailability,
@@ -2118,43 +2118,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             mimeType = res.mimeType;
           } else if (node.type === "video") {
             let frameBuf: Buffer | null = null;
-            // P1-06: Stage video bytes directly from the verified contained FD so ffmpeg never reopens a pathname
-            const extractVerifiedVideoFrame = async (timestampSec: number): Promise<Buffer | null> => {
-              const safeName = path.basename(node.assetUrl.split("?")[0]);
-              const opened = store.openContainedAssetFd(safeName);
-              const ext = path.extname(opened.diskPath) || ".mp4";
-              const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-video-frame-"));
-              const stagedPath = path.join(stageDir, `input${ext}`);
-              try {
-                const outFd = fs.openSync(stagedPath, "wx", 0o600);
-                try {
-                  const chunkBuf = Buffer.allocUnsafe(256 * 1024);
-                  let pos = 0;
-                  while (true) {
-                    const bytesRead = fs.readSync(opened.fd, chunkBuf, 0, chunkBuf.length, pos);
-                    if (bytesRead <= 0) break;
-                    fs.writeSync(outFd, chunkBuf, 0, bytesRead);
-                    pos += bytesRead;
-                  }
-                } finally {
-                  fs.closeSync(outFd);
-                }
-                return await extractVideoFrameBuffer(stagedPath, timestampSec);
-              } finally {
-                try {
-                  fs.closeSync(opened.fd);
-                } catch {
-                  // Ignore close error
-                }
-                try {
-                  fs.rmSync(stageDir, { recursive: true, force: true });
-                } catch {
-                  // Best-effort cleanup
-                }
-              }
-            };
             if (typeof input.timestamp === "number" && input.timestamp >= 0) {
-              frameBuf = await extractVerifiedVideoFrame(input.timestamp);
+              frameBuf = await store.extractContainedVideoFrame(node, input.timestamp);
             }
             if (!frameBuf) {
               if (node.posterUrl) {
@@ -2165,7 +2130,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
                 }
               }
               if (!frameBuf) {
-                frameBuf = await extractVerifiedVideoFrame(0);
+                frameBuf = await store.extractContainedVideoFrame(node, 0);
               }
             }
             if (!frameBuf) throw new Error("Video frame preview unavailable");
