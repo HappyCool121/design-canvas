@@ -27,7 +27,7 @@ import type {
   UpdateGroupInput,
   UpdateNodeInput,
 } from "../shared/schemas.js";
-import { BoardManager } from "../server/board-manager.js";
+import { BoardManager, type ManagedBoard } from "../server/board-manager.js";
 import { createCanvasApp, type CanvasAppInstance, type OrcaServerBridge } from "../server/app.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "../server/annotator.js";
 import { extractVideoFrameBuffer, isVideoMimeOrExt } from "../server/video-meta.js";
@@ -73,6 +73,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
 interface PendingUpload {
   id: string;
   boardId: string;
+  clientKey: string;
+  storeRef: ManagedBoard["store"];
   input: UploadStartInput;
   tempDir: string;
   maxAllowedBytes: number;
@@ -80,6 +82,8 @@ interface PendingUpload {
   receivedBytes: number;
   receivedCount: number;
   createdAt: number;
+  finalizing: boolean;
+  cancelled: boolean;
 }
 
 interface CachedTransfer {
@@ -94,14 +98,19 @@ interface CachedTransfer {
 }
 
 interface PendingLaunchOverride {
+  launchNonce: string;
+  workspaceId: string;
+  agentKind: string;
   boardId: string;
-  focusSessionRef: string | null;
+  focusSessionId: string | null;
+  focusSessionName: string | null;
   agentName: string | null;
   expiresAt: number;
 }
 
 const MANIFEST_MCP_PORT = 4310;
 const MAX_POST_SYNC_BYTES = 180_000; // safely below Orca's 256 KiB panels.post limit
+const MAX_SRCDOC_RESPONSE_BYTES = 700 * 1024; // 700 KiB, safely below Orca's 1 MiB frame RPC limit
 const DEFAULT_ASSET_CHUNK_BYTES = 450_000; // ~600 KiB base64, safely below 1 MiB plugin.request limit
 const UPLOAD_TTL_MS = 5 * 60 * 1000;
 const MAX_CONCURRENT_UPLOADS = 8;
@@ -113,6 +122,7 @@ const TRANSFER_CACHE_TTL_MS = 30_000;
 const MAX_TRANSFER_CACHE_ENTRIES = 8;
 const PENDING_LAUNCH_TTL_MS = 15_000;
 const MAX_NOTIFICATION_KEYS = 200;
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 2_000;
 
 const READ_ONLY_CANVAS_RPC_ACTIONS = new Set<CanvasRpcAction>([
   "getCanvas",
@@ -305,6 +315,19 @@ function formatBatchPinsPromptText(params: {
   return lines.join("\n");
 }
 
+function isThreadInFocusSession(
+  doc: CanvasDocument,
+  session: CanvasDocument["focusSessions"][number],
+  thread: CommentThread,
+): boolean {
+  if (thread.anchor.kind === "node-point") {
+    if (session.nodeIds.includes(thread.anchor.nodeId)) return true;
+    const node = doc.nodes.find((n) => n.id === thread.anchor.nodeId);
+    return Boolean(node?.groupId && session.groupIds.includes(node.groupId));
+  }
+  return thread.focusSessionId === session.id;
+}
+
 function guessMimeFromExt(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   const map: Record<string, string> = {
@@ -347,13 +370,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   const pendingUploads = new Map<string, PendingUpload>();
+  const activeFinalizations = new Set<Promise<unknown>>();
   const transferCache = new Map<string, CachedTransfer>();
-  const pendingLaunchOverrides = new Map<string, PendingLaunchOverride[]>();
-  const readOnlyBoards = new Set<string>();
+  const pendingLaunchOverrides: PendingLaunchOverride[] = [];
+  const readOnlyClients = new Set<string>();
   const selectionByBoard = new Map<string, CanvasSelectionState>();
   const lastNotificationAt = new Map<string, number>();
+  const seenActivityEventIds = new Set<string>();
   const inFlightNotifications = new Set<string>();
   const disposables: Array<{ dispose(): void }> = [];
+
+  const resolveClientKey = (clientId: string | undefined, boardId: string): string => {
+    const trimmed = clientId?.trim();
+    return trimmed ? trimmed : `__default_client__::${boardId}`;
+  };
 
   const getBoardSelection = (boardId?: string): CanvasSelectionState => {
     const resolvedId = boardManager.resolveBoard(boardId).id;
@@ -652,20 +682,38 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
 
   const openBoardInEditor = async (boardId?: string): Promise<{ opened: boolean; path?: string; error?: string }> => {
-    if (!currentWorkspace?.workspaceId || !currentWorkspace.path) {
-      return { opened: false, error: "No local workspace is currently focused in Orca." };
-    }
     try {
+      let targetWorkspaceId = currentWorkspace?.workspaceId ?? null;
       let finalRel: string;
       if (boardId) {
-        // Materialize or reuse the EXACT requested board (never fall back to an unrelated workspace file)
-        const materialized = boardManager.materializeBoardToFile(boardId, {
-          workspaceId: currentWorkspace.workspaceId,
-          workspacePath: currentWorkspace.path,
-          autoExclude: settings.autoExcludeWorkspaceBoard,
-        });
-        finalRel = materialized.relativePath;
+        const existingBoard = boardManager.resolveBoard(boardId);
+        // H3: If already file-backed (including in a foreign workspace), open its owning filePath directly without cloning or rebinding!
+        if (existingBoard.record.filePath) {
+          const canonicalExisting = path.resolve(existingBoard.record.filePath);
+          const ownerWsId = existingBoard.record.workspaceId || currentWorkspace?.workspaceId;
+          const ownerWsPath = existingBoard.record.workspacePath || currentWorkspace?.path || null;
+          if (!ownerWsId) {
+            return { opened: false, error: "No local workspace is currently focused in Orca." };
+          }
+          const rel = ownerWsPath ? path.relative(ownerWsPath, canonicalExisting) : "";
+          targetWorkspaceId = ownerWsId;
+          finalRel = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : canonicalExisting;
+        } else {
+          if (!currentWorkspace?.workspaceId || !currentWorkspace.path) {
+            return { opened: false, error: "No local workspace is currently focused in Orca." };
+          }
+          const materialized = boardManager.materializeBoardToFile(boardId, {
+            workspaceId: currentWorkspace.workspaceId,
+            workspacePath: currentWorkspace.path,
+            autoExclude: settings.autoExcludeWorkspaceBoard,
+          });
+          targetWorkspaceId = materialized.workspaceId || currentWorkspace.workspaceId;
+          finalRel = materialized.relativePath;
+        }
       } else {
+        if (!currentWorkspace?.workspaceId || !currentWorkspace.path) {
+          return { opened: false, error: "No local workspace is currently focused in Orca." };
+        }
         const ensured = boardManager.ensureWorkspaceBoard({
           workspaceId: currentWorkspace.workspaceId,
           workspacePath: currentWorkspace.path,
@@ -673,11 +721,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           relativePath: settings.workspaceBoardPath,
           autoExclude: settings.autoExcludeWorkspaceBoard,
         });
+        targetWorkspaceId = currentWorkspace.workspaceId;
         finalRel = ensured.relativePath;
       }
 
+      if (!targetWorkspaceId) {
+        return { opened: false, error: "No local workspace is currently focused in Orca." };
+      }
+
       await orca.host.call("editor.open", {
-        workspaceId: currentWorkspace.workspaceId,
+        workspaceId: targetWorkspaceId,
         path: finalRel,
       });
       return { opened: true, path: finalRel };
@@ -772,12 +825,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const prunePendingLaunchOverrides = () => {
     const now = Date.now();
-    for (const [key, list] of pendingLaunchOverrides.entries()) {
-      const alive = list.filter((entry) => entry.expiresAt > now);
-      if (alive.length > 0) {
-        pendingLaunchOverrides.set(key, alive);
-      } else {
-        pendingLaunchOverrides.delete(key);
+    for (let i = pendingLaunchOverrides.length - 1; i >= 0; i--) {
+      if (pendingLaunchOverrides[i].expiresAt <= now) {
+        pendingLaunchOverrides.splice(i, 1);
       }
     }
   };
@@ -835,18 +885,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       extraPrompt: input.prompt,
     });
 
-    // Queue a short-lived pending launch override so agent.launch.before binds THIS exact board & focus session
+    // M6: Queue a short-lived correlated launch override carrying a unique launchNonce & stable focusSessionId
     prunePendingLaunchOverrides();
-    const overrideKey = `${currentWorkspace.workspaceId}::${agentKind.toLowerCase()}`;
+    const launchNonce = nanoid(12);
     const overrideEntry: PendingLaunchOverride = {
+      launchNonce,
+      workspaceId: currentWorkspace.workspaceId,
+      agentKind: agentKind.toLowerCase(),
       boardId: managed.id,
-      focusSessionRef: useSession && session ? session.name : null,
+      focusSessionId: useSession && session ? session.id : null,
+      focusSessionName: useSession && session ? session.name : null,
       agentName: resolvedAgentName,
       expiresAt: Date.now() + PENDING_LAUNCH_TTL_MS,
     };
-    const queue = pendingLaunchOverrides.get(overrideKey) ?? [];
-    queue.push(overrideEntry);
-    pendingLaunchOverrides.set(overrideKey, queue);
+    pendingLaunchOverrides.push(overrideEntry);
 
     let result: { terminalId: string };
     try {
@@ -857,9 +909,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       });
     } catch (err) {
       // Remove unconsumed override and DO NOT mutate Focus Session state on a failed launch
-      const remaining = (pendingLaunchOverrides.get(overrideKey) ?? []).filter((e) => e !== overrideEntry);
-      if (remaining.length > 0) pendingLaunchOverrides.set(overrideKey, remaining);
-      else pendingLaunchOverrides.delete(overrideKey);
+      const idx = pendingLaunchOverrides.indexOf(overrideEntry);
+      if (idx !== -1) pendingLaunchOverrides.splice(idx, 1);
       throw err;
     }
 
@@ -916,31 +967,36 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       payloadText = extraText;
     } else if (input.threadId) {
       const thread = doc.threads.find((t) => t.id === input.threadId);
-      if (thread) {
-        const node =
-          thread.anchor.kind === "node-point"
-            ? doc.nodes.find((n) => n.id === thread.anchor.nodeId) ?? null
-            : null;
-        // Prefer the focus session owning this node when available
-        const owningSession =
-          (explicitSessionRef ? session : null) ??
-          (node
-            ? doc.focusSessions.find(
-                (s) =>
-                  s.nodeIds.includes(node.id) ||
-                  Boolean(node.groupId && s.groupIds.includes(node.groupId)),
-              ) ?? null
-            : null);
-        payloadText = formatThreadPromptText({
-          boardName: doc.name,
-          boardId: managed.id,
-          thread,
-          node,
-          focusSessionName: owningSession?.name ?? null,
-          agentName: owningSession?.assignedAgent?.trim() || agentLabel,
-          extraText: extraText || undefined,
-        });
+      if (!thread) {
+        return { accepted: false };
       }
+      // M6: When BOTH threadId and explicit focusSessionRef are provided, enforce exact session membership
+      if (explicitSessionRef && session && !isThreadInFocusSession(doc, session, thread)) {
+        return { accepted: false };
+      }
+      const node =
+        thread.anchor.kind === "node-point"
+          ? doc.nodes.find((n) => n.id === thread.anchor.nodeId) ?? null
+          : null;
+      // Prefer the focus session owning this node when available
+      const owningSession =
+        (explicitSessionRef ? session : null) ??
+        (node
+          ? doc.focusSessions.find(
+              (s) =>
+                s.nodeIds.includes(node.id) ||
+                Boolean(node.groupId && s.groupIds.includes(node.groupId)),
+            ) ?? null
+          : null);
+      payloadText = formatThreadPromptText({
+        boardName: doc.name,
+        boardId: managed.id,
+        thread,
+        node,
+        focusSessionName: owningSession?.name ?? null,
+        agentName: owningSession?.assignedAgent?.trim() || agentLabel,
+        extraText: extraText || undefined,
+      });
     } else if (input.allOpenPins) {
       const nodesById = new Map(doc.nodes.map((n) => [n.id, n]));
       let openThreads = doc.threads.filter((t) => t.status === "open");
@@ -953,17 +1009,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             session.exclusiveWriteLock),
       );
       if (enforceSessionScope && session) {
-        const groupSet = new Set(session.groupIds);
-        const nodeSet = new Set(session.nodeIds);
-        for (const n of doc.nodes) {
-          if (n.groupId && groupSet.has(n.groupId)) nodeSet.add(n.id);
-        }
         // Strictly scope to this Focus Session's pins — NEVER fall back to all board pins on 0 matches
-        openThreads = openThreads.filter((t) =>
-          t.anchor.kind === "node-point"
-            ? nodeSet.has(t.anchor.nodeId)
-            : t.focusSessionId === session.id,
-        );
+        openThreads = openThreads.filter((t) => isThreadInFocusSession(doc, session, t));
       }
       openThreads.sort((a, b) => a.pinNumber - b.pinNumber);
       if (openThreads.length === 0) {
@@ -1039,6 +1086,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.log(
     `[design-canvas] Worker server ready at http://127.0.0.1:${serverPort} (MCP: ${getMcpUrl()}${portConflict ? `, fallback from ${settings.port}` : ""})`,
   );
+  if (serverPort !== MANIFEST_MCP_PORT) {
+    const reason = portConflict
+      ? `configured port :${settings.port} was occupied and the server fell back to :${serverPort}`
+      : `configured port :${serverPort} differs from static manifest MCP port :${MANIFEST_MCP_PORT}`;
+    orca.log(
+      `[design-canvas] WARNING: ${reason}. Static manifest MCP integration still targets http://127.0.0.1:${MANIFEST_MCP_PORT}/mcp, which will not reach this worker. Connect MCP clients to ${getMcpUrl()} or free/configure port ${MANIFEST_MCP_PORT} and reload.`,
+    );
+  }
 
   // Sync workspace and agents on boot; only probe CLI when a real local workspace path exists
   await refreshWorkspaceAndAgents();
@@ -1113,8 +1168,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     void updateStatusBar(true);
     if (settings.notifyOnAgentActivity && !READ_ONLY_ACTIVITY_ACTIONS.has(activity.action)) {
+      const eventId = activity.id?.trim() || "";
+      if (eventId && (seenActivityEventIds.has(eventId) || inFlightNotifications.has(`evt::${eventId}`))) {
+        return;
+      }
+
+      // L2: Build stable principal identity (preferring agentName + focusSessionId + matched terminal/session ID)
       const actorName = activity.agentName || "Agent";
-      const cooldownKey = `${boardId}::${actorName}::${activity.action}`;
+      const matchedAgent = currentAgents.find(
+        (a) =>
+          (a.title && a.title.trim().toLowerCase() === actorName.trim().toLowerCase()) ||
+          (a.agent && a.agent.trim().toLowerCase() === actorName.trim().toLowerCase()),
+      );
+      const principalParts = [actorName];
+      if (activity.focusSessionId) principalParts.push(`session:${activity.focusSessionId}`);
+      if (matchedAgent?.terminalId) principalParts.push(`term:${matchedAgent.terminalId}`);
+      else if (matchedAgent?.sessionId) principalParts.push(`agentSession:${matchedAgent.sessionId}`);
+      const principalId = principalParts.join("|");
+      const cooldownKey = `${boardId}::${principalId}`;
       const nowMs = Date.now();
 
       // Prune expired / excess notification cooldown entries
@@ -1130,10 +1201,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           lastNotificationAt.delete(oldestKey);
         }
       }
+      while (seenActivityEventIds.size >= MAX_NOTIFICATION_KEYS) {
+        const oldestEvent = seenActivityEventIds.values().next().value;
+        if (oldestEvent === undefined) break;
+        seenActivityEventIds.delete(oldestEvent);
+      }
 
       const prevMs = lastNotificationAt.get(cooldownKey) ?? 0;
       if (!inFlightNotifications.has(cooldownKey) && nowMs - prevMs >= NOTIFICATION_COOLDOWN_MS) {
         inFlightNotifications.add(cooldownKey);
+        if (eventId) inFlightNotifications.add(`evt::${eventId}`);
         void orca.host
           .call("notifications.show", {
             title: `Design Canvas · ${actorName}`,
@@ -1142,13 +1219,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           .then((res) => {
             if (!shuttingDown && res?.delivered !== false) {
               lastNotificationAt.set(cooldownKey, Date.now());
+              if (eventId) seenActivityEventIds.add(eventId);
             }
           })
           .catch(() => {
-            // Do not consume cooldown when notification delivery fails
+            // Do not consume cooldown or event dedup when notification delivery fails
           })
           .finally(() => {
             inFlightNotifications.delete(cooldownKey);
+            if (eventId) inFlightNotifications.delete(`evt::${eventId}`);
           });
       }
     }
@@ -1243,25 +1322,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }),
   );
 
-  // Hook: auto-bind workspace or explicit launch Design Canvas board & focus env vars on agent launch
+  // Hook: auto-bind workspace or correlated explicit launch Design Canvas board & stable focusSessionId on agent launch (M6)
   disposables.push(
     orca.hooks.on("agent.launch.before", (event, next) => {
       if (!settings.injectAgentEnv) return next(event);
       prunePendingLaunchOverrides();
       const wsKey = event.workspaceId ?? "";
       const agentKey = (event.agent ?? "").toLowerCase();
+      const requestedNonce = event.env?.DESIGN_CANVAS_LAUNCH_NONCE?.trim() || "";
       let override: PendingLaunchOverride | undefined;
-      const exactKey = `${wsKey}::${agentKey}`;
-      const exactQueue = pendingLaunchOverrides.get(exactKey);
-      if (exactQueue && exactQueue.length > 0) {
-        override = exactQueue.shift();
-        if (exactQueue.length === 0) pendingLaunchOverrides.delete(exactKey);
+
+      if (requestedNonce) {
+        const idx = pendingLaunchOverrides.findIndex((entry) => entry.launchNonce === requestedNonce);
+        if (idx !== -1) {
+          [override] = pendingLaunchOverrides.splice(idx, 1);
+        }
+      } else {
+        const idx = pendingLaunchOverrides.findIndex(
+          (entry) => entry.workspaceId === wsKey && entry.agentKind === agentKey,
+        );
+        if (idx !== -1) {
+          [override] = pendingLaunchOverrides.splice(idx, 1);
+        }
       }
 
       const boardId = override?.boardId || boardManager.getActiveBoardId(event.workspaceId ?? null);
       const urlParams = new URLSearchParams({ board: boardId });
-      if (override?.focusSessionRef) {
-        urlParams.set("focus", override.focusSessionRef);
+      if (override?.focusSessionId) {
+        urlParams.set("focus", override.focusSessionId);
       }
       if (override?.agentName) {
         urlParams.set("agent", override.agentName);
@@ -1273,8 +1361,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ...event.env,
           DESIGN_CANVAS_BOARD: boardId,
           DESIGN_CANVAS_URL: `http://127.0.0.1:${serverPort}/mcp?${urlParams.toString()}`,
-          ...(override?.focusSessionRef ? { CANVAS_FOCUS: override.focusSessionRef } : {}),
+          ...(override?.focusSessionId ? { CANVAS_FOCUS: override.focusSessionId } : {}),
+          ...(override?.focusSessionName ? { CANVAS_FOCUS_NAME: override.focusSessionName } : {}),
           ...(override?.agentName ? { CANVAS_AGENT: override.agentName } : {}),
+          ...(override?.launchNonce ? { DESIGN_CANVAS_LAUNCH_NONCE: override.launchNonce } : {}),
         },
       });
     }),
@@ -1425,23 +1515,53 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   );
 
   disposables.push(
-    orca.panels.handle("canvas.attach", async ({ boardId, document, readOnly }) => {
-      const managed = boardManager.attachEditorDocument({
-        boardId,
-        document: document as Partial<CanvasDocument>,
-        workspaceId: currentWorkspace?.workspaceId ?? null,
-        workspacePath: currentWorkspace?.path ?? null,
-      });
-      if (readOnly === true) {
-        readOnlyBoards.add(managed.id);
-      } else {
-        readOnlyBoards.delete(managed.id);
+    orca.panels.handle("canvas.attach", async (input) => {
+      // H5: Check readOnly BEFORE calling attachEditorDocument so read-only tabs never hydrate or mutate state/disk
+      const isReadOnly = Boolean(input.readOnly);
+      const explicitClientId = input.clientId?.trim();
+      if (isReadOnly && explicitClientId) {
+        readOnlyClients.add(explicitClientId);
       }
+
+      // H3: If filePath is provided, only associate with currentWorkspace if filePath actually lives inside it
+      let attachWorkspaceId: string | null | undefined = currentWorkspace?.workspaceId ?? null;
+      let attachWorkspacePath: string | null | undefined = currentWorkspace?.path ?? null;
+      const incomingFilePath = input.filePath?.trim() || null;
+      if (incomingFilePath) {
+        if (currentWorkspace?.path) {
+          const rel = path.relative(path.resolve(currentWorkspace.path), path.resolve(incomingFilePath));
+          if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+            attachWorkspaceId = undefined;
+            attachWorkspacePath = undefined;
+          }
+        } else {
+          attachWorkspaceId = undefined;
+          attachWorkspacePath = undefined;
+        }
+      }
+
+      const managed = boardManager.attachEditorDocument({
+        boardId: input.boardId,
+        document: input.document as Partial<CanvasDocument>,
+        workspaceId: attachWorkspaceId,
+        workspacePath: attachWorkspacePath,
+        filePath: incomingFilePath,
+        baseVersion: input.baseVersion,
+        readOnly: isReadOnly,
+      });
+
+      const clientKey = resolveClientKey(input.clientId, managed.id);
+      if (isReadOnly) {
+        readOnlyClients.add(clientKey);
+      } else {
+        readOnlyClients.delete(clientKey);
+      }
+
       return {
         boardId: managed.id,
         document: managed.store.getCanvas() as unknown as Record<string, unknown>,
         fileBacked: Boolean(managed.record.filePath),
-        readOnly: readOnlyBoards.has(managed.id),
+        readOnly: readOnlyClients.has(clientKey),
         fileWriteError: boardManager.getFileWriteError(managed.id),
         serverPort,
         serverUrl: getServerUrl(managed.id),
@@ -1451,10 +1571,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   );
 
   disposables.push(
-    orca.panels.handle("canvas.rpc", async ({ boardId, action, payload }) => {
+    orca.panels.handle("canvas.rpc", async ({ boardId, clientId, action, payload }) => {
+      const explicitClientId = clientId?.trim();
+      if (explicitClientId && readOnlyClients.has(explicitClientId) && !READ_ONLY_CANVAS_RPC_ACTIONS.has(action)) {
+        throw new Error("This canvas attachment is read-only");
+      }
       const managed = boardManager.resolveBoard(boardId);
-      if (!READ_ONLY_CANVAS_RPC_ACTIONS.has(action) && readOnlyBoards.has(managed.id)) {
-        throw new Error("This canvas is opened read-only");
+      const clientKey = resolveClientKey(clientId, managed.id);
+      if (!READ_ONLY_CANVAS_RPC_ACTIONS.has(action) && readOnlyClients.has(clientKey)) {
+        throw new Error("This canvas attachment is read-only");
       }
       const { store, snapshotCache } = managed;
       const p = (payload ?? {}) as Record<string, unknown>;
@@ -1660,9 +1785,70 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!node || node.type !== "web-preview" || node.source.kind !== "html") {
         throw new Error("Inline HTML web preview node not found");
       }
+      // M2: Bound aggregate srcdoc RPC payload size <= 700 KiB and deduplicate disk reads via contained FD reads
+      const baseHtml = managed.store.renderPreviewHtmlDocument(node);
+      let currentBytes = Buffer.byteLength(baseHtml, "utf-8");
+      if (currentBytes > MAX_SRCDOC_RESPONSE_BYTES) {
+        throw new Error(
+          `Inline HTML preview exceeds maximum RPC payload size (${MAX_SRCDOC_RESPONSE_BYTES} bytes).`,
+        );
+      }
+
+      const encodedAssetCache = new Map<string, string | null>();
+      let omittedAssets = 0;
+
+      const html = baseHtml.replace(/(["'(])\/assets\/([a-zA-Z0-9._-]+)(["')])/g, (full, open, fileName, close) => {
+        const safeName = path.basename(fileName);
+        let dataUri = encodedAssetCache.get(safeName);
+        if (dataUri === undefined) {
+          dataUri = null;
+          try {
+            const diskPath = managed.store.resolveContainedAssetPath(safeName);
+            const fd = fs.openSync(diskPath, "r");
+            try {
+              const stat = fs.fstatSync(fd);
+              // Base64 expands bytes by ~4/3; skip reading files that could never fit the aggregate budget
+              const maxRawBytes = Math.floor((MAX_SRCDOC_RESPONSE_BYTES * 3) / 4);
+              if (stat.isFile() && stat.size <= maxRawBytes) {
+                const buf = Buffer.allocUnsafe(stat.size);
+                let totalRead = 0;
+                while (totalRead < stat.size) {
+                  const n = fs.readSync(fd, buf, totalRead, stat.size - totalRead, totalRead);
+                  if (n <= 0) break;
+                  totalRead += n;
+                }
+                const mime = guessMimeFromExt(diskPath);
+                dataUri = `data:${mime};base64,${buf.subarray(0, totalRead).toString("base64")}`;
+              }
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch {
+            dataUri = null;
+          }
+          encodedAssetCache.set(safeName, dataUri);
+        }
+
+        if (!dataUri) {
+          omittedAssets++;
+          return full;
+        }
+        const replacement = `${open}${dataUri}${close}`;
+        const deltaBytes = Buffer.byteLength(replacement, "utf-8") - Buffer.byteLength(full, "utf-8");
+        if (currentBytes + deltaBytes > MAX_SRCDOC_RESPONSE_BYTES) {
+          omittedAssets++;
+          return full;
+        }
+        currentBytes += deltaBytes;
+        return replacement;
+      });
+
+      const totalBytes = Buffer.byteLength(html, "utf-8");
       return {
-        html: managed.store.renderInlineSrcDocHtml(node),
+        html,
         revision: node.revision,
+        totalBytes,
+        omittedAssets,
       };
     }),
   );
@@ -1688,35 +1874,47 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const chunkSize = Math.max(64_000, Math.min(500_000, input.chunkSize ?? DEFAULT_ASSET_CHUNK_BYTES));
 
       if (input.kind === "asset") {
+        // H9 & M7: Contained asset resolution + verified FD fstatSync + stable fileKey identity
         const safeName = path.basename(input.ref.split("?")[0]);
-        const diskPath = path.join(store.assetsDir, safeName);
-        if (!fs.existsSync(diskPath)) {
-          throw new Error(`Asset not found: ${safeName}`);
-        }
-        const stat = fs.statSync(diskPath);
-        const totalBytes = stat.size;
-        const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
-        const chunkIndex = Math.max(0, Math.min(totalChunks - 1, input.chunkIndex ?? 0));
-        const offset = chunkIndex * chunkSize;
-        const readLen = Math.max(0, Math.min(chunkSize, totalBytes - offset));
-        const sliceBuf = Buffer.allocUnsafe(readLen);
-        let bytesRead = 0;
-        if (readLen > 0) {
-          const fd = fs.openSync(diskPath, "r");
-          try {
-            bytesRead = fs.readSync(fd, sliceBuf, 0, readLen, offset);
-          } finally {
-            fs.closeSync(fd);
+        const diskPath = store.resolveContainedAssetPath(safeName);
+        let fd: number;
+        try {
+          fd = fs.openSync(diskPath, "r");
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT") {
+            throw new Error(`Asset not found: ${safeName}`);
           }
+          throw err;
         }
-        return {
-          mimeType: guessMimeFromExt(diskPath),
-          totalBytes,
-          chunkIndex,
-          totalChunks,
-          base64: sliceBuf.subarray(0, bytesRead).toString("base64"),
-          docVersion: store.getCanvas().currentVersion,
-        };
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile()) {
+            throw new Error(`Asset is not a regular file: ${safeName}`);
+          }
+          const totalBytes = stat.size;
+          const fileKey = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+          const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+          const chunkIndex = Math.max(0, Math.min(totalChunks - 1, input.chunkIndex ?? 0));
+          const offset = chunkIndex * chunkSize;
+          const readLen = Math.max(0, Math.min(chunkSize, totalBytes - offset));
+          const sliceBuf = Buffer.allocUnsafe(readLen);
+          let bytesRead = 0;
+          if (readLen > 0) {
+            bytesRead = fs.readSync(fd, sliceBuf, 0, readLen, offset);
+          }
+          return {
+            mimeType: guessMimeFromExt(diskPath),
+            totalBytes,
+            chunkIndex,
+            totalChunks,
+            base64: sliceBuf.subarray(0, bytesRead).toString("base64"),
+            docVersion: store.getCanvas().currentVersion,
+            fileKey,
+          };
+        } finally {
+          fs.closeSync(fd);
+        }
       }
 
       // Immutable transfer handle cache for generated `snapshot` and `annotated` renders
@@ -1732,6 +1930,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           existing.ref === input.ref
         ) {
           cached = existing;
+        } else if ((input.chunkIndex ?? 0) > 0) {
+          // M7: Explicitly report expired transfer handle instead of silently re-rendering mid-stream
+          return {
+            expired: true,
+            mimeType: "",
+            totalBytes: 0,
+            chunkIndex: input.chunkIndex ?? 0,
+            totalChunks: 0,
+            base64: "",
+          };
         }
       }
 
@@ -1856,12 +2064,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.upload.start", async (input) => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down.");
+      }
       if (pendingUploads.size >= MAX_CONCURRENT_UPLOADS) {
         throw new Error(`Too many concurrent uploads (max ${MAX_CONCURRENT_UPLOADS}).`);
       }
       const managed = boardManager.resolveBoard(input.boardId);
-      if (readOnlyBoards.has(managed.id)) {
-        throw new Error("This canvas is opened read-only");
+      const clientKey = resolveClientKey((input as UploadStartInput & { clientId?: string }).clientId, managed.id);
+      if (readOnlyClients.has(clientKey)) {
+        throw new Error("This canvas attachment is read-only");
       }
       const isVideo = isVideoMimeOrExt(input.mimeType, input.filename);
       const maxAllowedBytes = isVideo ? MAX_VIDEO_UPLOAD_BYTES : MAX_IMAGE_UPLOAD_BYTES;
@@ -1891,6 +2103,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       pendingUploads.set(uploadId, {
         id: uploadId,
         boardId: managed.id,
+        clientKey,
+        storeRef: managed.store,
         input,
         tempDir,
         maxAllowedBytes,
@@ -1898,6 +2112,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         receivedBytes: 0,
         receivedCount: 0,
         createdAt: Date.now(),
+        finalizing: false,
+        cancelled: false,
       });
       return { uploadId };
     }),
@@ -1906,7 +2122,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   disposables.push(
     orca.panels.handle("canvas.upload.chunk", async ({ uploadId, index, base64 }) => {
       const up = pendingUploads.get(uploadId);
-      if (!up) throw new Error("Upload session expired or not found");
+      if (!up || up.cancelled) throw new Error("Upload session expired or not found");
+      if (up.finalizing) throw new Error("Upload is already finalizing");
       if (!Number.isInteger(index) || index < 0 || index >= up.chunkSizes.length) {
         throw new Error("Invalid chunk index");
       }
@@ -1936,11 +2153,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle("canvas.upload.cancel", async ({ uploadId }) => {
       const up = pendingUploads.get(uploadId);
       if (up) {
-        pendingUploads.delete(uploadId);
-        try {
-          fs.rmSync(up.tempDir, { recursive: true, force: true });
-        } catch {
-          // Best-effort cleanup
+        up.cancelled = true;
+        if (!up.finalizing) {
+          pendingUploads.delete(uploadId);
+          try {
+            fs.rmSync(up.tempDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup
+          }
         }
       }
       return { ok: true as const };
@@ -1950,43 +2170,84 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   disposables.push(
     orca.panels.handle("canvas.upload.finish", async ({ uploadId }) => {
       const up = pendingUploads.get(uploadId);
-      if (!up) throw new Error("Upload session expired or not found");
-      pendingUploads.delete(uploadId);
-      try {
-        for (let idx = 0; idx < up.chunkSizes.length; idx++) {
-          if (up.chunkSizes[idx] === null) {
-            throw new Error(`Missing upload chunk ${idx}`);
-          }
-        }
-        const managed = boardManager.resolveBoard(up.boardId);
-        if (readOnlyBoards.has(managed.id)) {
-          throw new Error("This canvas is opened read-only");
-        }
-        const isVideo = isVideoMimeOrExt(up.input.mimeType, up.input.filename);
-        const safeFilename = path.basename(up.input.filename || (isVideo ? "upload.mp4" : "pasted-image.png"));
-        const assembledPath = path.join(up.tempDir, `assembled-${safeFilename}`);
+      if (!up || up.cancelled) throw new Error("Upload session expired or not found");
+      if (up.finalizing) throw new Error("Upload is already finalizing");
 
-        // Assemble disk chunks sequentially so large uploads do not hold multiple full copies in RAM
-        const outFd = fs.openSync(assembledPath, "w");
+      // M7 & M11: Keep slot occupied in pendingUploads and track promise in activeFinalizations until completion
+      up.finalizing = true;
+      const finalizationJob = (async (): Promise<Record<string, unknown>> => {
         try {
           for (let idx = 0; idx < up.chunkSizes.length; idx++) {
-            const chunkPath = path.join(up.tempDir, `chunk-${String(idx).padStart(5, "0")}.bin`);
-            const chunkBuf = fs.readFileSync(chunkPath);
-            fs.writeSync(outFd, chunkBuf);
-            try {
-              fs.rmSync(chunkPath, { force: true });
-            } catch {
-              // Ignore per-chunk unlink errors
+            if (up.chunkSizes[idx] === null) {
+              throw new Error(`Missing upload chunk ${idx}`);
             }
           }
-        } finally {
-          fs.closeSync(outFd);
-        }
+          if (up.receivedBytes !== up.input.totalBytes) {
+            throw new Error(
+              `Upload byte count mismatch: expected ${up.input.totalBytes} bytes, received ${up.receivedBytes} bytes.`,
+            );
+          }
+          if (shuttingDown || up.cancelled) {
+            throw new Error("Upload cancelled or worker shutting down");
+          }
+          const managed = boardManager.findBoard(up.boardId);
+          if (!managed || managed.store !== up.storeRef || managed.store.isDisposed()) {
+            throw new Error("Target board was deleted or replaced during upload");
+          }
+          if (readOnlyClients.has(up.clientKey)) {
+            throw new Error("This canvas attachment is read-only");
+          }
 
-        if (isVideo) {
-          const node = await managed.store.addVideoNodeFromFile({
-            sourceFilePath: assembledPath,
-            filename: up.input.filename || "uploaded-video.mp4",
+          const isVideo = isVideoMimeOrExt(up.input.mimeType, up.input.filename);
+          const safeFilename = path.basename(up.input.filename || (isVideo ? "upload.mp4" : "pasted-image.png"));
+          const assembledPath = path.join(up.tempDir, `assembled-${safeFilename}`);
+
+          // Assemble disk chunks sequentially so large uploads do not hold multiple full copies in RAM
+          let writtenBytes = 0;
+          const outFd = fs.openSync(assembledPath, "w");
+          try {
+            for (let idx = 0; idx < up.chunkSizes.length; idx++) {
+              const chunkPath = path.join(up.tempDir, `chunk-${String(idx).padStart(5, "0")}.bin`);
+              const chunkBuf = fs.readFileSync(chunkPath);
+              fs.writeSync(outFd, chunkBuf);
+              writtenBytes += chunkBuf.length;
+              try {
+                fs.rmSync(chunkPath, { force: true });
+              } catch {
+                // Ignore per-chunk unlink errors
+              }
+            }
+          } finally {
+            fs.closeSync(outFd);
+          }
+
+          if (writtenBytes !== up.input.totalBytes) {
+            throw new Error(
+              `Assembled upload size mismatch: expected ${up.input.totalBytes} bytes, wrote ${writtenBytes} bytes.`,
+            );
+          }
+          if (shuttingDown || up.cancelled || managed.store.isDisposed()) {
+            throw new Error("Upload aborted before commit");
+          }
+
+          if (isVideo) {
+            const node = await managed.store.addVideoNodeFromFile({
+              sourceFilePath: assembledPath,
+              filename: up.input.filename || "uploaded-video.mp4",
+              mimeType: up.input.mimeType,
+              title: up.input.title,
+              description: up.input.description ?? "",
+              x: up.input.x,
+              y: up.input.y,
+              createdBy: "human",
+            });
+            return node as unknown as Record<string, unknown>;
+          }
+
+          const fullBuffer = fs.readFileSync(assembledPath);
+          const node = await managed.store.addImageNodeFromBuffer({
+            buffer: fullBuffer,
+            filename: up.input.filename || "pasted-image.png",
             mimeType: up.input.mimeType,
             title: up.input.title,
             description: up.input.description ?? "",
@@ -1995,26 +2256,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             createdBy: "human",
           });
           return node as unknown as Record<string, unknown>;
+        } finally {
+          pendingUploads.delete(uploadId);
+          try {
+            fs.rmSync(up.tempDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup
+          }
         }
+      })();
 
-        const fullBuffer = fs.readFileSync(assembledPath);
-        const node = await managed.store.addImageNodeFromBuffer({
-          buffer: fullBuffer,
-          filename: up.input.filename || "pasted-image.png",
-          mimeType: up.input.mimeType,
-          title: up.input.title,
-          description: up.input.description ?? "",
-          x: up.input.x,
-          y: up.input.y,
-          createdBy: "human",
-        });
-        return node as unknown as Record<string, unknown>;
+      activeFinalizations.add(finalizationJob);
+      try {
+        return await finalizationJob;
       } finally {
-        try {
-          fs.rmSync(up.tempDir, { recursive: true, force: true });
-        } catch {
-          // Best-effort cleanup
-        }
+        activeFinalizations.delete(finalizationJob);
       }
     }),
   );
@@ -2023,7 +2279,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (shuttingDown) return;
     const cutoff = Date.now() - UPLOAD_TTL_MS;
     for (const [id, up] of pendingUploads.entries()) {
-      if (up.createdAt < cutoff) {
+      if (!up.finalizing && up.createdAt < cutoff) {
         pendingUploads.delete(id);
         try {
           fs.rmSync(up.tempDir, { recursive: true, force: true });
@@ -2041,65 +2297,87 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     shuttingDown = true;
 
     try {
-      if (statusFlashTimer) {
-        clearTimeout(statusFlashTimer);
-        statusFlashTimer = null;
-      }
-    } catch {
-      // Ignore
-    }
-    try {
-      if (cleanupTimer) {
-        clearInterval(cleanupTimer);
-        cleanupTimer = null;
-      }
-    } catch {
-      // Ignore
-    }
-
-    for (const unsub of [
-      unsubBoardChange,
-      unsubFileWriteError,
-      unsubBoardActivity,
-      unsubBoardHistory,
-      unsubRegistry,
-    ]) {
       try {
-        unsub();
+        if (statusFlashTimer) {
+          clearTimeout(statusFlashTimer);
+          statusFlashTimer = null;
+        }
       } catch {
         // Ignore
       }
-    }
-
-    for (const d of disposables) {
       try {
-        d.dispose();
+        if (cleanupTimer) {
+          clearInterval(cleanupTimer);
+          cleanupTimer = null;
+        }
       } catch {
         // Ignore
       }
-    }
 
-    for (const up of pendingUploads.values()) {
+      // M11: Dispose all loaded boards' snapshotCache & stores immediately
       try {
-        fs.rmSync(up.tempDir, { recursive: true, force: true });
+        boardManager.disposeAll();
       } catch {
-        // Never allow temp upload cleanup error to block server close
+        // Best-effort disposal
       }
-    }
-    pendingUploads.clear();
-    transferCache.clear();
-    pendingLaunchOverrides.clear();
-    readOnlyBoards.clear();
-    lastNotificationAt.clear();
-    inFlightNotifications.clear();
 
-    if (appInstance) {
-      const closing = appInstance;
-      appInstance = null;
-      try {
-        await closing.close();
-      } catch {
-        // Best-effort close
+      for (const unsub of [
+        unsubBoardChange,
+        unsubFileWriteError,
+        unsubBoardActivity,
+        unsubBoardHistory,
+        unsubRegistry,
+      ]) {
+        try {
+          unsub();
+        } catch {
+          // Ignore
+        }
+      }
+
+      for (const d of disposables) {
+        try {
+          d.dispose();
+        } catch {
+          // Ignore
+        }
+      }
+
+      // Mark pending uploads cancelled and drain active finalizations cleanly (bounded 2s timeout)
+      for (const up of pendingUploads.values()) {
+        up.cancelled = true;
+      }
+      if (activeFinalizations.size > 0) {
+        await Promise.race([
+          Promise.allSettled(Array.from(activeFinalizations)),
+          new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_DRAIN_TIMEOUT_MS)),
+        ]);
+      }
+
+      for (const up of pendingUploads.values()) {
+        try {
+          fs.rmSync(up.tempDir, { recursive: true, force: true });
+        } catch {
+          // Never allow temp upload cleanup error to block server close
+        }
+      }
+      pendingUploads.clear();
+      activeFinalizations.clear();
+      transferCache.clear();
+      pendingLaunchOverrides.length = 0;
+      readOnlyClients.clear();
+      lastNotificationAt.clear();
+      seenActivityEventIds.clear();
+      inFlightNotifications.clear();
+    } finally {
+      if (appInstance) {
+        const closing = appInstance;
+        appInstance = null;
+        try {
+          await closing.close();
+        } catch {
+          // Best-effort close
+        }
       }
     }
   };

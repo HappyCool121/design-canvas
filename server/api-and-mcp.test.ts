@@ -8,7 +8,9 @@ import WebSocket from "ws";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createCanvasApp } from "./app.js";
 import { BoardManager } from "./board-manager.js";
-import { resolveStdioConfig } from "./mcp-stdio.js";
+import { createProxiedMcpServer, resolveStdioConfig } from "./mcp-stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { ServerWsMessage } from "../shared/types.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -1045,5 +1047,127 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
     expect(cfgFallback.serverUrl).toBe("http://127.0.0.1:4666");
     expect(cfgFallback.boardId).toBe("board_cli");
     expect(cfgFallback.offline).toBe(true);
+  });
+
+  it("M4: stdio proxy preserves /mcp/<session> routing, executes atomic patch_web_preview, and resolves canonical board aliases", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-stdio-m4-test-"));
+    const boardManager = new BoardManager({ rootDir: dataDir });
+    const boardBeta = boardManager.createBoard({ name: "Board Beta", setActive: false });
+    const boardGamma = boardManager.createBoard({ name: "Board Gamma", setActive: false });
+
+    const previewInScope = boardBeta.store.addWebPreviewNode({
+      title: "Hero Preview",
+      source: { kind: "html", html: "<button>Buy Now</button>", css: "button { color: red; }" },
+    });
+    const previewOutOfScope = boardBeta.store.addWebPreviewNode({
+      title: "Footer Preview",
+      source: { kind: "html", html: "<footer>Old Footer</footer>" },
+    });
+    boardBeta.store.createFocusSession({
+      name: "HeroOnly",
+      nodeIds: [previewInScope.id],
+      restrictionMode: "write-scoped",
+    });
+
+    const { httpServer, wss } = createCanvasApp({ boardManager, serveStaticDist: false });
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    cleanups.push(async () => {
+      wss.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    // 1. resolveStdioConfig preserves /mcp/<session> path and extracts boundFocusSession
+    const scopedUrl = `${baseUrl}/mcp/HeroOnly?board=${encodeURIComponent("Board Beta")}&agent=stdio-hero`;
+    const cfg = resolveStdioConfig([], { DESIGN_CANVAS_URL: scopedUrl });
+    expect(cfg.serverUrl).toBe(baseUrl);
+    expect(cfg.mcpEndpointUrl).toBe(scopedUrl);
+    expect(cfg.actor.boundFocusSession).toBe("HeroOnly");
+    expect(cfg.actor.isHardBound).toBe(true);
+    expect(cfg.boardId).toBe("Board Beta");
+
+    // 2. Connect a real MCP Client to createProxiedMcpServer over InMemoryTransport
+    const proxiedServer = createProxiedMcpServer(cfg.actor, {
+      defaultBoardId: cfg.boardId,
+      serverUrl: cfg.serverUrl,
+      mcpEndpointUrl: cfg.mcpEndpointUrl,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test-stdio-client", version: "1.0.0" });
+    await Promise.all([proxiedServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+    cleanups.push(async () => {
+      await mcpClient.close().catch(() => {});
+      await proxiedServer.close().catch(() => {});
+    });
+
+    // 3. list_boards resolves bound board name "Board Beta" canonically
+    const listRes = await mcpClient.callTool({ name: "list_boards", arguments: {} });
+    const listJson = JSON.parse((listRes.content as Array<{ text: string }>)[0].text) as {
+      isBoardHardBound: boolean;
+      boundBoardId: string;
+      boards: Array<{ id: string; name: string }>;
+    };
+    expect(listJson.isBoardHardBound).toBe(true);
+    expect(listJson.boundBoardId).toBe(boardBeta.id);
+    expect(listJson.boards.map((b) => b.id)).toEqual([boardBeta.id]);
+
+    // 4. Canonical board alias (ID and case-insensitive name) succeeds; cross-board access is rejected
+    const patchById = await mcpClient.callTool({
+      name: "patch_web_preview",
+      arguments: {
+        boardId: boardBeta.id,
+        nodeId: previewInScope.id,
+        target: "html",
+        find: "Buy Now",
+        replace: "$& $1 $$49",
+      },
+    });
+    expect(patchById.isError).toBeFalsy();
+    const patchedNode = JSON.parse((patchById.content as Array<{ text: string }>)[0].text) as {
+      source: { html: string };
+    };
+    expect(patchedNode.source.html).toBe("<button>$& $1 $$49</button>");
+
+    const patchByNameAlias = await mcpClient.callTool({
+      name: "patch_web_preview",
+      arguments: {
+        boardId: "board beta",
+        nodeId: previewInScope.id,
+        target: "css",
+        find: "red",
+        replace: "indigo",
+      },
+    });
+    expect(patchByNameAlias.isError).toBeFalsy();
+
+    // Cross-board attempt (Board Gamma) rejected cleanly
+    const crossBoard = await mcpClient.callTool({
+      name: "patch_web_preview",
+      arguments: {
+        boardId: boardGamma.id,
+        nodeId: previewInScope.id,
+        target: "html",
+        find: "$49",
+        replace: "$99",
+      },
+    });
+    expect(crossBoard.isError).toBe(true);
+    expect((crossBoard.content as Array<{ text: string }>)[0].text).toContain("SANDBOX_ESCAPE_DENIED");
+
+    // 5. Preserved /mcp/HeroOnly focus scope blocks editing out-of-scope node via atomic HTTP MCP forwarding
+    const outOfScopePatch = await mcpClient.callTool({
+      name: "patch_web_preview",
+      arguments: {
+        nodeId: previewOutOfScope.id,
+        target: "html",
+        find: "Old Footer",
+        replace: "Hijacked Footer",
+      },
+    });
+    expect(outOfScopePatch.isError).toBe(true);
+    expect((outOfScopePatch.content as Array<{ text: string }>)[0].text).toContain("SANDBOX_WRITE_DENIED");
   });
 });

@@ -40,6 +40,7 @@ export interface ManagedBoard {
   store: CanvasStore;
   snapshotCache: SnapshotCache;
   record: BoardRecord;
+  lastKnownFileHash: string | null;
 }
 
 const SKIP_SCAN_DIRS = new Set([
@@ -96,6 +97,10 @@ function canonicalizeFilePath(filePath: string): string {
 function deriveWorktreeBoardId(canonicalPath: string): string {
   const digest = crypto.createHash("sha256").update(canonicalPath).digest("hex").slice(0, 10);
   return `board_${digest}`;
+}
+
+function computeFileSha256(content: string | Buffer): string {
+  return crypto.createHash("sha256").update(content).digest("hex");
 }
 
 function resolveContainedWorkspacePath(
@@ -230,6 +235,7 @@ export class BoardManager {
         store: options.singleStore,
         snapshotCache,
         record,
+        lastKnownFileHash: null,
       });
       return;
     }
@@ -406,24 +412,55 @@ export class BoardManager {
     return this.lastFileWriteErrors.get(safeId) ?? null;
   }
 
-  private writeDocumentToFileSafe(boardId: string, filePath: string, doc: CanvasDocument): void {
+  private writeDocumentToFileSafe(boardId: string, filePath: string, doc: CanvasDocument): boolean {
     let tmp: string | null = null;
+    const managed = this.loaded.get(boardId);
     try {
       const dir = path.dirname(filePath);
       fs.mkdirSync(dir, { recursive: true });
       const serialized = JSON.stringify(doc, null, 2) + "\n";
+      const nextHash = computeFileSha256(serialized);
       if (fs.existsSync(filePath)) {
-        const current = fs.readFileSync(filePath, "utf-8");
-        if (current === serialized) {
+        const currentBuf = fs.readFileSync(filePath);
+        const currentText = currentBuf.toString("utf-8");
+        const currentHash = computeFileSha256(currentBuf);
+        if (currentText === serialized) {
+          if (managed) managed.lastKnownFileHash = currentHash;
           this.recordFileWriteError(boardId, null);
-          return;
+          return true;
+        }
+
+        let diskIsValidJson = false;
+        try {
+          const parsedDisk: unknown = JSON.parse(currentText);
+          diskIsValidJson = validateParsedCanvasFile(parsedDisk);
+        } catch {
+          diskIsValidJson = false;
+        }
+
+        const lastHash = managed?.lastKnownFileHash ?? null;
+        if (!diskIsValidJson) {
+          this.recordFileWriteError(
+            boardId,
+            "Backing file was externally modified with invalid JSON; refusing to overwrite.",
+          );
+          return false;
+        }
+        if (lastHash !== null && currentHash !== lastHash) {
+          this.recordFileWriteError(
+            boardId,
+            "Backing file changed externally on disk; reload or save explicitly before overwriting.",
+          );
+          return false;
         }
       }
       tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmp, serialized, "utf-8");
       fs.renameSync(tmp, filePath);
       tmp = null;
+      if (managed) managed.lastKnownFileHash = nextHash;
       this.recordFileWriteError(boardId, null);
+      return true;
     } catch (err) {
       if (tmp) {
         try {
@@ -434,6 +471,7 @@ export class BoardManager {
       }
       const message = err instanceof Error ? err.message : String(err);
       this.recordFileWriteError(boardId, `Failed to write backing canvas file "${filePath}": ${message}`);
+      return false;
     }
   }
 
@@ -579,23 +617,17 @@ export class BoardManager {
       updatedAt: now,
     };
     let seedChanged = false;
-    if (seed?.workspaceId && record.workspaceId !== seed.workspaceId) {
+    if (seed?.workspaceId && !record.workspaceId) {
       record.workspaceId = seed.workspaceId;
       seedChanged = true;
     }
-    if (seed?.workspacePath) {
-      const canonWs = canonicalizeFilePath(seed.workspacePath);
-      if (record.workspacePath !== canonWs) {
-        record.workspacePath = canonWs;
-        seedChanged = true;
-      }
+    if (seed?.workspacePath && !record.workspacePath) {
+      record.workspacePath = canonicalizeFilePath(seed.workspacePath);
+      seedChanged = true;
     }
-    if (seed?.filePath) {
-      const canonFp = canonicalizeFilePath(seed.filePath);
-      if (record.filePath !== canonFp) {
-        record.filePath = canonFp;
-        seedChanged = true;
-      }
+    if (seed?.filePath && !record.filePath) {
+      record.filePath = canonicalizeFilePath(seed.filePath);
+      seedChanged = true;
     }
 
     const dataDir = path.join(this.boardsDir, safeId);
@@ -603,12 +635,36 @@ export class BoardManager {
     const snapshotCache = new SnapshotCache(dataDir);
     this.syncRecordStats(record, store.getCanvas());
 
+    let lastKnownFileHash: string | null = null;
+    if (record.filePath && fs.existsSync(record.filePath)) {
+      try {
+        const stat = fs.statSync(record.filePath);
+        if (stat.isFile()) {
+          const rawBuf = fs.readFileSync(record.filePath);
+          const parsedDisk: unknown = JSON.parse(rawBuf.toString("utf-8"));
+          if (validateParsedCanvasFile(parsedDisk)) {
+            lastKnownFileHash = computeFileSha256(rawBuf);
+          } else {
+            this.recordFileWriteError(
+              safeId,
+              `Existing canvas file "${record.filePath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`,
+            );
+          }
+        }
+      } catch {
+        this.recordFileWriteError(
+          safeId,
+          `Existing canvas file "${record.filePath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`,
+        );
+      }
+    }
+
     this.registry.boards[safeId] = record;
     if (!hadRecord || seedChanged) {
       this.saveRegistry();
     }
 
-    const managed: ManagedBoard = { id: safeId, store, snapshotCache, record };
+    const managed: ManagedBoard = { id: safeId, store, snapshotCache, record, lastKnownFileHash };
     this.registerLoadedBoard(managed);
     return managed;
   }
@@ -714,6 +770,8 @@ export class BoardManager {
   /**
    * Materializes an existing storage-only board to a workspace `.canvas.json` file
    * without overwriting any existing unrelated file on disk.
+   * If the board is already file-backed (even in another workspace), returns its
+   * existing owning file identity directly without cloning or rebinding workspaces (H3).
    */
   public materializeBoardToFile(
     boardId: string,
@@ -723,17 +781,42 @@ export class BoardManager {
       preferredRelativePath?: string;
       autoExclude?: boolean;
     },
-  ): { board: ManagedBoard; relativePath: string; absolutePath: string } {
+  ): {
+    board: ManagedBoard;
+    relativePath: string;
+    absolutePath: string;
+    workspaceId?: string | null;
+    workspacePath?: string | null;
+  } {
     const managed = this.resolveBoard(boardId);
     const canonicalWsPath = canonicalizeFilePath(params.workspacePath);
 
-    // If already backed by an existing file inside this workspace, reuse it directly
-    if (managed.record.filePath && fs.existsSync(managed.record.filePath)) {
+    // H3: If already file-backed (in this or another workspace), NEVER clone or rebind its workspaceId/filePath!
+    if (managed.record.filePath) {
       const canonicalExisting = canonicalizeFilePath(managed.record.filePath);
-      const rel = path.relative(canonicalWsPath, canonicalExisting);
-      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-        return { board: managed, relativePath: rel, absolutePath: canonicalExisting };
+      const relInRequested = path.relative(canonicalWsPath, canonicalExisting);
+      if (relInRequested && !relInRequested.startsWith("..") && !path.isAbsolute(relInRequested)) {
+        return {
+          board: managed,
+          relativePath: relInRequested,
+          absolutePath: canonicalExisting,
+          workspaceId: managed.record.workspaceId ?? params.workspaceId,
+          workspacePath: managed.record.workspacePath ?? canonicalWsPath,
+        };
       }
+      const ownerWsPath = managed.record.workspacePath ? canonicalizeFilePath(managed.record.workspacePath) : null;
+      const relInOwner = ownerWsPath ? path.relative(ownerWsPath, canonicalExisting) : "";
+      const relativePath =
+        relInOwner && !relInOwner.startsWith("..") && !path.isAbsolute(relInOwner)
+          ? relInOwner
+          : canonicalExisting;
+      return {
+        board: managed,
+        relativePath,
+        absolutePath: canonicalExisting,
+        workspaceId: managed.record.workspaceId ?? null,
+        workspacePath: ownerWsPath,
+      };
     }
 
     const slug = slugifyBoardFilename(managed.store.getCanvas().name || managed.record.name || managed.id);
@@ -750,7 +833,7 @@ export class BoardManager {
     let chosen: { absPath: string; relPath: string } | null = null;
     for (const candidateRel of candidates) {
       const contained = resolveContainedWorkspacePath(canonicalWsPath, candidateRel);
-      if (!fs.existsSync(contained.absPath)) {
+      if (!fs.existsSync(contained.absPath) && !this.isFilePathDismissed(contained.absPath)) {
         chosen = contained;
         break;
       }
@@ -760,8 +843,9 @@ export class BoardManager {
     }
 
     const doc = managed.store.getCanvas();
+    const serialized = JSON.stringify(doc, null, 2) + "\n";
     fs.mkdirSync(path.dirname(chosen.absPath), { recursive: true });
-    fs.writeFileSync(chosen.absPath, JSON.stringify(doc, null, 2) + "\n", { encoding: "utf-8", flag: "wx" });
+    fs.writeFileSync(chosen.absPath, serialized, { encoding: "utf-8", flag: "wx" });
 
     if (params.autoExclude !== false) {
       ensureGitInfoExclude(canonicalWsPath, chosen.relPath);
@@ -771,18 +855,26 @@ export class BoardManager {
     managed.record.filePath = chosen.absPath;
     managed.record.workspaceId = params.workspaceId;
     managed.record.workspacePath = canonicalWsPath;
+    managed.lastKnownFileHash = computeFileSha256(serialized);
     this.registry.boards[managed.id] = managed.record;
     this.recordFileWriteError(managed.id, null);
     this.saveRegistry();
     this.events.emit("registry");
 
-    return { board: managed, relativePath: chosen.relPath, absolutePath: chosen.absPath };
+    return {
+      board: managed,
+      relativePath: chosen.relPath,
+      absolutePath: chosen.absPath,
+      workspaceId: params.workspaceId,
+      workspacePath: canonicalWsPath,
+    };
   }
 
   /**
    * Attaches a CanvasDocument opened in an Orca Custom Editor tab to this BoardManager.
    * Ensures live MCP / Sidebar / Embedded Browser sync for that boardId while isolating
-   * duplicate document IDs across different Git worktrees / file paths.
+   * duplicate document IDs across different Git worktrees / file paths (H3) and enforcing
+   * read-only (H5) and revision-checked hydration (H6).
    */
   public attachEditorDocument(params: {
     boardId?: string;
@@ -790,15 +882,74 @@ export class BoardManager {
     workspaceId?: string | null;
     workspacePath?: string | null;
     filePath?: string | null;
+    baseVersion?: number;
+    readOnly?: boolean;
   }): ManagedBoard {
+    const isReadOnly = Boolean(params.readOnly);
     const canonicalFilePath = params.filePath ? canonicalizeFilePath(params.filePath) : null;
-    const canonicalWsPath = params.workspacePath
-      ? canonicalizeFilePath(params.workspacePath)
-      : this.activeWorkspacePath;
+    let effectiveWorkspaceId = params.workspaceId;
+    let canonicalWsPath = params.workspacePath ? canonicalizeFilePath(params.workspacePath) : null;
+
+    if (effectiveWorkspaceId === undefined) {
+      if (canonicalFilePath && this.activeWorkspacePath) {
+        const rel = path.relative(this.activeWorkspacePath, canonicalFilePath);
+        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          effectiveWorkspaceId = this.activeWorkspaceId;
+          canonicalWsPath = canonicalWsPath ?? this.activeWorkspacePath;
+        } else {
+          effectiveWorkspaceId = null;
+        }
+      } else if (!canonicalFilePath) {
+        effectiveWorkspaceId = this.activeWorkspaceId;
+        canonicalWsPath = canonicalWsPath ?? this.activeWorkspacePath;
+      } else {
+        effectiveWorkspaceId = null;
+      }
+    }
+
+    const maybeHydrate = (managed: ManagedBoard, resolvedId: string) => {
+      if (isReadOnly) return;
+
+      const liveDoc = managed.store.getCanvas();
+      const hasLiveState =
+        liveDoc.currentVersion > 1 ||
+        liveDoc.nodes.length > 0 ||
+        liveDoc.groups.length > 0 ||
+        liveDoc.threads.length > 0;
+
+      if (hasLiveState) {
+        const incomingVersion =
+          typeof params.document.currentVersion === "number" && Number.isFinite(params.document.currentVersion)
+            ? params.document.currentVersion
+            : undefined;
+        // H6: Reject stale attachments (lower version or mismatched/missing baseVersion) so stale tabs never overwrite newer live edits
+        if (incomingVersion !== undefined && incomingVersion < liveDoc.currentVersion) {
+          return;
+        }
+        if (params.baseVersion === undefined || params.baseVersion !== liveDoc.currentVersion) {
+          return;
+        }
+      }
+
+      // If hydrating an intentional edit on top of a valid backing file, sync lastKnownFileHash before write
+      if (managed.record.filePath && fs.existsSync(managed.record.filePath)) {
+        try {
+          const currentBuf = fs.readFileSync(managed.record.filePath);
+          const parsedDisk: unknown = JSON.parse(currentBuf.toString("utf-8"));
+          if (validateParsedCanvasFile(parsedDisk)) {
+            managed.lastKnownFileHash = computeFileSha256(currentBuf);
+          }
+        } catch {
+          // Leave lastKnownFileHash unchanged so writeDocumentToFileSafe refuses to clobber corrupted bytes
+        }
+      }
+
+      managed.store.hydrateDocument({ ...params.document, id: resolvedId });
+    };
 
     if (canonicalFilePath) {
-      // Explicit open/attach clears any prior deletion tombstone for this file
-      if (this.undismissFilePath(canonicalFilePath)) {
+      // Explicit writable open/attach clears any prior deletion tombstone for this file
+      if (!isReadOnly && this.undismissFilePath(canonicalFilePath)) {
         this.saveRegistry();
       }
       // Look up by canonical filePath FIRST before checking embedded doc.id
@@ -806,13 +957,13 @@ export class BoardManager {
       if (existingByPath) {
         const managed = this.getOrLoadBoard(existingByPath.id, {
           name: params.document.name,
-          workspaceId: params.workspaceId ?? this.activeWorkspaceId,
-          workspacePath: canonicalWsPath,
+          workspaceId: existingByPath.workspaceId ?? effectiveWorkspaceId ?? null,
+          workspacePath: existingByPath.workspacePath ?? canonicalWsPath,
           filePath: canonicalFilePath,
         });
-        managed.store.hydrateDocument({ ...params.document, id: existingByPath.id });
-        if (!this.singleStoreMode) {
-          this.setActiveBoard(managed.id, params.workspaceId ?? this.activeWorkspaceId);
+        maybeHydrate(managed, existingByPath.id);
+        if (!isReadOnly && !this.singleStoreMode) {
+          this.setActiveBoard(managed.id, existingByPath.workspaceId ?? effectiveWorkspaceId ?? null);
         }
         return managed;
       }
@@ -822,39 +973,27 @@ export class BoardManager {
     let resolvedId =
       rawId && rawId.trim() && rawId !== "__new__" ? sanitizeBoardId(rawId) : `board_${nanoid(10)}`;
 
-    // Isolate duplicate document IDs across different files / Git worktrees
+    // H3: Isolate duplicate document IDs across different files / Git worktrees even if the prior file no longer exists on disk
     const existingRecord = this.registry.boards[resolvedId];
     if (existingRecord) {
       const existingFile = existingRecord.filePath ? canonicalizeFilePath(existingRecord.filePath) : null;
       const existingWs = existingRecord.workspacePath ? canonicalizeFilePath(existingRecord.workspacePath) : null;
-      if (
-        canonicalFilePath &&
-        existingFile &&
-        existingFile !== canonicalFilePath &&
-        fs.existsSync(existingFile)
-      ) {
+      if (canonicalFilePath && existingFile && existingFile !== canonicalFilePath) {
         resolvedId = deriveWorktreeBoardId(canonicalFilePath);
-      } else if (
-        !canonicalFilePath &&
-        canonicalWsPath &&
-        existingWs &&
-        existingWs !== canonicalWsPath &&
-        existingFile &&
-        fs.existsSync(existingFile)
-      ) {
+      } else if (!canonicalFilePath && canonicalWsPath && existingWs && existingWs !== canonicalWsPath && existingFile) {
         resolvedId = deriveWorktreeBoardId(`${canonicalWsPath}::${resolvedId}`);
       }
     }
 
     const managed = this.getOrLoadBoard(resolvedId, {
       name: params.document.name,
-      workspaceId: params.workspaceId ?? this.activeWorkspaceId,
+      workspaceId: effectiveWorkspaceId ?? null,
       workspacePath: canonicalWsPath,
       filePath: canonicalFilePath,
     });
-    managed.store.hydrateDocument({ ...params.document, id: resolvedId });
-    if (!this.singleStoreMode) {
-      this.setActiveBoard(managed.id, params.workspaceId ?? this.activeWorkspaceId);
+    maybeHydrate(managed, resolvedId);
+    if (!isReadOnly && !this.singleStoreMode) {
+      this.setActiveBoard(managed.id, effectiveWorkspaceId ?? null);
     }
     return managed;
   }
@@ -901,9 +1040,19 @@ export class BoardManager {
       if (this.isFilePathDismissed(canonicalPath)) continue;
 
       try {
-        const raw = fs.readFileSync(canonicalPath, "utf-8");
+        const rawBuf = fs.readFileSync(canonicalPath);
+        const raw = rawBuf.toString("utf-8");
         const parsed: unknown = JSON.parse(raw);
-        if (!validateParsedCanvasFile(parsed)) continue;
+        if (!validateParsedCanvasFile(parsed)) {
+          const existingByPath = this.findRecordByCanonicalFilePath(canonicalPath);
+          if (existingByPath) {
+            this.recordFileWriteError(
+              existingByPath.id,
+              `Existing canvas file "${canonicalPath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`,
+            );
+          }
+          continue;
+        }
         // Skip starter/new-file template files marked with "__new__"
         if (parsed.id === "__new__") continue;
 
@@ -919,20 +1068,17 @@ export class BoardManager {
               ? sanitizeBoardId(parsed.id)
               : sanitizeBoardId(`ws_${path.basename(canonicalWsPath)}_${fallbackName}`);
 
-          // 2. If embedded doc.id already exists in registry pointing to a DIFFERENT existing canonical filePath,
-          //    derive a deterministic distinct runtime board ID to keep both worktrees completely isolated (P1-04).
+          // 2. H3: If embedded doc.id already exists in registry pointing to a DIFFERENT canonical filePath,
+          //    ALWAYS derive a deterministic distinct runtime board ID even if the prior file no longer exists on disk.
           const collision = this.registry.boards[preferredId];
-          if (
-            collision?.filePath &&
-            canonicalizeFilePath(collision.filePath) !== canonicalPath &&
-            fs.existsSync(collision.filePath)
-          ) {
+          if (collision?.filePath && canonicalizeFilePath(collision.filePath) !== canonicalPath) {
             boardId = deriveWorktreeBoardId(canonicalPath);
           } else {
             boardId = preferredId;
           }
         }
 
+        const wasLoaded = this.loaded.has(boardId);
         const normalized = normalizeCanvasDocument(parsed, boardId, fallbackName);
         const managed = this.getOrLoadBoard(boardId, {
           name: normalized.name,
@@ -943,11 +1089,22 @@ export class BoardManager {
         managed.record.workspaceId = workspaceId;
         managed.record.workspacePath = canonicalWsPath;
         managed.record.filePath = canonicalPath;
-        managed.store.hydrateDocument(normalized);
+        managed.lastKnownFileHash = computeFileSha256(rawBuf);
+        const liveDoc = managed.store.getCanvas();
+        if (!wasLoaded || normalized.currentVersion >= liveDoc.currentVersion) {
+          managed.store.hydrateDocument(normalized);
+        }
         this.registry.boards[boardId] = managed.record;
         changed = true;
       } catch {
-        // Never overwrite malformed .canvas.json files during discovery
+        // H4: Surface validation error for already-registered corrupted files; never overwrite during discovery
+        const existingByPath = this.findRecordByCanonicalFilePath(canonicalPath);
+        if (existingByPath) {
+          this.recordFileWriteError(
+            existingByPath.id,
+            `Existing canvas file "${canonicalPath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`,
+          );
+        }
       }
     }
 
@@ -983,7 +1140,7 @@ export class BoardManager {
     const { absPath, relPath } = resolveContainedWorkspacePath(params.workspacePath, rawRelPath);
     const canonicalWsPath = canonicalizeFilePath(params.workspacePath);
 
-    // If the workspace already has an active file-backed board on disk inside this workspace, reuse it
+    // If the workspace already has an active file-backed board on disk inside this workspace, validate & reuse it (H4)
     const existingActiveId = this.registry.workspaceActiveBoard[params.workspaceId];
     if (existingActiveId) {
       const existingRec = this.registry.boards[existingActiveId];
@@ -991,34 +1148,80 @@ export class BoardManager {
         const canonicalExisting = canonicalizeFilePath(existingRec.filePath);
         const rel = path.relative(canonicalWsPath, canonicalExisting);
         if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          let rawBuf: Buffer;
+          let parsed: unknown;
+          try {
+            rawBuf = fs.readFileSync(canonicalExisting);
+            parsed = JSON.parse(rawBuf.toString("utf-8"));
+          } catch {
+            const msg = `Existing canvas file "${canonicalExisting}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`;
+            this.recordFileWriteError(existingActiveId, msg);
+            throw new Error(msg);
+          }
+          if (!validateParsedCanvasFile(parsed)) {
+            const msg = `Existing canvas file "${canonicalExisting}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`;
+            this.recordFileWriteError(existingActiveId, msg);
+            throw new Error(msg);
+          }
           const board = this.getOrLoadBoard(existingActiveId);
+          board.lastKnownFileHash = computeFileSha256(rawBuf);
+          this.recordFileWriteError(existingActiveId, null);
           return { board, relativePath: rel, absolutePath: canonicalExisting };
         }
       }
     }
 
-    // If target file ALREADY exists on disk, NEVER overwrite it — validate and load, or throw recoverable error
-    if (fs.existsSync(absPath)) {
+    // Helper to pick a fresh non-conflicting filename when the default path is tombstoned (H8)
+    const pickNonConflictingPath = (): { absPath: string; relPath: string } => {
+      const dirName = path.dirname(relPath);
+      const baseName = path.basename(relPath, ".canvas.json") || "design";
+      for (let i = 2; i <= 20; i++) {
+        const candidateRel = dirName === "." ? `${baseName}-${i}.canvas.json` : path.join(dirName, `${baseName}-${i}.canvas.json`);
+        const contained = resolveContainedWorkspacePath(canonicalWsPath, candidateRel);
+        if (!fs.existsSync(contained.absPath) && !this.isFilePathDismissed(contained.absPath)) {
+          return contained;
+        }
+      }
+      const fallbackRel =
+        dirName === "."
+          ? `${baseName}-${nanoid(4)}.canvas.json`
+          : path.join(dirName, `${baseName}-${nanoid(4)}.canvas.json`);
+      return resolveContainedWorkspacePath(canonicalWsPath, fallbackRel);
+    };
+
+    let targetAbsPath = absPath;
+    let targetRelPath = relPath;
+
+    // H8: If the configured default path was tombstoned by deleteBoard, NEVER silently undismiss or reattach it!
+    if (this.isFilePathDismissed(absPath)) {
+      const freshTarget = pickNonConflictingPath();
+      targetAbsPath = freshTarget.absPath;
+      targetRelPath = freshTarget.relPath;
+    } else if (fs.existsSync(absPath)) {
+      // If target file ALREADY exists on disk (and is not dismissed), NEVER overwrite it — validate and load, or throw recoverable error
+      let rawBuf: Buffer;
       let parsed: unknown;
       try {
-        const raw = fs.readFileSync(absPath, "utf-8");
-        parsed = JSON.parse(raw);
+        rawBuf = fs.readFileSync(absPath);
+        parsed = JSON.parse(rawBuf.toString("utf-8"));
       } catch {
-        throw new Error(
-          `Existing canvas file "${absPath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`,
-        );
+        const msg = `Existing canvas file "${absPath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`;
+        const existingRec = this.findRecordByCanonicalFilePath(absPath);
+        if (existingRec) this.recordFileWriteError(existingRec.id, msg);
+        throw new Error(msg);
       }
       if (!validateParsedCanvasFile(parsed)) {
-        throw new Error(
-          `Existing canvas file "${absPath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`,
-        );
+        const msg = `Existing canvas file "${absPath}" contains invalid JSON and was not overwritten. Repair or move the file to recreate it.`;
+        const existingRec = this.findRecordByCanonicalFilePath(absPath);
+        if (existingRec) this.recordFileWriteError(existingRec.id, msg);
+        throw new Error(msg);
       }
 
-      this.undismissFilePath(absPath);
       this.discoverWorkspaceBoards(params.workspaceId, canonicalWsPath);
       const match = this.findRecordByCanonicalFilePath(absPath);
       if (match) {
         const board = this.setActiveBoard(match.id, params.workspaceId);
+        board.lastKnownFileHash = computeFileSha256(rawBuf);
         return { board, relativePath: relPath, absolutePath: absPath };
       }
 
@@ -1029,17 +1232,18 @@ export class BoardManager {
         workspacePath: canonicalWsPath,
         filePath: absPath,
       });
+      attached.lastKnownFileHash = computeFileSha256(rawBuf);
       return { board: attached, relativePath: relPath, absolutePath: absPath };
     }
 
-    // If workspace already has a storage-only active board (no file yet), materialize it at absPath
+    // If workspace already has a storage-only active board (no file yet), materialize it at targetRelPath
     if (existingActiveId) {
       const existingRec = this.registry.boards[existingActiveId];
       if (existingRec && existingRec.workspaceId === params.workspaceId && !existingRec.filePath) {
         return this.materializeBoardToFile(existingActiveId, {
           workspaceId: params.workspaceId,
           workspacePath: canonicalWsPath,
-          preferredRelativePath: relPath,
+          preferredRelativePath: targetRelPath,
           autoExclude: params.autoExclude,
         });
       }
@@ -1054,11 +1258,12 @@ export class BoardManager {
         : folderName || "Workspace";
     const boardName = `${shortLabel} Canvas`;
     const doc = createEmptyCanvasDocument(boardId, boardName);
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, JSON.stringify(doc, null, 2) + "\n", { encoding: "utf-8", flag: "wx" });
+    const serialized = JSON.stringify(doc, null, 2) + "\n";
+    fs.mkdirSync(path.dirname(targetAbsPath), { recursive: true });
+    fs.writeFileSync(targetAbsPath, serialized, { encoding: "utf-8", flag: "wx" });
 
     if (params.autoExclude !== false) {
-      ensureGitInfoExclude(canonicalWsPath, relPath);
+      ensureGitInfoExclude(canonicalWsPath, targetRelPath);
     }
 
     const board = this.createBoard({
@@ -1066,10 +1271,10 @@ export class BoardManager {
       name: boardName,
       workspaceId: params.workspaceId,
       workspacePath: canonicalWsPath,
-      filePath: absPath,
+      filePath: targetAbsPath,
       setActive: true,
     });
-    return { board, relativePath: relPath, absolutePath: absPath };
+    return { board, relativePath: targetRelPath, absolutePath: targetAbsPath };
   }
 
   public deleteBoard(boardId: string): { deleted: boolean; nextActiveBoardId: string } {
@@ -1089,6 +1294,21 @@ export class BoardManager {
     // Tombstone file-backed boards so workspace discovery does not silently resurrect them (P1-10)
     if (targetRecord.filePath) {
       this.dismissFilePath(targetRecord.filePath);
+    }
+
+    // H8: Look up and dispose loaded store & snapshotCache BEFORE removing from loaded map or deleting storage
+    const loaded = this.loaded.get(safeId);
+    if (loaded) {
+      try {
+        loaded.store.dispose();
+      } catch {
+        // Best-effort disposal
+      }
+      try {
+        loaded.snapshotCache.dispose();
+      } catch {
+        // Best-effort disposal
+      }
     }
 
     // Detach live store listeners cleanly before removing from loaded map
@@ -1167,5 +1387,23 @@ export class BoardManager {
       return b.updatedAt.localeCompare(a.updatedAt);
     });
     return summaries;
+  }
+
+  /**
+   * Disposes all currently loaded board stores and snapshot caches (used during clean worker shutdown).
+   */
+  public disposeAll(): void {
+    for (const managed of this.loaded.values()) {
+      try {
+        managed.store.dispose();
+      } catch {
+        // Best-effort disposal
+      }
+      try {
+        managed.snapshotCache.dispose();
+      } catch {
+        // Best-effort disposal
+      }
+    }
   }
 }

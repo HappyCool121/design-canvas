@@ -365,20 +365,20 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
       action: "createFocusSession",
       payload: { name: "Alpha", nodeIds: [nodeSessionA.id] },
     });
-    await worker.request("canvas.rpc", {
+    const betaSession = (await worker.request("canvas.rpc", {
       boardId: createdStorage.id,
       action: "createFocusSession",
       payload: { name: "Beta", nodeIds: [nodeSessionB.id] },
-    });
+    })) as { id: string; name: string };
     // Drop an open pin ONLY on Session A's node
-    await worker.request("canvas.rpc", {
+    const alphaPin = (await worker.request("canvas.rpc", {
       boardId: createdStorage.id,
       action: "createThread",
       payload: {
         anchor: { kind: "node-point", nodeId: nodeSessionA.id, nx: 0.5, ny: 0.5 },
         body: "Secret Alpha Feedback",
       },
-    });
+    })) as { id: string };
 
     const sendCallsBefore = host.callsOf("terminal.sendText").length;
     // Targeting Beta (0 open pins) must return accepted: false and send NOTHING
@@ -401,6 +401,16 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
     assert.equal(missingSessionSend.accepted, false);
     assert.equal(host.callsOf("terminal.sendText").length, sendCallsBefore);
 
+    // M6: Single-pin sendToAgent with mismatched focusSessionRef MUST be rejected
+    const mismatchedPinSend = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-1",
+      boardId: createdStorage.id,
+      threadId: alphaPin.id,
+      focusSessionRef: "Beta",
+    })) as { accepted: boolean };
+    assert.equal(mismatchedPinSend.accepted, false);
+    assert.equal(host.callsOf("terminal.sendText").length, sendCallsBefore);
+
     // Targeting Alpha (1 matching pin) succeeds and includes Alpha's pin
     const alphaSend = (await worker.request("orca.sendToAgent", {
       terminalId: "term-1",
@@ -411,7 +421,7 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
     assert.equal(alphaSend.accepted, true);
     assert.equal(host.callsOf("terminal.sendText").length, sendCallsBefore + 1);
 
-    // P2-07: launchOrcaAgent queues exact boardId & focusSessionRef for agent.launch.before and assigns after launch
+    // P2-07 & M6: launchOrcaAgent queues exact boardId & stable focusSessionId for agent.launch.before
     await worker.request("orca.activateBoard", { boardId: summary.activeBoardId });
     const launchRes = (await worker.request("orca.launchAgent", {
       agent: "claude",
@@ -431,7 +441,9 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
     if (launchDecision.kind === "continue") {
       assert.equal(launchDecision.event.env.DESIGN_CANVAS_BOARD, createdStorage.id);
       assert.ok(launchDecision.event.env.DESIGN_CANVAS_URL.includes(`board=${encodeURIComponent(createdStorage.id)}`));
-      assert.ok(launchDecision.event.env.DESIGN_CANVAS_URL.includes("focus=Beta"));
+      assert.ok(launchDecision.event.env.DESIGN_CANVAS_URL.includes(`focus=${encodeURIComponent(betaSession.id)}`));
+      assert.equal(launchDecision.event.env.CANVAS_FOCUS, betaSession.id);
+      assert.ok(launchDecision.event.env.DESIGN_CANVAS_LAUNCH_NONCE);
     }
 
     // P2-09: Bounded upload limit rejection & canvas.upload.cancel
@@ -498,6 +510,157 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
     }
     assert.ok(tinyLen > 4 && overDeclaredErr && /byte limit/i.test(overDeclaredErr));
     await worker.request("canvas.upload.cancel", { uploadId: boundedStart.uploadId });
+
+    // H5: Per-client read-only attach does NOT block writable clientId on the same board and does NOT hydrate/mutate
+    const liveBoard = (await worker.request("canvas.rpc", {
+      boardId: summary.activeBoardId,
+      action: "createBoard",
+      payload: { name: "Multi-Tab Live Board", setActive: false },
+    })) as { id: string };
+    await worker.request("canvas.rpc", {
+      boardId: liveBoard.id,
+      action: "createNote",
+      payload: { title: "Authoritative Live Note", content: "v2", x: 0, y: 0 },
+    });
+    const beforeAttachDoc = (await worker.request("canvas.rpc", {
+      boardId: liveBoard.id,
+      action: "getCanvas",
+    })) as { currentVersion: number; name: string; nodes: Array<{ title: string }> };
+
+    // Read-only attach with a stale/empty doc MUST NOT hydrate/mutate live store
+    const roTabRes = (await worker.request("canvas.attach", {
+      boardId: liveBoard.id,
+      clientId: "ro-tab",
+      readOnly: true,
+      document: { id: liveBoard.id, name: "Stale RO Name", nodes: [], groups: [], threads: [] },
+    })) as { readOnly?: boolean; document: { name: string; currentVersion: number; nodes: Array<{ title: string }> } };
+    assert.equal(roTabRes.readOnly, true);
+    assert.equal(roTabRes.document.name, beforeAttachDoc.name);
+    assert.equal(roTabRes.document.currentVersion, beforeAttachDoc.currentVersion);
+    assert.deepEqual(roTabRes.document.nodes.map((n) => n.title), ["Authoritative Live Note"]);
+
+    // Writable attach for rw-tab MUST NOT clear ro-tab's read-only flag
+    const rwTabRes = (await worker.request("canvas.attach", {
+      boardId: liveBoard.id,
+      clientId: "rw-tab",
+      readOnly: false,
+      document: beforeAttachDoc as unknown as Record<string, unknown>,
+    })) as { readOnly?: boolean };
+    assert.equal(rwTabRes.readOnly, false);
+
+    // ro-tab is still blocked from mutating
+    let roClientErr: string | null = null;
+    try {
+      await worker.request("canvas.rpc", {
+        boardId: liveBoard.id,
+        clientId: "ro-tab",
+        action: "createNote",
+        payload: { title: "Blocked RO Note", content: "", x: 0, y: 0 },
+      });
+    } catch (err) {
+      roClientErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(roClientErr && /read-only/i.test(roClientErr), `Expected read-only error for ro-tab, got: ${roClientErr}`);
+
+    // rw-tab CAN mutate on the exact same board!
+    const rwNote = (await worker.request("canvas.rpc", {
+      boardId: liveBoard.id,
+      clientId: "rw-tab",
+      action: "createNote",
+      payload: { title: "Writable Tab Note", content: "Allowed", x: 50, y: 50 },
+    })) as { id: string; title: string };
+    assert.equal(rwNote.title, "Writable Tab Note");
+
+    // H6: Stale v2 attach via worker RPC onto live v3 board returns v3 without overwriting
+    const liveV3 = (await worker.request("canvas.rpc", {
+      boardId: liveBoard.id,
+      action: "getCanvas",
+    })) as { currentVersion: number; nodes: Array<{ title: string }> };
+    assert.ok(liveV3.currentVersion >= 3);
+    const staleAttachRes = (await worker.request("canvas.attach", {
+      boardId: liveBoard.id,
+      clientId: "stale-tab",
+      baseVersion: 2,
+      document: { ...beforeAttachDoc, name: "Stale Overwrite Attempt" } as unknown as Record<string, unknown>,
+    })) as { document: { name: string; currentVersion: number } };
+    assert.equal(staleAttachRes.document.currentVersion, liveV3.currentVersion);
+    assert.equal(staleAttachRes.document.name, "Multi-Tab Live Board");
+
+    // M7: Undersized totalBytes rejected on canvas.upload.finish
+    const undersizedStart = (await worker.request("canvas.upload.start", {
+      boardId: summary.activeBoardId,
+      filename: "undersized.png",
+      mimeType: "image/png",
+      totalBytes: tinyLen + 100,
+      totalChunks: 1,
+    })) as { uploadId: string };
+    await worker.request("canvas.upload.chunk", {
+      uploadId: undersizedStart.uploadId,
+      index: 0,
+      base64: TINY_PNG_BASE64,
+    });
+    let undersizedFinishErr: string | null = null;
+    try {
+      await worker.request("canvas.upload.finish", { uploadId: undersizedStart.uploadId });
+    } catch (err) {
+      undersizedFinishErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(
+      undersizedFinishErr && /byte count mismatch/i.test(undersizedFinishErr),
+      `Expected byte count mismatch on undersized upload finish, got: ${undersizedFinishErr}`,
+    );
+
+    // M7 & H9: Exact upload succeeds, raw asset read returns stable fileKey, and expired transferId returns expired: true
+    const okStart = (await worker.request("canvas.upload.start", {
+      boardId: summary.activeBoardId,
+      filename: "filekey.png",
+      mimeType: "image/png",
+      totalBytes: tinyLen,
+      totalChunks: 1,
+    })) as { uploadId: string };
+    await worker.request("canvas.upload.chunk", {
+      uploadId: okStart.uploadId,
+      index: 0,
+      base64: TINY_PNG_BASE64,
+    });
+    const okNode = (await worker.request("canvas.upload.finish", {
+      uploadId: okStart.uploadId,
+    })) as { assetUrl: string };
+    const assetReadRes = (await worker.request("canvas.asset.read", {
+      boardId: summary.activeBoardId,
+      kind: "asset",
+      ref: okNode.assetUrl,
+      chunkIndex: 0,
+    })) as { fileKey?: string; base64: string };
+    assert.ok(assetReadRes.fileKey && assetReadRes.fileKey.split(":").length === 4);
+    assert.equal(assetReadRes.base64, TINY_PNG_BASE64);
+
+    const expiredReadRes = (await worker.request("canvas.asset.read", {
+      boardId: summary.activeBoardId,
+      kind: "annotated",
+      ref: "nonexistent-node",
+      transferId: "expired_handle_123",
+      chunkIndex: 1,
+    })) as { expired?: boolean; base64: string };
+    assert.equal(expiredReadRes.expired, true);
+    assert.equal(expiredReadRes.base64, "");
+
+    // M2: canvas.preview.srcdoc returns totalBytes and omittedAssets within 700 KiB cap
+    const previewNode = (await worker.request("canvas.rpc", {
+      boardId: summary.activeBoardId,
+      action: "createWebPreview",
+      payload: {
+        title: "Srcdoc Budget Test",
+        source: { kind: "html", html: `<img src="${okNode.assetUrl}" />` },
+      },
+    })) as { id: string };
+    const srcdocRes = (await worker.request("canvas.preview.srcdoc", {
+      boardId: summary.activeBoardId,
+      nodeId: previewNode.id,
+    })) as { html: string; revision: number; totalBytes?: number; omittedAssets?: number };
+    assert.ok(srcdocRes.html.includes("data:image/png;base64,"));
+    assert.ok(typeof srcdocRes.totalBytes === "number" && srcdocRes.totalBytes <= 700 * 1024);
+    assert.equal(srcdocRes.omittedAssets, 0);
 
     assert.deepEqual(worker.refusals, []);
   } finally {

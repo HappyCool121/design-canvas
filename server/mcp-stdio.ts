@@ -31,6 +31,7 @@ import type { ActorContext } from "./sandbox.js";
 
 export interface StdioCliOptions {
   serverUrl: string;
+  mcpEndpointUrl: string;
   actor: ActorContext;
   boardId?: string;
   offline: boolean;
@@ -67,6 +68,7 @@ export function resolveStdioConfig(
   const rawDesignUrl = env.DESIGN_CANVAS_URL?.trim();
   const rawFallbackUrl = env.CANVAS_SERVER_URL?.trim();
   let serverUrl = "http://127.0.0.1:4310";
+  let mcpEndpointUrl = "http://127.0.0.1:4310/mcp";
   let urlBoard: string | undefined;
   let urlFocus: string | undefined;
   let urlAgent: string | undefined;
@@ -76,13 +78,30 @@ export function resolveStdioConfig(
     try {
       const parsed = new URL(chosenUrl);
       urlBoard = parsed.searchParams.get("board")?.trim() || undefined;
-      urlFocus = parsed.searchParams.get("focus")?.trim() || undefined;
+      const mcpPathMatch = parsed.pathname.match(/\/mcp\/([^/]+)/i);
+      const pathFocus = mcpPathMatch
+        ? (() => {
+            try {
+              return decodeURIComponent(mcpPathMatch[1]).trim() || undefined;
+            } catch {
+              return mcpPathMatch[1].trim() || undefined;
+            }
+          })()
+        : undefined;
+      urlFocus = pathFocus || parsed.searchParams.get("focus")?.trim() || undefined;
       urlAgent = parsed.searchParams.get("agent")?.trim() || undefined;
       // Strip `/mcp` or `/mcp/<session>` suffix when deriving base HTTP server URL
       const strippedPath = parsed.pathname.replace(/\/mcp(?:\/.*)?$/i, "").replace(/\/$/, "");
       serverUrl = `${parsed.origin}${strippedPath}`;
+      // Preserve exact `/mcp` or `/mcp/<session>` path and query parameters when present (M4)
+      if (/\/mcp(?:\/|$)/i.test(parsed.pathname)) {
+        mcpEndpointUrl = parsed.toString();
+      } else {
+        mcpEndpointUrl = `${serverUrl}/mcp`;
+      }
     } catch {
-      serverUrl = chosenUrl.replace(/\/mcp(?:\?.*)?$/i, "").replace(/\/$/, "");
+      serverUrl = chosenUrl.replace(/\/mcp(?:\/.*|\?.*)?$/i, "").replace(/\/$/, "");
+      mcpEndpointUrl = /\/mcp(?:\/|\?|$)/i.test(chosenUrl) ? chosenUrl : `${serverUrl}/mcp`;
     }
   }
 
@@ -92,6 +111,7 @@ export function resolveStdioConfig(
 
   return {
     serverUrl,
+    mcpEndpointUrl,
     actor: {
       role: "agent",
       agentName,
@@ -121,11 +141,18 @@ function proxyError(err: unknown) {
 
 export function createProxiedMcpServer(
   baseActor: ActorContext,
-  options?: { defaultBoardId?: string; serverUrl?: string },
+  options?: { defaultBoardId?: string; serverUrl?: string; mcpEndpointUrl?: string },
 ): McpServer {
   const defaultBoardId = options?.defaultBoardId?.trim() || undefined;
   const isBoardHardBound = Boolean(defaultBoardId);
   const serverUrl = (options?.serverUrl || "http://127.0.0.1:4310").replace(/\/$/, "");
+  const mcpEndpointUrl =
+    options?.mcpEndpointUrl?.trim() ||
+    (baseActor.boundFocusSession
+      ? `${serverUrl}/mcp/${encodeURIComponent(baseActor.boundFocusSession)}`
+      : `${serverUrl}/mcp`);
+  let rpcRequestId = 1;
+  let cachedBoundBoard: { id: string; name: string } | null = null;
 
   const server = new McpServer({
     name: "design-canvas",
@@ -146,27 +173,80 @@ export function createProxiedMcpServer(
       "Optional optimistic concurrency guard: rejects with VERSION_CONFLICT if the board version moved past this number",
     );
 
-  function resolveEffectiveBoardId(requestedBoardId?: string): string | undefined {
-    const trimmed = requestedBoardId?.trim();
-    if (isBoardHardBound) {
-      if (trimmed && trimmed !== defaultBoardId) {
-        throw new Error(
-          `[SANDBOX_ESCAPE_DENIED] This MCP connection is bound to board "${defaultBoardId}" and cannot access board "${trimmed}".`,
-        );
-      }
-      return defaultBoardId;
-    }
-    return trimmed || undefined;
+  function matchBoardSummary(boards: BoardSummary[], ref: string): BoardSummary | undefined {
+    const trimmed = ref.trim();
+    if (!trimmed) return undefined;
+    const lower = trimmed.toLowerCase();
+    return (
+      boards.find((b) => b.id === trimmed) ??
+      boards.find((b) => b.name.trim().toLowerCase() === lower)
+    );
   }
 
-  function buildActorHeaders(
+  async function fetchBoardsIndex(): Promise<{ activeBoardId: string; boards: BoardSummary[] }> {
+    const res = await fetch(`${serverUrl}/api/boards`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-Canvas-Actor": "agent",
+        "X-Canvas-Agent": baseActor.agentName || "Design Agent",
+      },
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Canvas server HTTP ${res.status}: ${text}`);
+    }
+    return (await res.json()) as { activeBoardId: string; boards: BoardSummary[] };
+  }
+
+  async function resolveEffectiveBoardId(requestedBoardId?: string): Promise<string | undefined> {
+    const trimmed = requestedBoardId?.trim();
+    if (!isBoardHardBound || !defaultBoardId) {
+      return trimmed || undefined;
+    }
+
+    if (!trimmed) {
+      if (cachedBoundBoard) return cachedBoundBoard.id;
+      const data = await fetchBoardsIndex();
+      const bound = matchBoardSummary(data.boards, defaultBoardId);
+      if (!bound) {
+        throw new Error(`Bound board "${defaultBoardId}" not found`);
+      }
+      cachedBoundBoard = { id: bound.id, name: bound.name };
+      return bound.id;
+    }
+
+    if (
+      cachedBoundBoard &&
+      (trimmed === cachedBoundBoard.id ||
+        trimmed.toLowerCase() === cachedBoundBoard.name.trim().toLowerCase())
+    ) {
+      return cachedBoundBoard.id;
+    }
+
+    const data = await fetchBoardsIndex();
+    const bound = matchBoardSummary(data.boards, defaultBoardId);
+    if (!bound) {
+      throw new Error(`Bound board "${defaultBoardId}" not found`);
+    }
+    cachedBoundBoard = { id: bound.id, name: bound.name };
+
+    const requested = matchBoardSummary(data.boards, trimmed);
+    if (!requested || requested.id !== bound.id) {
+      throw new Error(
+        `[SANDBOX_ESCAPE_DENIED] This MCP connection is bound to board "${bound.id}" and cannot access board "${trimmed}".`,
+      );
+    }
+    return bound.id;
+  }
+
+  async function buildActorHeaders(
     overrides?: { focusSession?: string; agentName?: string; boardId?: string },
-  ): Record<string, string> {
+  ): Promise<Record<string, string>> {
     const headers: Record<string, string> = {
       "X-Canvas-Actor": "agent",
       "X-Canvas-Agent": overrides?.agentName?.trim() || baseActor.agentName || "Design Agent",
     };
-    const board = resolveEffectiveBoardId(overrides?.boardId);
+    const board = await resolveEffectiveBoardId(overrides?.boardId);
     if (board) {
       headers["X-Canvas-Board"] = board;
     }
@@ -184,7 +264,7 @@ export function createProxiedMcpServer(
     overrides?: { focusSession?: string; agentName?: string; boardId?: string },
     init?: RequestInit,
   ): Promise<T> {
-    const headers = buildActorHeaders(overrides);
+    const headers = await buildActorHeaders(overrides);
     const res = await fetch(`${serverUrl}${apiPath}`, {
       ...init,
       headers: {
@@ -201,26 +281,112 @@ export function createProxiedMcpServer(
     return (await res.json()) as T;
   }
 
+  async function forwardMcpToolCall(
+    toolName: string,
+    args: Record<string, unknown>,
+    overrides?: { focusSession?: string; agentName?: string; boardId?: string },
+  ): Promise<{ isError?: boolean; content: Array<{ type: "text"; text: string }> }> {
+    const resolvedBoardId = await resolveEffectiveBoardId(overrides?.boardId);
+    const headers = await buildActorHeaders({
+      ...overrides,
+      boardId: resolvedBoardId,
+    });
+    const forwardedArgs: Record<string, unknown> = {
+      ...args,
+      ...(resolvedBoardId ? { boardId: resolvedBoardId } : {}),
+    };
+    const res = await fetch(mcpEndpointUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...headers,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: rpcRequestId++,
+        method: "tools/call",
+        params: {
+          name: toolName,
+          arguments: forwardedArgs,
+        },
+      }),
+    });
+    const contentType = res.headers.get("content-type") || "";
+    const raw = await res.text();
+    let parsed: {
+      result?: { isError?: boolean; content?: Array<{ type: "text"; text: string }> };
+      error?: { message?: string };
+    } = {};
+    try {
+      if (contentType.includes("text/event-stream")) {
+        const dataLine = raw
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .pop();
+        parsed = JSON.parse(dataLine || "{}") as typeof parsed;
+      } else if (raw.trim()) {
+        parsed = JSON.parse(raw) as typeof parsed;
+      }
+    } catch {
+      if (!res.ok) {
+        throw new Error(`Canvas MCP HTTP ${res.status}: ${raw}`);
+      }
+      throw new Error(`Invalid JSON-RPC response from ${mcpEndpointUrl}`);
+    }
+    if (!res.ok || parsed.error) {
+      throw new Error(parsed.error?.message || `Canvas MCP HTTP ${res.status}: ${raw}`);
+    }
+    if (parsed.result && Array.isArray(parsed.result.content)) {
+      return {
+        ...(parsed.result.isError ? { isError: true } : {}),
+        content: parsed.result.content,
+      };
+    }
+    throw new Error(`Unexpected MCP response for tool "${toolName}"`);
+  }
+
   server.tool(
     "list_boards",
     "List Design Canvas boards available to this MCP connection.",
     {},
     async () => {
       try {
-        const data = await callApi<{ activeBoardId: string; boards: BoardSummary[] }>("/api/boards");
-        const boards = isBoardHardBound
-          ? data.boards.filter((b) => b.id === defaultBoardId)
-          : data.boards;
+        const data = await fetchBoardsIndex();
+        if (isBoardHardBound && defaultBoardId) {
+          const bound = matchBoardSummary(data.boards, defaultBoardId);
+          if (!bound) {
+            return proxyError(new Error(`Bound board "${defaultBoardId}" not found`));
+          }
+          cachedBoundBoard = { id: bound.id, name: bound.name };
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    activeBoardId: bound.id,
+                    isBoardHardBound: true,
+                    boundBoardId: bound.id,
+                    boards: [bound],
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
         return {
           content: [
             {
               type: "text",
               text: JSON.stringify(
                 {
-                  activeBoardId: isBoardHardBound ? defaultBoardId : data.activeBoardId,
-                  isBoardHardBound,
-                  ...(isBoardHardBound ? { boundBoardId: defaultBoardId } : {}),
-                  boards,
+                  activeBoardId: data.activeBoardId,
+                  isBoardHardBound: false,
+                  boards: data.boards,
                 },
                 null,
                 2,
@@ -296,7 +462,7 @@ export function createProxiedMcpServer(
           }
           const imgRes = await fetch(
             `${serverUrl}/api/nodes/${encodeURIComponent(nodeId)}/annotated?${params.toString()}`,
-            { headers: buildActorHeaders({ boardId, focusSession, agentName }) },
+            { headers: await buildActorHeaders({ boardId, focusSession, agentName }) },
           );
           if (imgRes.ok) {
             const buf = Buffer.from(await imgRes.arrayBuffer());
@@ -683,66 +849,21 @@ export function createProxiedMcpServer(
     },
     async ({ nodeId, target, find, replace, replaceAll, expectedVersion, boardId, focusSession, agentName }) => {
       try {
-        const doc = await callApi<CanvasDocument>("/api/canvas", { boardId, focusSession, agentName });
-        const existing = doc.nodes.find((n) => n.id === nodeId);
-        if (!existing || existing.type !== "web-preview" || existing.source.kind !== "html") {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `Inline HTML web preview node not found: ${nodeId}` }],
-          };
-        }
-
-        // Check expectedVersion BEFORE snippet matching so stale agents receive VERSION_CONFLICT
-        if (expectedVersion !== undefined && doc.currentVersion !== expectedVersion) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `[VERSION_CONFLICT] Version conflict: expected canvas v${expectedVersion}, but current board "${doc.name}" is at v${doc.currentVersion}. Call get_canvas to refresh before retrying.`,
-              },
-            ],
-          };
-        }
-
-        const currentText = target === "css" ? (existing.source.css ?? "") : existing.source.html;
-        if (!currentText.includes(find)) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `Target snippet not found in ${target} of "${existing.title}" (${nodeId}). Call inspect_node to check current source.`,
-              },
-            ],
-          };
-        }
-
-        const nextText = replaceAll
-          ? currentText.split(find).join(replace)
-          : currentText.replace(find, () => replace);
-        const nextSource =
-          target === "css"
-            ? { kind: "html" as const, html: existing.source.html, css: nextText }
-            : {
-                kind: "html" as const,
-                html: nextText,
-                ...(existing.source.css !== undefined ? { css: existing.source.css } : {}),
-              };
-
-        const updated = await callApi<CanvasNode>(
-          `/api/nodes/${encodeURIComponent(nodeId)}`,
-          { boardId, focusSession, agentName },
+        // M4: Forward atomically to the live HTTP MCP endpoint (preserving /mcp/<session> & query scope)
+        return await forwardMcpToolCall(
+          "patch_web_preview",
           {
-            method: "PATCH",
-            body: JSON.stringify({
-              source: nextSource,
-              bumpRevision: true,
-              ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-            }),
+            nodeId,
+            target,
+            find,
+            replace,
+            replaceAll,
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+            ...(focusSession ? { focusSession } : {}),
+            ...(agentName ? { agentName } : {}),
           },
+          { boardId, focusSession, agentName },
         );
-        return { content: [{ type: "text", text: JSON.stringify(updated, null, 2) }] };
       } catch (err) {
         return proxyError(err);
       }
@@ -895,7 +1016,7 @@ export function createProxiedMcpServer(
             if (node.type !== "image" && node.type !== "video" && node.type !== "web-preview") continue;
             const imgRes = await fetch(
               `${serverUrl}/api/nodes/${encodeURIComponent(node.id)}/annotated?pins=${includePins ? "true" : "false"}`,
-              { headers: buildActorHeaders({ boardId, focusSession, agentName }) },
+              { headers: await buildActorHeaders({ boardId, focusSession, agentName }) },
             );
             if (imgRes.ok) {
               const buf = Buffer.from(await imgRes.arrayBuffer());
@@ -1155,7 +1276,7 @@ export function createProxiedMcpServer(
             if (member.type !== "image" && member.type !== "video" && member.type !== "web-preview") continue;
             const imgRes = await fetch(
               `${serverUrl}/api/nodes/${encodeURIComponent(member.id)}/annotated?pins=${includePins ? "true" : "false"}`,
-              { headers: buildActorHeaders({ boardId, focusSession, agentName }) },
+              { headers: await buildActorHeaders({ boardId, focusSession, agentName }) },
             );
             if (imgRes.ok) {
               const buf = Buffer.from(await imgRes.arrayBuffer());
@@ -1326,12 +1447,12 @@ export function createProxiedMcpServer(
 }
 
 async function main() {
-  const { serverUrl, actor, boardId, offline } = resolveStdioConfig();
+  const { serverUrl, mcpEndpointUrl, actor, boardId, offline } = resolveStdioConfig();
   const useHttpProxy = await isHttpServerUp(serverUrl);
 
   let server: McpServer;
   if (useHttpProxy) {
-    server = createProxiedMcpServer(actor, { defaultBoardId: boardId, serverUrl });
+    server = createProxiedMcpServer(actor, { defaultBoardId: boardId, serverUrl, mcpEndpointUrl });
   } else {
     if (!offline) {
       throw new Error(
