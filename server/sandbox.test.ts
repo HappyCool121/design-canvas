@@ -11,9 +11,12 @@ import { createCanvasApp, isAllowedBrowserOrigin, isLoopbackOrigin } from "./app
 import {
   HUMAN_ACTOR,
   SandboxError,
+  actorFromCapabilityClaims,
   createCapabilitySecret,
   issueCapabilityToken,
+  issueOrcaSessionCookie,
   verifyCapabilityToken,
+  verifyOrcaSessionCookie,
   type ActorContext,
 } from "./sandbox.js";
 import type { ServerWsMessage } from "../shared/types.js";
@@ -725,7 +728,7 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       expect(unauthHtml).not.toContain("orca-bridge-token");
       expect(unauthHtml).not.toContain(bridgeToken);
 
-      // P1-01: GET /?bootstrap=<ticket> sets HttpOnly SameSite=Strict cookie and injects bridge token; ticket is single-use
+      // P1-01: GET /?bootstrap=<ticket> sets HttpOnly SameSite=Strict signed session cookie (NOT raw bridgeToken!) and injects bridge token; ticket is single-use
       const ticket = appInstance.issueBootstrapTicket();
       const bootRes = await fetch(`${baseUrl}/?bootstrap=${encodeURIComponent(ticket)}`);
       expect(bootRes.status).toBe(200);
@@ -733,8 +736,31 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       expect(setCookie).toContain("dc_orca_session=");
       expect(setCookie).toContain("HttpOnly");
       expect(setCookie).toContain("SameSite=Strict");
+      const rawCookieVal = decodeURIComponent(setCookie.split(";")[0].split("=").slice(1).join("="));
+      expect(rawCookieVal).not.toBe(bridgeToken);
+      expect(setCookie).not.toContain(bridgeToken);
       const bootHtml = await bootRes.text();
       expect(bootHtml).toContain(`name="orca-bridge-token" content="${bridgeToken}"`);
+
+      // Raw bridgeToken sent as dc_orca_session cookie MUST be rejected (cookie requires signed port-bound session cap)
+      const rawBridgeCookieRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { Cookie: `dc_orca_session=${encodeURIComponent(bridgeToken)}` },
+      });
+      expect(rawBridgeCookieRes.status).toBe(401);
+
+      // Session cookie token presented as ?cap= or X-Canvas-Capability MUST be rejected
+      const capSessionCookieRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { "X-Canvas-Capability": rawCookieVal },
+      });
+      expect(capSessionCookieRes.status).toBe(401);
+
+      // GET /api/health omits dataDir and boardId
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const healthBody = (await healthRes.json()) as Record<string, unknown>;
+      expect(healthBody).toEqual({ ok: true, status: "healthy" });
+      expect(healthBody.dataDir).toBeUndefined();
+      expect(healthBody.boardId).toBeUndefined();
 
       // Replaying consumed bootstrap ticket without cookie MUST NOT inject bridge token
       const replayRes = await fetch(`${baseUrl}/?bootstrap=${encodeURIComponent(ticket)}`);
@@ -1010,6 +1036,256 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       // H8 / M11: appInstance.close() fences accessed stores and snapshot caches
       expect(boardA.store.isDisposed()).toBe(true);
       expect(boardA.snapshotCache.isDisposed()).toBe(true);
+    }
+  }, 20_000);
+
+  it("Round 4: signed preview subresources, strict rev checks, private snapshot cache, distinct principals, backing-file REST/MCP guard, and 503 shutdown admission", async () => {
+    // 1. P3-01: Two same-named capability tokens minted in the same second get distinct principalIds
+    const capSecret = createCapabilitySecret();
+    const fixedIat = Math.floor(Date.now() / 1000);
+    const tok1 = issueCapabilityToken(capSecret, {
+      role: "agent",
+      boardId: "b1",
+      agentName: "claude",
+      iat: fixedIat,
+    });
+    const tok2 = issueCapabilityToken(capSecret, {
+      role: "agent",
+      boardId: "b1",
+      agentName: "claude",
+      iat: fixedIat,
+    });
+    const claims1 = verifyCapabilityToken(capSecret, tok1)!;
+    const claims2 = verifyCapabilityToken(capSecret, tok2)!;
+    expect(claims1.jti).toBeTruthy();
+    expect(claims2.jti).toBeTruthy();
+    expect(claims1.jti).not.toBe(claims2.jti);
+    const actor1 = actorFromCapabilityClaims(claims1);
+    const actor2 = actorFromCapabilityClaims(claims2);
+    expect(actor1.principalId).not.toBe(actor2.principalId);
+
+    // Explicit principalId is preserved verbatim
+    const explicitTok = issueCapabilityToken(capSecret, {
+      role: "agent",
+      boardId: "b1",
+      agentName: "claude",
+      principalId: "launch:term-abc",
+      iat: fixedIat,
+    });
+    expect(actorFromCapabilityClaims(verifyCapabilityToken(capSecret, explicitTok)!).principalId).toBe(
+      "launch:term-abc",
+    );
+
+    // Session cookie binds strictly to port
+    const portCookie = issueOrcaSessionCookie(capSecret, 4310);
+    expect(verifyOrcaSessionCookie(capSecret, portCookie, 4310)).not.toBeNull();
+    expect(verifyOrcaSessionCookie(capSecret, portCookie, 4311)).toBeNull();
+
+    // 2. Live HTTP server tests for preview asset rewriting, rev mismatch 409, backing-file guard, and shutdown 503
+    const managerDir = makeTempDir();
+    const workspaceDir = makeTempDir();
+    const backingFile = path.join(workspaceDir, "r4-board.canvas.json");
+    const boardManager = new BoardManager({ rootDir: managerDir });
+    const board = boardManager.createBoard({ name: "R4 Board", filePath: backingFile, setActive: true });
+
+    const tinyPng = await sharp({
+      create: { width: 12, height: 12, channels: 4, background: { r: 220, g: 50, b: 80, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const embeddedImg = await board.store.addImageNodeFromBuffer({ buffer: tinyPng, filename: "hero-embed.png" });
+    const secretImg = await board.store.addImageNodeFromBuffer({ buffer: tinyPng, filename: "secret-unreferenced.png" });
+    const previewNode = board.store.addWebPreviewNode({
+      title: "Hero With Asset",
+      source: {
+        kind: "html",
+        html: `<div class="hero"><img id="hero" src="${embeddedImg.assetUrl}" /></div>`,
+        css: `.hero { background-image: url(${embeddedImg.assetUrl}); }`,
+      },
+    });
+
+    const appInstance = createCanvasApp({
+      boardManager,
+      serveStaticDist: false,
+      orcaBridge: {
+        getContext: async () => ({
+          inOrca: true,
+          workspace: null,
+          activeBoardId: board.id,
+          boards: boardManager.listBoards(),
+          agents: [],
+          themeScheme: "light",
+          themeMode: "orca",
+          defaultOpenMode: "embedded-browser",
+          defaultAgent: "claude",
+          serverPort: 0,
+          mcpUrl: "",
+          browserUseAvailable: false,
+        }),
+        getTheme: () => ({ colorScheme: "light", themeMode: "orca" }),
+        launchAgent: async () => ({ terminalId: "t1" }),
+        sendToAgent: async () => ({ accepted: true }),
+        focusTerminal: async () => ({ focused: true }),
+        openBoardInEditor: async () => ({ opened: false }),
+        openBoardInBrowser: async () => ({ opened: false, url: "" }),
+      },
+    });
+
+    await new Promise<void>((resolve) => appInstance.httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = appInstance.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const bridgeToken = appInstance.bridgeToken!;
+    const humanHeaders = { "X-Orca-Bridge-Token": bridgeToken };
+
+    try {
+      // Cross-port session cookie signed with same capabilitySecret but wrong port is rejected
+      const wrongPortCookie = issueOrcaSessionCookie(appInstance.capabilitySecret, port + 1);
+      const wrongPortRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { Cookie: `dc_orca_session=${encodeURIComponent(wrongPortCookie)}` },
+      });
+      expect(wrongPortRes.status).toBe(401);
+
+      // Signed preview request with matching rev returns 200 and rewrites embedded /assets/* with short-lived asset cap
+      const previewCap = appInstance.issueScopedCapability({
+        role: "agent",
+        boardId: board.id,
+        nodeId: previewNode.id,
+        agentName: "snapshot-baker",
+        exp: Math.floor(Date.now() / 1000) + 60,
+      });
+
+      const previewRes = await fetch(
+        `${baseUrl}/previews/${previewNode.id}?rev=${previewNode.revision}&board=${encodeURIComponent(board.id)}&cap=${encodeURIComponent(previewCap)}`,
+      );
+      expect(previewRes.status).toBe(200);
+      const previewHtml = await previewRes.text();
+      const imgMatch = previewHtml.match(/src="(\/assets\/[^"]+)"/);
+      expect(imgMatch).not.toBeNull();
+      const rewrittenImgUrl = imgMatch![1];
+      expect(rewrittenImgUrl).toContain(`board=${encodeURIComponent(board.id)}`);
+      expect(rewrittenImgUrl).toContain("cap=");
+
+      // Fetching the rewritten embedded asset URL succeeds with 200 OK (no cookie or bridge token needed!)
+      const embeddedAssetRes = await fetch(`${baseUrl}${rewrittenImgUrl}`);
+      expect(embeddedAssetRes.status).toBe(200);
+      const downloadedBytes = Buffer.from(await embeddedAssetRes.arrayBuffer());
+      expect(downloadedBytes.equals(tinyPng)).toBe(true);
+
+      // The minted assetCap CANNOT read an unreferenced asset on the same board (403)
+      const rewrittenParams = new URL(rewrittenImgUrl, baseUrl).searchParams;
+      const mintedAssetCap = rewrittenParams.get("cap")!;
+      expect(mintedAssetCap).toBeTruthy();
+      const unreferencedRes = await fetch(
+        `${baseUrl}${secretImg.assetUrl}?board=${encodeURIComponent(board.id)}&cap=${encodeURIComponent(mintedAssetCap)}`,
+      );
+      expect(unreferencedRes.status).toBe(403);
+
+      // Mismatched ?rev= on /previews/:id returns 409
+      const mismatchPreviewRes = await fetch(
+        `${baseUrl}/previews/${previewNode.id}?rev=${previewNode.revision + 5}&board=${encodeURIComponent(board.id)}&cap=${encodeURIComponent(previewCap)}`,
+      );
+      expect(mismatchPreviewRes.status).toBe(409);
+      expect(await mismatchPreviewRes.text()).toContain("Preview revision mismatch");
+
+      // Snapshot endpoint uses Cache-Control: private, max-age=31536000, immutable on matching rev, and no-store on mismatch
+      const origGetOrBake = board.snapshotCache.getOrBakeSnapshot.bind(board.snapshotCache);
+      board.snapshotCache.getOrBakeSnapshot = async () => ({
+        buffer: tinyPng,
+        width: 12,
+        height: 12,
+        fromCache: true,
+        capturedAt: new Date().toISOString(),
+      });
+      try {
+        const matchSnapRes = await fetch(
+          `${baseUrl}/api/nodes/${previewNode.id}/snapshot?rev=${previewNode.revision}&board=${encodeURIComponent(board.id)}`,
+          { headers: humanHeaders },
+        );
+        expect(matchSnapRes.status).toBe(200);
+        expect(matchSnapRes.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+        expect(matchSnapRes.headers.get("x-canvas-node-revision")).toBe(String(previewNode.revision));
+
+        const mismatchNoStrictRes = await fetch(
+          `${baseUrl}/api/nodes/${previewNode.id}/snapshot?rev=999&board=${encodeURIComponent(board.id)}`,
+          { headers: humanHeaders },
+        );
+        expect(mismatchNoStrictRes.status).toBe(200);
+        expect(mismatchNoStrictRes.headers.get("cache-control")).toBe("no-store");
+        expect(mismatchNoStrictRes.headers.get("x-canvas-node-revision")).toBe(String(previewNode.revision));
+      } finally {
+        board.snapshotCache.getOrBakeSnapshot = origGetOrBake;
+      }
+
+      // 3. P1-03: Unified backing-file save guard blocks REST (409) & MCP (isError) before mutating live store
+      const diskDoc = JSON.parse(fs.readFileSync(backingFile, "utf-8")) as { name: string };
+      diskDoc.name = "Externally Edited On Disk";
+      fs.writeFileSync(backingFile, JSON.stringify(diskDoc, null, 2) + "\n", "utf-8");
+
+      const verBeforeBlocked = board.store.getCanvas().currentVersion;
+      const blockedRestRes = await fetch(`${baseUrl}/api/canvas?board=${encodeURIComponent(board.id)}`, {
+        method: "PATCH",
+        headers: { ...humanHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Overwrite Attempt" }),
+      });
+      expect(blockedRestRes.status).toBe(409);
+      expect(board.store.getCanvas().currentVersion).toBe(verBeforeBlocked);
+      expect(JSON.parse(fs.readFileSync(backingFile, "utf-8")).name).toBe("Externally Edited On Disk");
+
+      const blockedMcpRes = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 77,
+          method: "tools/call",
+          params: {
+            name: "add_note",
+            arguments: { title: "Blocked Note", content: "should not commit" },
+          },
+        }),
+      });
+      expect(blockedMcpRes.status).toBe(200);
+      const mcpText = await blockedMcpRes.text();
+      expect(mcpText).toContain("Backing file changed externally");
+      expect(board.store.getCanvas().currentVersion).toBe(verBeforeBlocked);
+
+      // 4. P2-10: app.close() immediately rejects new requests with 503 and drains cleanly
+      let releaseDrain!: () => void;
+      const drainHold = new Promise<void>((resolve) => {
+        releaseDrain = resolve;
+      });
+      const origDrainAllCaches = boardManager.drainAllCaches.bind(boardManager);
+      boardManager.drainAllCaches = async (timeoutMs?: number) => {
+        await drainHold;
+        return origDrainAllCaches(timeoutMs);
+      };
+
+      const closePromise = appInstance.close();
+      const [api503, mcp503, preview503, asset503] = await Promise.all([
+        fetch(`${baseUrl}/api/health`),
+        fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        fetch(`${baseUrl}/previews/${previewNode.id}`),
+        fetch(`${baseUrl}${embeddedImg.assetUrl}`),
+      ]);
+      expect(api503.status).toBe(503);
+      expect(mcp503.status).toBe(503);
+      expect(preview503.status).toBe(503);
+      expect(asset503.status).toBe(503);
+
+      releaseDrain();
+      await closePromise;
+      expect(board.store.isDisposed()).toBe(true);
+      expect(board.snapshotCache.isDisposed()).toBe(true);
+      expect(appInstance.httpServer.listening).toBe(false);
+    } finally {
+      await appInstance.close();
     }
   }, 20_000);
 });

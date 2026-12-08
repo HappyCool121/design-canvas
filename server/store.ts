@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { nanoid } from "nanoid";
@@ -58,6 +59,7 @@ import {
 import {
   ALLOWED_VIDEO_EXTENSIONS,
   VIDEO_EXT_TO_MIME,
+  extractVideoFrameBuffer,
   extractVideoPoster,
   formatVideoTimestamp,
   hasValidVideoSignature,
@@ -784,6 +786,68 @@ export class CanvasStore {
     return this.resolveContainedAssetPath(fileName);
   }
 
+  /**
+   * P1-06: Opens the video via a verified contained descriptor, stages bytes into a private
+   * temporary file from that verified FD (never reopening the asset path), runs ffmpeg on the
+   * staged copy, and deletes the temporary directory in `finally`.
+   */
+  public async extractContainedVideoFrame(node: VideoNode, timestampSec = 0): Promise<Buffer | null> {
+    const safeName = path.basename(node.assetUrl.split("?")[0]);
+    const opened = this.openContainedAssetFd(safeName);
+    let tmpDir: string | null = null;
+    let fdClosed = false;
+    const closeOpened = () => {
+      if (fdClosed) return;
+      fdClosed = true;
+      try {
+        fs.closeSync(opened.fd);
+      } catch {
+        // Ignore close error
+      }
+    };
+    try {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-video-stage-"));
+      try {
+        fs.chmodSync(tmpDir, 0o700);
+      } catch {
+        // Best-effort on non-POSIX filesystems
+      }
+      const rawExt = path.extname(safeName).toLowerCase();
+      const safeExt = ALLOWED_VIDEO_EXTENSIONS.has(rawExt) ? rawExt : ".mp4";
+      const stagedPath = path.join(tmpDir, `input${safeExt}`);
+      const outFd = fs.openSync(stagedPath, "wx", 0o600);
+      try {
+        const chunkSize = 256 * 1024;
+        const buf = Buffer.allocUnsafe(chunkSize);
+        let position = 0;
+        while (true) {
+          const bytesRead = fs.readSync(opened.fd, buf, 0, chunkSize, position);
+          if (bytesRead <= 0) break;
+          let written = 0;
+          while (written < bytesRead) {
+            const n = fs.writeSync(outFd, buf, written, bytesRead - written);
+            if (n <= 0) break;
+            written += n;
+          }
+          position += bytesRead;
+        }
+      } finally {
+        fs.closeSync(outFd);
+      }
+      closeOpened();
+      return await extractVideoFrameBuffer(stagedPath, timestampSec);
+    } finally {
+      closeOpened();
+      if (tmpDir) {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort temp cleanup
+        }
+      }
+    }
+  }
+
   public resolveContainedImportPath(filePath: string, kindLabel = "Import"): { realPath: string; stat: fs.Stats } {
     const rawResolved = path.resolve(filePath);
     if (!fs.existsSync(rawResolved)) {
@@ -964,10 +1028,15 @@ export class CanvasStore {
       isCancelled?: () => boolean;
     },
     actor?: ActorContext,
+    options?: { isCancelled?: () => boolean },
   ): Promise<ImageNode> {
-    if (params.isCancelled?.()) {
-      throw createHttpError("Upload cancelled", 499);
-    }
+    const isCancelled = params.isCancelled ?? options?.isCancelled;
+    const checkCancelled = () => {
+      if (isCancelled?.()) {
+        throw createHttpError("Upload cancelled", 499);
+      }
+    };
+    checkCancelled();
     if (this.disposed) {
       throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
     }
@@ -1000,6 +1069,7 @@ export class CanvasStore {
       );
     }
 
+    checkCancelled();
     if (this.disposed) {
       throw createHttpError(`Canvas store "${this.boardId}" was disposed before image import could commit.`, 409);
     }
@@ -1015,47 +1085,60 @@ export class CanvasStore {
     const storedFileName = `${assetId}${ext}`;
     const fullPath = path.join(this.assetsDir, storedFileName);
 
+    checkCancelled();
     fs.writeFileSync(fullPath, params.buffer);
+    try {
+      checkCancelled();
+      const naturalWidth = verified.width;
+      const naturalHeight = verified.height;
 
-    const naturalWidth = verified.width;
-    const naturalHeight = verified.height;
+      const fitted = fitInitialCanvasSize(naturalWidth, naturalHeight);
+      const width = params.width ?? fitted.width;
+      const height = params.height ?? fitted.height;
+      const suggested = this.suggestPlacement(width);
+      const now = new Date().toISOString();
+      const baseName = path.basename(params.filename, path.extname(params.filename)) || "Image";
+      const createdBy = params.createdBy ?? effectiveActor.role;
 
-    const fitted = fitInitialCanvasSize(naturalWidth, naturalHeight);
-    const width = params.width ?? fitted.width;
-    const height = params.height ?? fitted.height;
-    const suggested = this.suggestPlacement(width);
-    const now = new Date().toISOString();
-    const baseName = path.basename(params.filename, path.extname(params.filename)) || "Image";
-    const createdBy = params.createdBy ?? effectiveActor.role;
+      checkCancelled();
+      const beforeDoc = structuredClone(this.doc);
+      const node: ImageNode = {
+        id: nanoid(10),
+        type: "image",
+        title: params.title?.trim() || baseName,
+        description: params.description ?? "",
+        x: params.x ?? suggested.x,
+        y: params.y ?? suggested.y,
+        width,
+        height,
+        zIndex: this.nextZIndex(),
+        ...(liveGroupId ? { groupId: liveGroupId } : {}),
+        createdBy,
+        createdByName: params.createdByName || effectiveActor.agentName || defaultAuthorName(createdBy),
+        createdAt: now,
+        updatedAt: now,
+        assetId,
+        assetUrl: `/assets/${storedFileName}`,
+        filename: params.filename,
+        mimeType,
+        naturalWidth,
+        naturalHeight,
+      };
 
-    const beforeDoc = structuredClone(this.doc);
-    const node: ImageNode = {
-      id: nanoid(10),
-      type: "image",
-      title: params.title?.trim() || baseName,
-      description: params.description ?? "",
-      x: params.x ?? suggested.x,
-      y: params.y ?? suggested.y,
-      width,
-      height,
-      zIndex: this.nextZIndex(),
-      ...(liveGroupId ? { groupId: liveGroupId } : {}),
-      createdBy,
-      createdByName: params.createdByName || effectiveActor.agentName || defaultAuthorName(createdBy),
-      createdAt: now,
-      updatedAt: now,
-      assetId,
-      assetUrl: `/assets/${storedFileName}`,
-      filename: params.filename,
-      mimeType,
-      naturalWidth,
-      naturalHeight,
-    };
-
-    this.doc.nodes.push(node);
-    this.autoJoinFocusSession(liveAutoAddToSessionId ?? autoAddToSessionId, { nodeId: node.id });
-    this.commit(beforeDoc, { action: "node:created", actor: effectiveActor });
-    return structuredClone(node);
+      this.doc.nodes.push(node);
+      this.autoJoinFocusSession(liveAutoAddToSessionId ?? autoAddToSessionId, { nodeId: node.id });
+      this.commit(beforeDoc, { action: "node:created", actor: effectiveActor });
+      return structuredClone(node);
+    } catch (err) {
+      if (fs.existsSync(fullPath)) {
+        try {
+          fs.unlinkSync(fullPath);
+        } catch {
+          // Best-effort cleanup of written asset on cancellation or commit failure
+        }
+      }
+      throw err;
+    }
   }
 
   public async addImageNodeFromPath(
@@ -1073,8 +1156,10 @@ export class CanvasStore {
       isCancelled?: () => boolean;
     },
     actor?: ActorContext,
+    options?: { isCancelled?: () => boolean },
   ): Promise<ImageNode> {
-    if (params.isCancelled?.()) {
+    const isCancelled = params.isCancelled ?? options?.isCancelled;
+    if (isCancelled?.()) {
       throw createHttpError("Upload cancelled", 499);
     }
     const { realPath, stat } = this.resolveValidatedImportFile(params.filePath, "Image");
@@ -1090,7 +1175,27 @@ export class CanvasStore {
         400,
       );
     }
-    const buffer = fs.readFileSync(realPath);
+    const fd = fs.openSync(realPath, "r");
+    let buffer: Buffer;
+    try {
+      const fdStat = fs.fstatSync(fd);
+      if (!fdStat.isFile() || fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
+        throw createHttpError(`Image file changed concurrently during import: ${filename}`, 409);
+      }
+      if (fdStat.size > 50 * 1024 * 1024) {
+        throw createHttpError(`Image file exceeds maximum allowed size of 50 MiB`, 400);
+      }
+      const raw = Buffer.allocUnsafe(fdStat.size);
+      let offset = 0;
+      while (offset < fdStat.size) {
+        const bytesRead = fs.readSync(fd, raw, offset, fdStat.size - offset, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      buffer = offset === fdStat.size ? raw : raw.subarray(0, offset);
+    } finally {
+      fs.closeSync(fd);
+    }
     if (!isValidImageBuffer(buffer)) {
       throw createHttpError(`File "${filename}" does not contain a valid image header`, 400);
     }
@@ -1108,8 +1213,10 @@ export class CanvasStore {
         groupId: params.groupId,
         createdBy: params.createdBy ?? "agent",
         createdByName: params.createdByName,
+        isCancelled,
       },
       actor,
+      options,
     );
   }
 
@@ -2692,6 +2799,70 @@ export class CanvasStore {
     return version!;
   }
 
+  private filterRevertResultForActor(
+    raw: {
+      version: CanvasVersionSummary;
+      affectedWebPreviewIds: string[];
+      skippedConflicts: RevertSkippedConflict[];
+      conflicts: RevertSkippedConflict[];
+    },
+    actor?: ActorContext,
+  ): {
+    document: CanvasDocument;
+    version: CanvasVersionSummary;
+    affectedWebPreviewIds: string[];
+    skippedConflicts: RevertSkippedConflict[];
+    conflicts: RevertSkippedConflict[];
+  } {
+    const document = this.getScopedCanvas(actor);
+    if (!actor || actor.role === "human") {
+      return {
+        document,
+        version: structuredClone(raw.version),
+        affectedWebPreviewIds: [...raw.affectedWebPreviewIds],
+        skippedConflicts: structuredClone(raw.skippedConflicts),
+        conflicts: structuredClone(raw.conflicts),
+      };
+    }
+
+    const session = resolveEffectiveFocusSession(this.doc, actor);
+    if (!session || session.restrictionMode !== "isolated") {
+      return {
+        document,
+        version: structuredClone(raw.version),
+        affectedWebPreviewIds: [...raw.affectedWebPreviewIds],
+        skippedConflicts: structuredClone(raw.skippedConflicts),
+        conflicts: structuredClone(raw.conflicts),
+      };
+    }
+
+    const scope = getSessionScope(this.doc, session);
+    const isEntityVisible = (kind: string, id: string): boolean => {
+      if (kind === "node") return scope.nodeIds.has(id);
+      if (kind === "group") return scope.groupIds.has(id);
+      if (kind === "thread") return scope.threadIds.has(id);
+      if (kind === "focus") return id === session.id;
+      return false;
+    };
+
+    const filteredConflicts = structuredClone(raw.skippedConflicts).filter((c) =>
+      isEntityVisible(c.entityKind, c.entityId),
+    );
+    const filteredAffectedPreviewIds = raw.affectedWebPreviewIds.filter((id) => scope.nodeIds.has(id));
+    const filteredVersion = structuredClone(raw.version);
+    filteredVersion.affectedEntities = filteredVersion.affectedEntities.filter((ref) =>
+      isEntityVisible(ref.kind, ref.id),
+    );
+
+    return {
+      document,
+      version: filteredVersion,
+      affectedWebPreviewIds: filteredAffectedPreviewIds,
+      skippedConflicts: filteredConflicts,
+      conflicts: structuredClone(filteredConflicts),
+    };
+  }
+
   public revertVersion(
     targetVersion: number,
     input: RevertVersionInput,
@@ -2737,13 +2908,15 @@ export class CanvasStore {
                 return true;
               });
         assertCanRevert(this.doc, actor, cached.mode, replayTargets);
-        return {
-          document: this.getScopedCanvas(actor),
-          version: structuredClone(cached.version),
-          affectedWebPreviewIds: [...cached.affectedWebPreviewIds],
-          skippedConflicts: structuredClone(cached.skippedConflicts),
-          conflicts: structuredClone(cached.conflicts),
-        };
+        return this.filterRevertResultForActor(
+          {
+            version: cached.version,
+            affectedWebPreviewIds: cached.affectedWebPreviewIds,
+            skippedConflicts: cached.skippedConflicts,
+            conflicts: cached.conflicts,
+          },
+          actor,
+        );
       }
     }
 
@@ -2756,8 +2929,125 @@ export class CanvasStore {
 
     const resolvedActorSession =
       actor && actor.role === "agent" ? resolveEffectiveFocusSession(this.doc, actor) : null;
+    const isTargetFocusMutation = targetDetail.action.startsWith("focus:");
 
-    // Build dry-run document first so SandboxGuard inspects the exact entities affected
+    // P1-04: Pre-authorize requested revert targets BEFORE constructing skipped conflicts
+    // so an isolated/scoped actor can never probe or receive conflict metadata for out-of-scope entities
+    // even when every change in the target version would be skipped.
+    const requestedTargets: RevertTargetCheck[] = [];
+    if (mode === "full") {
+      assertCanRevert(this.doc, actor, "full", []);
+    } else if (restoreMode === "restore-snapshot" && input.entityKind && input.entityId) {
+      const snap = targetDetail.snapshot;
+      let operation: "created" | "updated" | "deleted" = "updated";
+      let restoredGroupId: string | null = null;
+      let threadNodeId: string | null = null;
+      if (input.entityKind === "node") {
+        const snapNode = snap?.nodes.find((n) => n.id === input.entityId) ?? null;
+        const curNode = this.doc.nodes.find((n) => n.id === input.entityId) ?? null;
+        if (snapNode && !curNode) operation = "deleted";
+        else if (!snapNode && curNode) operation = "created";
+        restoredGroupId = (snapNode ?? curNode)?.groupId ?? null;
+      } else if (input.entityKind === "group") {
+        const snapGroup = snap?.groups.find((g) => g.id === input.entityId) ?? null;
+        const curGroup = this.doc.groups.find((g) => g.id === input.entityId) ?? null;
+        if (snapGroup && !curGroup) operation = "deleted";
+        else if (!snapGroup && curGroup) operation = "created";
+      } else if (input.entityKind === "thread") {
+        const snapThread = snap?.threads.find((t) => t.id === input.entityId) ?? null;
+        const curThread = this.doc.threads.find((t) => t.id === input.entityId) ?? null;
+        if (snapThread && !curThread) operation = "deleted";
+        else if (!snapThread && curThread) operation = "created";
+        const refThread = snapThread ?? curThread;
+        if (refThread?.anchor.kind === "node-point") {
+          threadNodeId = refThread.anchor.nodeId;
+        }
+      }
+      requestedTargets.push({
+        entityKind: input.entityKind,
+        entityId: input.entityId,
+        operation,
+        sourceVersionFocusSessionId: targetDetail.actor.focusSessionId ?? null,
+        restoredGroupId,
+        threadNodeId,
+      });
+      assertCanRevert(this.doc, actor, mode, requestedTargets);
+    } else {
+      let selectedChanges = targetDetail.changes.filter((c) => {
+        if (input.entityKind && c.entityKind !== input.entityKind) return false;
+        if (input.entityId && c.entityId !== input.entityId) return false;
+        return true;
+      });
+      if (input.entityKind === "node" && input.entityId) {
+        const isNodeDelete = selectedChanges.some(
+          (c) => c.entityKind === "node" && c.entityId === input.entityId && c.operation === "deleted",
+        );
+        if (isNodeDelete) {
+          const cascaded = targetDetail.changes.filter((c) => {
+            if (c.entityKind !== "thread" || c.operation !== "deleted" || !c.before) return false;
+            const bt = c.before as CommentThread;
+            return bt.anchor.kind === "node-point" && bt.anchor.nodeId === input.entityId;
+          });
+          selectedChanges = [...selectedChanges, ...cascaded];
+        }
+      }
+      if (!input.entityKind && !input.entityId) {
+        const hasNonFocus = selectedChanges.some((c) => c.entityKind !== "focus");
+        if (
+          hasNonFocus &&
+          targetDetail.action !== "focus:updated" &&
+          targetDetail.action !== "focus:created" &&
+          targetDetail.action !== "focus:deleted"
+        ) {
+          selectedChanges = selectedChanges.filter((c) => c.entityKind !== "focus");
+        }
+      }
+      for (const c of selectedChanges) {
+        if (
+          !isTargetFocusMutation &&
+          c.entityKind === "focus" &&
+          resolvedActorSession &&
+          c.entityId === resolvedActorSession.id
+        ) {
+          continue;
+        }
+        let restoredGroupId: string | null = null;
+        let threadNodeId: string | null = null;
+        if (c.entityKind === "node") {
+          const refNode = (c.before ?? c.after) as CanvasNode | null;
+          restoredGroupId = refNode?.groupId ?? null;
+        } else if (c.entityKind === "thread") {
+          const refThread = (c.before ?? c.after) as CommentThread | null;
+          if (refThread?.anchor.kind === "node-point") {
+            threadNodeId = refThread.anchor.nodeId;
+          }
+        }
+        requestedTargets.push({
+          entityKind: c.entityKind,
+          entityId: c.entityId,
+          operation: c.operation,
+          sourceVersionFocusSessionId: targetDetail.actor.focusSessionId ?? null,
+          restoredGroupId,
+          threadNodeId,
+        });
+      }
+      if (requestedTargets.length === 0 && input.entityKind && input.entityId) {
+        requestedTargets.push({
+          entityKind: input.entityKind,
+          entityId: input.entityId,
+          operation: "updated",
+          sourceVersionFocusSessionId: targetDetail.actor.focusSessionId ?? null,
+        });
+      }
+      assertCanRevert(this.doc, actor, mode, requestedTargets);
+    }
+
+    const canSeeSession =
+      resolvedActorSession?.restrictionMode === "isolated"
+        ? (sessionId: string) => sessionId === resolvedActorSession.id
+        : undefined;
+
+    // Build dry-run document first so SandboxGuard also inspects the exact resulting mutations
     const built =
       mode === "full"
         ? buildFullRevertDocument(this.doc, targetDetail.snapshot!, targetVersion, {
@@ -2773,11 +3063,11 @@ export class CanvasStore {
                 resolvedActorSession.restrictionMode === "isolated")
                 ? resolvedActorSession.id
                 : null,
+            canSeeSession,
           });
 
     const resultingChanges = computeDocumentChanges(this.doc, built.nextDoc);
-    const isTargetFocusMutation = targetDetail.action.startsWith("focus:");
-    const targets: RevertTargetCheck[] = resultingChanges
+    const resultingTargets: RevertTargetCheck[] = resultingChanges
       .filter(
         (c) =>
           !(
@@ -2789,31 +3079,41 @@ export class CanvasStore {
           ),
       )
       .map((c) => {
-      let restoredGroupId: string | null = null;
-      let threadNodeId: string | null = null;
-      if (c.entityKind === "node") {
-        const refNode = (c.after ?? c.before) as CanvasNode | null;
-        restoredGroupId = refNode?.groupId ?? null;
-      } else if (c.entityKind === "thread") {
-        const refThread = (c.after ?? c.before) as CommentThread | null;
-        if (refThread?.anchor.kind === "node-point") {
-          threadNodeId = refThread.anchor.nodeId;
+        let restoredGroupId: string | null = null;
+        let threadNodeId: string | null = null;
+        if (c.entityKind === "node") {
+          const refNode = (c.after ?? c.before) as CanvasNode | null;
+          restoredGroupId = refNode?.groupId ?? null;
+        } else if (c.entityKind === "thread") {
+          const refThread = (c.after ?? c.before) as CommentThread | null;
+          if (refThread?.anchor.kind === "node-point") {
+            threadNodeId = refThread.anchor.nodeId;
+          }
         }
-      }
-      // Note: if resultingChanges says "created" during revert, we are restoring a deletion!
-      const originalOp =
-        c.operation === "created" ? "deleted" : c.operation === "deleted" ? "created" : "updated";
-      return {
-        entityKind: c.entityKind,
-        entityId: c.entityId,
-        operation: originalOp,
-        sourceVersionFocusSessionId: targetDetail.actor.focusSessionId ?? null,
-        restoredGroupId,
-        threadNodeId,
-      };
-    });
+        // Note: if resultingChanges says "created" during revert, we are restoring a deletion!
+        const originalOp =
+          c.operation === "created" ? "deleted" : c.operation === "deleted" ? "created" : "updated";
+        return {
+          entityKind: c.entityKind,
+          entityId: c.entityId,
+          operation: originalOp,
+          sourceVersionFocusSessionId: targetDetail.actor.focusSessionId ?? null,
+          restoredGroupId,
+          threadNodeId,
+        };
+      });
 
-    assertCanRevert(this.doc, actor, mode, targets);
+    // Combine requested targets (including any skipped entities) with resulting targets
+    const seenTargetKeys = new Set<string>();
+    const allTargets: RevertTargetCheck[] = [];
+    for (const t of [...requestedTargets, ...resultingTargets]) {
+      const key = `${t.entityKind}:${t.entityId}:${t.operation}`;
+      if (seenTargetKeys.has(key)) continue;
+      seenTargetKeys.add(key);
+      allTargets.push(t);
+    }
+
+    assertCanRevert(this.doc, actor, mode, allTargets);
 
     // Restore archived assets and archive newly removed assets
     for (const file of built.assetsToRestore) {
@@ -2834,12 +3134,11 @@ export class CanvasStore {
       forceRecord: true,
     });
 
-    const result = {
-      document: this.getCanvas(actor),
+    const rawResult = {
       version: version!,
-      affectedWebPreviewIds: built.affectedWebPreviewIds,
-      skippedConflicts: built.skippedConflicts,
-      conflicts: built.skippedConflicts,
+      affectedWebPreviewIds: [...built.affectedWebPreviewIds],
+      skippedConflicts: structuredClone(built.skippedConflicts),
+      conflicts: structuredClone(built.skippedConflicts),
     };
 
     if (scopedIdemKey) {
@@ -2849,15 +3148,15 @@ export class CanvasStore {
       }
       this.revertIdempotencyCache.set(scopedIdemKey, {
         mode,
-        targets: structuredClone(targets),
-        version: structuredClone(result.version),
-        affectedWebPreviewIds: [...result.affectedWebPreviewIds],
-        skippedConflicts: structuredClone(result.skippedConflicts),
-        conflicts: structuredClone(result.conflicts),
+        targets: structuredClone(allTargets),
+        version: structuredClone(rawResult.version),
+        affectedWebPreviewIds: [...rawResult.affectedWebPreviewIds],
+        skippedConflicts: structuredClone(rawResult.skippedConflicts),
+        conflicts: structuredClone(rawResult.conflicts),
       });
     }
 
-    return result;
+    return this.filterRevertResultForActor(rawResult, actor);
   }
 
   // ==================== Markdown Context Export ====================

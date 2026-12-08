@@ -1129,4 +1129,139 @@ describe("CanvasStore", () => {
     expect(emitted.actorId).toBe("principal:retry-1");
     expect(emitted.agentName).toBe("retry-agent");
   });
+
+  it("Round 4: isolated revert omits private Focus Session names, pre-authorizes skipped targets, cancels image uploads before commit, and stages video frames via verified FD", async () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+
+    // 1. P1-04: Creation undo by isolated actor omits private Focus Session name
+    const isoSession = store.createFocusSession({
+      name: "Agent Sandbox",
+      restrictionMode: "isolated",
+      allowCreate: true,
+    });
+    const isolatedAgent = {
+      role: "agent" as const,
+      agentName: "iso-worker",
+      principalId: "principal:iso-r4",
+      boundFocusSession: isoSession.id,
+      isHardBound: true,
+    };
+
+    const agentNode = store.addNoteNode({ title: "Agent Draft", content: "v1" }, isolatedAgent);
+    const agentNodeCreateVer = store.getCanvas().currentVersion;
+
+    // Human adds the agent's node into a separate private Focus Session
+    const privateSession = store.createFocusSession({
+      name: "Secret Exec Roadmap",
+      nodeIds: [agentNode.id],
+      restrictionMode: "isolated",
+    });
+
+    const undoRes = store.revertVersion(
+      agentNodeCreateVer,
+      { mode: "surgical", restoreMode: "undo-change", idempotencyKey: "r4-iso-undo-node" },
+      isolatedAgent,
+    );
+    expect(store.getNode(agentNode.id)).toBeDefined();
+    expect(store.getFocusSession(privateSession.id)?.nodeIds).toContain(agentNode.id);
+    expect(undoRes.skippedConflicts).toHaveLength(1);
+    expect(undoRes.skippedConflicts[0].reason).toBe("Entity is referenced by another Focus Session");
+    expect(JSON.stringify(undoRes)).not.toContain("Secret Exec Roadmap");
+
+    // Same for group creation undo
+    const agentGroup = store.addGroup({ title: "Agent Group" }, isolatedAgent);
+    const agentGroupCreateVer = store.getCanvas().currentVersion;
+    store.updateFocusSession(privateSession.id, { groupIds: [agentGroup.id] });
+    const undoGroupRes = store.revertVersion(
+      agentGroupCreateVer,
+      { mode: "surgical", restoreMode: "undo-change" },
+      isolatedAgent,
+    );
+    expect(store.getGroup(agentGroup.id)).toBeDefined();
+    expect(undoGroupRes.skippedConflicts).toHaveLength(1);
+    expect(undoGroupRes.skippedConflicts[0].reason).toBe("Entity is referenced by another Focus Session");
+    expect(JSON.stringify(undoGroupRes)).not.toContain("Secret Exec Roadmap");
+
+    // 2. P1-04: Pre-authorize requested targets BEFORE building skipped conflicts (even if all changes would skip!)
+    const secretNode = store.addNoteNode({ title: "Top Secret Board Note", content: "initial" });
+    const secretCreateVer = store.getCanvas().currentVersion;
+    store.updateNode(secretNode.id, { content: "edited-later" });
+    // Even though undoing secretCreateVer would skip secretNode (producing 0 document diffs),
+    // isolatedAgent MUST receive 403 SandboxError instead of leaking secretNode in skippedConflicts!
+    expect(() =>
+      store.revertVersion(secretCreateVer, { mode: "surgical", restoreMode: "undo-change" }, isolatedAgent),
+    ).toThrow(SandboxError);
+
+    // 3. P1-04: Cached idempotent revert response re-authorizes previously-skipped target & filters metadata on scope shrink
+    store.updateFocusSession(isoSession.id, { nodeIds: [], groupIds: [] });
+    expect(() =>
+      store.revertVersion(
+        agentNodeCreateVer,
+        { mode: "surgical", restoreMode: "undo-change", idempotencyKey: "r4-iso-undo-node" },
+        isolatedAgent,
+      ),
+    ).toThrow(SandboxError);
+
+    // 4. P2-07: Cancelled addImageNodeFromBuffer (mid-decode) and addImageNodeFromPath abort before commit with 0 history entries
+    const tinyPng = await sharp({
+      create: { width: 16, height: 16, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const verBeforeCancel = store.getCanvas().currentVersion;
+    const histBeforeCancel = store.listHistory().total;
+    const filesBeforeCancel = new Set(fs.readdirSync(store.assetsDir));
+
+    let imgCancelled = false;
+    const cancelBufPromise = store.addImageNodeFromBuffer(
+      { buffer: tinyPng, filename: "mid-decode-cancel.png" },
+      undefined,
+      { isCancelled: () => imgCancelled },
+    );
+    // Cancel while sharp async decode is in flight
+    imgCancelled = true;
+    await expect(cancelBufPromise).rejects.toThrow(/Upload cancelled/i);
+    expect(store.getCanvas().currentVersion).toBe(verBeforeCancel);
+    expect(store.listHistory().total).toBe(histBeforeCancel);
+    expect(Array.from(fs.readdirSync(store.assetsDir))).toEqual(Array.from(filesBeforeCancel));
+    expect(store.getCanvas().nodes.some((n) => n.title === "mid-decode-cancel")).toBe(false);
+
+    const diskPngPath = path.join(dir, "path-cancel.png");
+    fs.writeFileSync(diskPngPath, tinyPng);
+    let pathCancelled = false;
+    const cancelPathPromise = store.addImageNodeFromPath(
+      { filePath: diskPngPath, title: "Path Cancel Image" },
+      undefined,
+      { isCancelled: () => pathCancelled },
+    );
+    pathCancelled = true;
+    await expect(cancelPathPromise).rejects.toThrow(/Upload cancelled/i);
+    expect(store.getCanvas().currentVersion).toBe(verBeforeCancel);
+    expect(store.listHistory().total).toBe(histBeforeCancel);
+    expect(Array.from(fs.readdirSync(store.assetsDir))).toEqual(Array.from(filesBeforeCancel));
+
+    // 5. P1-06: extractContainedVideoFrame stages bytes from verified FD and rejects symlink escapes
+    const { buffer: realMp4, hasFfmpeg } = createTinyMp4Buffer(dir);
+    if (hasFfmpeg) {
+      const videoNode = await store.addVideoNodeFromBuffer({
+        buffer: realMp4,
+        filename: "staged-frame.mp4",
+        mimeType: "video/mp4",
+      });
+      const frameBuf = await store.extractContainedVideoFrame(videoNode, 0);
+      expect(frameBuf).not.toBeNull();
+      // PNG magic bytes: 89 50 4E 47
+      expect(frameBuf!.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBe(true);
+
+      // Replace stored video asset with a symlink escaping assetsDir -> must throw 403
+      const outsideVideo = path.join(dir, "outside-video.mp4");
+      fs.writeFileSync(outsideVideo, realMp4);
+      const storedAssetPath = path.join(store.assetsDir, path.basename(videoNode.assetUrl));
+      fs.unlinkSync(storedAssetPath);
+      fs.symlinkSync(outsideVideo, storedAssetPath);
+      await expect(store.extractContainedVideoFrame(videoNode, 0)).rejects.toMatchObject({ statusCode: 403 });
+    }
+  });
 });

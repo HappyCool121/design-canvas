@@ -1471,6 +1471,7 @@ export function buildSurgicalRevertDocument(
     entityId?: string;
     restoreMode?: "undo-change" | "restore-snapshot";
     autoAddRestoredToSessionId?: string | null;
+    canSeeSession?: (sessionId: string) => boolean;
   },
 ): BuiltRevertResult {
   const nextDoc = structuredClone(currentDoc);
@@ -1690,14 +1691,27 @@ export function buildSurgicalRevertDocument(
                 reason: `Group "${liveGroup.title}" contains ${addedMembers.length} member node(s) added after creation and was preserved instead of deleted.`,
               });
             }
+            let addedHiddenGroupSessionConflict = false;
             for (const laterSession of laterFocusSessionsForGroup) {
-              skippedConflicts.push({
-                entityKind: "group",
-                entityId: liveGroup.id,
-                entityTitle: liveGroup.title,
-                field: "focusSessions",
-                reason: `Group "${liveGroup.title}" was added to Focus Session "${laterSession.name}" after creation and was preserved instead of deleted.`,
-              });
+              const visible = options?.canSeeSession ? options.canSeeSession(laterSession.id) : true;
+              if (visible) {
+                skippedConflicts.push({
+                  entityKind: "group",
+                  entityId: liveGroup.id,
+                  entityTitle: liveGroup.title,
+                  field: "focusSessions",
+                  reason: `Group "${liveGroup.title}" was added to Focus Session "${laterSession.name}" after creation and was preserved instead of deleted.`,
+                });
+              } else if (!addedHiddenGroupSessionConflict) {
+                addedHiddenGroupSessionConflict = true;
+                skippedConflicts.push({
+                  entityKind: "group",
+                  entityId: liveGroup.id,
+                  entityTitle: liveGroup.title,
+                  field: "focusSessions",
+                  reason: "Entity is referenced by another Focus Session",
+                });
+              }
             }
           } else {
             nextDoc.groups = nextDoc.groups.filter((g) => g.id !== ch.entityId);
@@ -1779,14 +1793,27 @@ export function buildSurgicalRevertDocument(
                 reason: `Node "${existing.title}" has ${laterThreads.length} comment thread(s) anchored after creation and was preserved instead of deleted.`,
               });
             }
+            let addedHiddenNodeSessionConflict = false;
             for (const laterSession of laterFocusSessionsForNode) {
-              skippedConflicts.push({
-                entityKind: "node",
-                entityId: existing.id,
-                entityTitle: existing.title,
-                field: "focusSessions",
-                reason: `Node "${existing.title}" was added to Focus Session "${laterSession.name}" after creation and was preserved instead of deleted.`,
-              });
+              const visible = options?.canSeeSession ? options.canSeeSession(laterSession.id) : true;
+              if (visible) {
+                skippedConflicts.push({
+                  entityKind: "node",
+                  entityId: existing.id,
+                  entityTitle: existing.title,
+                  field: "focusSessions",
+                  reason: `Node "${existing.title}" was added to Focus Session "${laterSession.name}" after creation and was preserved instead of deleted.`,
+                });
+              } else if (!addedHiddenNodeSessionConflict) {
+                addedHiddenNodeSessionConflict = true;
+                skippedConflicts.push({
+                  entityKind: "node",
+                  entityId: existing.id,
+                  entityTitle: existing.title,
+                  field: "focusSessions",
+                  reason: "Entity is referenced by another Focus Session",
+                });
+              }
             }
           } else {
             if (existing.type === "web-preview") affectedWebPreviewIds.add(existing.id);

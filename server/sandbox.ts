@@ -73,6 +73,9 @@ export interface CapabilityClaims {
   agentName?: string;
   principalId?: string;
   nodeId?: string;
+  jti?: string;
+  sessionCookie?: boolean;
+  port?: number;
   iat: number;
   exp?: number;
 }
@@ -118,6 +121,7 @@ export function issueCapabilityToken(
   if (!secret) {
     throw new Error("Capability secret is required to issue a token.");
   }
+  const jti = claims.jti?.trim() || crypto.randomBytes(6).toString("hex");
   const normalized: CapabilityClaims = {
     role: claims.role,
     ...(claims.boardId ? { boardId: claims.boardId.trim() } : {}),
@@ -125,12 +129,43 @@ export function issueCapabilityToken(
     ...(claims.agentName ? { agentName: claims.agentName.trim() } : {}),
     ...(claims.principalId ? { principalId: claims.principalId.trim() } : {}),
     ...(claims.nodeId ? { nodeId: claims.nodeId.trim() } : {}),
+    ...(claims.sessionCookie === true ? { sessionCookie: true } : {}),
+    ...(typeof claims.port === "number" && Number.isInteger(claims.port) && claims.port > 0
+      ? { port: claims.port }
+      : {}),
+    jti,
     iat: typeof claims.iat === "number" && Number.isFinite(claims.iat) ? claims.iat : Math.floor(Date.now() / 1000),
     ...(typeof claims.exp === "number" && Number.isFinite(claims.exp) ? { exp: claims.exp } : {}),
   };
   const payloadB64 = Buffer.from(JSON.stringify(normalized), "utf-8").toString("base64url");
   const sigB64 = crypto.createHmac("sha256", secret).update(payloadB64).digest("base64url");
   return `${CAPABILITY_PREFIX}.${payloadB64}.${sigB64}`;
+}
+
+export function issueOrcaSessionCookie(secret: string, port: number, ttlSeconds = 12 * 60 * 60): string {
+  if (!Number.isInteger(port) || port <= 0) {
+    throw new Error("Valid bound port is required to issue an Orca session cookie.");
+  }
+  return issueCapabilityToken(secret, {
+    role: "human",
+    sessionCookie: true,
+    port,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  });
+}
+
+export function verifyOrcaSessionCookie(
+  secret: string | null | undefined,
+  cookieValue: string | null | undefined,
+  expectedPort: number,
+): CapabilityClaims | null {
+  if (!Number.isInteger(expectedPort) || expectedPort <= 0) return null;
+  const claims = verifyCapabilityToken(secret, cookieValue);
+  if (!claims) return null;
+  if (claims.role !== "human" || claims.sessionCookie !== true) return null;
+  if (claims.nodeId || claims.boardId || claims.focusSessionId) return null;
+  if (claims.port !== expectedPort) return null;
+  return claims;
 }
 
 export function verifyCapabilityToken(
@@ -172,6 +207,11 @@ export function verifyCapabilityToken(
   if (obj.agentName !== undefined && typeof obj.agentName !== "string") return null;
   if (obj.principalId !== undefined && typeof obj.principalId !== "string") return null;
   if (obj.nodeId !== undefined && typeof obj.nodeId !== "string") return null;
+  if (obj.jti !== undefined && typeof obj.jti !== "string") return null;
+  if (obj.sessionCookie !== undefined && typeof obj.sessionCookie !== "boolean") return null;
+  if (obj.port !== undefined && (typeof obj.port !== "number" || !Number.isInteger(obj.port) || obj.port <= 0)) {
+    return null;
+  }
 
   return {
     role: obj.role,
@@ -180,6 +220,9 @@ export function verifyCapabilityToken(
     ...(obj.agentName?.trim() ? { agentName: obj.agentName.trim() } : {}),
     ...(obj.principalId?.trim() ? { principalId: obj.principalId.trim() } : {}),
     ...(obj.nodeId?.trim() ? { nodeId: obj.nodeId.trim() } : {}),
+    ...(obj.jti?.trim() ? { jti: obj.jti.trim() } : {}),
+    ...(obj.sessionCookie === true ? { sessionCookie: true } : {}),
+    ...(typeof obj.port === "number" ? { port: obj.port } : {}),
     iat: obj.iat,
     ...(typeof obj.exp === "number" ? { exp: obj.exp } : {}),
   };
@@ -198,6 +241,7 @@ export function actorFromCapabilityClaims(claims: CapabilityClaims): ActorContex
           focusSessionId: claims.focusSessionId ?? null,
           agentName: claims.agentName ?? null,
           nodeId: claims.nodeId ?? null,
+          jti: claims.jti ?? null,
           iat: claims.iat,
           exp: claims.exp ?? null,
         }),
