@@ -17,6 +17,17 @@ export const viewportPresetSchema = z.enum([
   "responsive",
 ]);
 
+export const imageCropSchema = z
+  .object({
+    x: z.number().min(0).max(0.98),
+    y: z.number().min(0).max(0.98),
+    width: z.number().min(0.02).max(1),
+    height: z.number().min(0.02).max(1),
+  })
+  .refine((c) => c.x + c.width <= 1.001 && c.y + c.height <= 1.001, {
+    message: "Crop rectangle must fit within [0, 1] image bounds",
+  });
+
 export const httpUrlSchema = z
   .string()
   .trim()
@@ -149,6 +160,7 @@ export const updateNodeSchema = z.object({
   naturalWidth: z.number().int().positive().max(16384).optional(),
   naturalHeight: z.number().int().positive().max(16384).optional(),
   duration: z.number().min(0).max(86400).optional(),
+  crop: imageCropSchema.nullable().optional(),
 });
 
 export const batchMoveNodesSchema = z.object({

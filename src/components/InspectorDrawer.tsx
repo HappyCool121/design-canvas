@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Crop,
   Crosshair,
   ExternalLink,
   Film,
@@ -20,6 +21,7 @@ import {
   PanelRightClose,
   RefreshCw,
   Repeat,
+  RotateCcw,
   SlidersHorizontal,
   Snowflake,
   StickyNote,
@@ -37,6 +39,11 @@ import {
   type ViewportPreset,
   type WebPreviewRenderMode,
 } from "../../shared/types";
+import {
+  computeCroppedNodeFrame,
+  getCroppedPixelRect,
+  normalizeImageCrop,
+} from "../../shared/crop";
 import { FOCUS_COLOR_THEMES } from "../canvas/focusColors";
 import { formatMediaTime } from "../canvas/media";
 import { useCanvasStore, type RightPanelTab } from "../store/useCanvasStore";
@@ -80,6 +87,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     selectedNodeIds,
     selectedGroupId,
     activeThreadId,
+    croppingNodeId,
     historyConflicts,
     setTool,
     toggleInspector,
@@ -87,6 +95,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     openPanelTab,
     openEntityHistory,
     setContextEditorTarget,
+    setCroppingNodeId,
     focusThread,
     updateNodeLocal,
     persistNodePatch,
@@ -749,6 +758,101 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                     </select>
                   </div>
                 )}
+
+                {/* Image Metadata & Non-Destructive Crop Controls */}
+                {selectedNode.type === "image" && (() => {
+                  const activeCrop = normalizeImageCrop(selectedNode.crop);
+                  const croppedRect = getCroppedPixelRect(
+                    selectedNode.naturalWidth,
+                    selectedNode.naturalHeight,
+                    activeCrop,
+                  );
+                  const isCroppingThis = croppingNodeId === selectedNode.id;
+                  return (
+                    <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-semibold uppercase tracking-wider text-slate-500">
+                          Image Info
+                        </span>
+                        <a
+                          href={
+                            activeCrop
+                              ? `/api/nodes/${selectedNode.id}/annotated?pins=false`
+                              : selectedNode.assetUrl
+                          }
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline"
+                        >
+                          <span>{activeCrop ? "Open cropped" : "Open file"}</span>
+                          <ExternalLink className="h-2.5 w-2.5" />
+                        </a>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                        <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                          <div className="text-[10px] text-slate-400">
+                            {activeCrop ? "Cropped" : "Resolution"}
+                          </div>
+                          <div className="font-semibold text-slate-700">
+                            {croppedRect.width}×{croppedRect.height}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                          <div className="text-[10px] text-slate-400">Original</div>
+                          <div className="font-semibold text-slate-700">
+                            {selectedNode.naturalWidth}×{selectedNode.naturalHeight}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className={`grid gap-1.5 ${activeCrop ? "grid-cols-2" : "grid-cols-1"}`}>
+                        <button
+                          type="button"
+                          data-inspector-crop-btn
+                          onClick={() => {
+                            if (isCroppingThis) {
+                              setCroppingNodeId(null);
+                            } else {
+                              setCroppingNodeId(selectedNode.id);
+                            }
+                          }}
+                          className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                            isCroppingThis
+                              ? "bg-indigo-600 text-white shadow-2xs"
+                              : "bg-white text-slate-700 ring-1 ring-slate-200/80 hover:bg-indigo-50 hover:text-indigo-700"
+                          }`}
+                        >
+                          <Crop className="h-3.5 w-3.5" />
+                          <span>
+                            {isCroppingThis
+                              ? "Cropping…"
+                              : activeCrop
+                                ? "Adjust Crop"
+                                : "Crop Image"}
+                          </span>
+                        </button>
+
+                        {activeCrop && (
+                          <button
+                            type="button"
+                            data-inspector-reset-crop-btn
+                            onClick={() => {
+                              setCroppingNodeId(null);
+                              const resetFrame = computeCroppedNodeFrame(selectedNode, null);
+                              updateNodeLocal(selectedNode.id, resetFrame);
+                              void persistNodePatch(selectedNode.id, resetFrame);
+                            }}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200/80 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>Reset Crop</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Video Metadata & Playback Preferences */}
                 {selectedNode.type === "video" && (

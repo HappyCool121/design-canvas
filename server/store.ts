@@ -46,6 +46,11 @@ import type {
   UpdateNodeInput,
 } from "../shared/schemas.js";
 import {
+  getCroppedPixelRect,
+  normalizeImageCrop,
+  remapPinForCropChange,
+} from "../shared/crop.js";
+import {
   extractVideoPoster,
   formatVideoTimestamp,
   probeVideoMetadata,
@@ -1236,6 +1241,34 @@ export class CanvasStore {
       node.zIndex = patch.zIndex;
     }
 
+    if (node.type === "image") {
+      if (patch.crop !== undefined) {
+        const prevCrop = normalizeImageCrop(node.crop);
+        const nextCrop = normalizeImageCrop(patch.crop);
+        const cropChanged = JSON.stringify(prevCrop) !== JSON.stringify(nextCrop);
+        if (cropChanged) {
+          const nowIso = new Date().toISOString();
+          for (const thread of this.doc.threads) {
+            if (thread.anchor.kind === "node-point" && thread.anchor.nodeId === node.id) {
+              const remapped = remapPinForCropChange(
+                thread.anchor.nx,
+                thread.anchor.ny,
+                prevCrop,
+                nextCrop,
+              );
+              thread.anchor = {
+                ...thread.anchor,
+                nx: remapped.nx,
+                ny: remapped.ny,
+              };
+              thread.updatedAt = nowIso;
+            }
+          }
+          node.crop = nextCrop;
+        }
+      }
+    }
+
     if (node.type === "note") {
       if (patch.content !== undefined) node.content = patch.content;
       if (patch.color !== undefined) node.color = patch.color;
@@ -1287,6 +1320,7 @@ export class CanvasStore {
       patch.description === undefined &&
       patch.content === undefined &&
       patch.source === undefined &&
+      patch.crop === undefined &&
       patch.width === undefined &&
       patch.height === undefined;
 
@@ -2202,9 +2236,18 @@ export class CanvasStore {
     }
     if (node.type === "image") {
       const diskPath = this.getAssetDiskPath(node);
-      lines.push(
-        `- **Image File:** \`${diskPath}\` (${node.naturalWidth}x${node.naturalHeight}px, ${node.mimeType})`,
-      );
+      const cropRect = node.crop
+        ? getCroppedPixelRect(node.naturalWidth, node.naturalHeight, node.crop)
+        : null;
+      if (cropRect) {
+        lines.push(
+          `- **Image File:** \`${diskPath}\` (cropped to ${cropRect.width}x${cropRect.height}px from ${node.naturalWidth}x${node.naturalHeight}px, region left=${cropRect.left} top=${cropRect.top}, ${node.mimeType})`,
+        );
+      } else {
+        lines.push(
+          `- **Image File:** \`${diskPath}\` (${node.naturalWidth}x${node.naturalHeight}px, ${node.mimeType})`,
+        );
+      }
     } else if (node.type === "video") {
       const diskPath = this.getAssetDiskPath(node);
       const durationStr = node.duration > 0 ? `, ${formatVideoTimestamp(node.duration)}` : "";
@@ -2237,11 +2280,16 @@ export class CanvasStore {
         const pctX = (thread.anchor.nx * 100).toFixed(1);
         const pctY = (thread.anchor.ny * 100).toFixed(1);
         let coordDetail = `at (${pctX}%, ${pctY}%)`;
-        if (node.type === "image" || node.type === "video") {
+        if (node.type === "image") {
+          const eff = getCroppedPixelRect(node.naturalWidth, node.naturalHeight, node.crop);
+          const pxX = Math.round(thread.anchor.nx * eff.width);
+          const pxY = Math.round(thread.anchor.ny * eff.height);
+          coordDetail += ` / pixel (${pxX}, ${pxY})`;
+        } else if (node.type === "video") {
           const pxX = Math.round(thread.anchor.nx * node.naturalWidth);
           const pxY = Math.round(thread.anchor.ny * node.naturalHeight);
           coordDetail += ` / pixel (${pxX}, ${pxY})`;
-          if (node.type === "video" && thread.anchor.timestamp !== undefined) {
+          if (thread.anchor.timestamp !== undefined) {
             coordDetail += ` @ ${formatVideoTimestamp(thread.anchor.timestamp)} (${thread.anchor.timestamp.toFixed(2)}s)`;
           }
         } else if (node.type === "web-preview") {

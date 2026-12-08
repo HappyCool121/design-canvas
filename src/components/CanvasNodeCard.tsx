@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Crop,
   Crosshair,
   ExternalLink,
   Film,
@@ -27,13 +28,20 @@ import {
   VIEWPORT_PRESET_SIZES,
   type CanvasNode,
   type CommentThread,
+  type ImageCrop,
   type NoteColor,
   type ViewportPreset,
 } from "../../shared/types";
+import {
+  computeCroppedNodeFrame,
+  getCroppedPixelRect,
+  normalizeImageCrop,
+} from "../../shared/crop";
 import { FOCUS_COLOR_THEMES, type FocusBadgeInfo } from "../canvas/focusColors";
 import { formatMediaTime } from "../canvas/media";
 import type { CanvasTool } from "../store/useCanvasStore";
 import { CommentPin } from "./CommentPin";
+import { ImageCropOverlay } from "./ImageCropOverlay";
 import { VideoTransportBar } from "./VideoTransportBar";
 import { WebPreviewNodeBody } from "./WebPreviewNodeBody";
 
@@ -55,6 +63,9 @@ interface CanvasNodeCardProps {
   isNavigating: boolean;
   snapshotReason: "frozen" | "eco" | "lod" | "budget" | "offscreen" | null;
   videoSeekRequest?: { timestamp: number; nonce: number } | null;
+  isCropping?: boolean;
+  onStartCrop?: () => void;
+  onExitCrop?: () => void;
   onSelect: (additive: boolean) => void;
   onBringToFront: () => void;
   onLocalPatch: (patch: Partial<CanvasNode>) => void;
@@ -129,6 +140,9 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   isNavigating,
   snapshotReason,
   videoSeekRequest,
+  isCropping = false,
+  onStartCrop,
+  onExitCrop,
   onSelect,
   onBringToFront,
   onLocalPatch,
@@ -309,12 +323,18 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
           : Math.max(0.15, origW / origVpW)
         : 1;
 
+    const imageCropRect =
+      node.type === "image"
+        ? getCroppedPixelRect(node.naturalWidth, node.naturalHeight, node.crop)
+        : null;
     const aspect =
-      (node.type === "image" || node.type === "video") && node.naturalHeight > 0
-        ? node.naturalWidth / node.naturalHeight
-        : node.type === "web-preview" && origVpH > 0
-          ? origVpW / origVpH
-          : origW / Math.max(1, origH);
+      node.type === "image" && imageCropRect && imageCropRect.height > 0
+        ? imageCropRect.width / imageCropRect.height
+        : node.type === "video" && node.naturalHeight > 0
+          ? node.naturalWidth / node.naturalHeight
+          : node.type === "web-preview" && origVpH > 0
+            ? origVpW / origVpH
+            : origW / Math.max(1, origH);
 
     let latest: Record<string, unknown> = { x: origX, y: origY, width: origW, height: origH };
     onInteractionChange(true);
@@ -511,8 +531,23 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         : `/previews/${encodeURIComponent(node.id)}`
       : null;
 
+  const activeImageCrop = node.type === "image" ? normalizeImageCrop(node.crop) : null;
+  const effectiveImagePixels =
+    node.type === "image"
+      ? getCroppedPixelRect(node.naturalWidth, node.naturalHeight, activeImageCrop)
+      : null;
+  const effectiveCropping = node.type === "image" && isCropping;
+
+  const handleApplyCrop = (nextCrop: ImageCrop | null) => {
+    if (node.type !== "image") return;
+    const nextFrame = computeCroppedNodeFrame(node, nextCrop);
+    onLocalPatch(nextFrame as Partial<CanvasNode>);
+    onPersistPatch(nextFrame);
+    onExitCrop?.();
+  };
+
   const showEdgeHandles =
-    selected && tool === "select" && (node.type === "web-preview" || node.type === "note");
+    selected && tool === "select" && !effectiveCropping && (node.type === "web-preview" || node.type === "note");
   const isNarrowPreview = node.type === "web-preview" && node.width < 460;
   const sourceLabel =
     node.type === "web-preview"
@@ -538,9 +573,9 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         left: node.x,
         top: node.y,
         width: node.width,
-        zIndex: 20 + node.zIndex,
+        zIndex: effectiveCropping ? 950 : 20 + node.zIndex,
       }}
-      className={`canvas-node-contain group/node absolute select-none transition-opacity ${
+      className={`${effectiveCropping ? "" : "canvas-node-contain "}group/node absolute select-none transition-opacity ${
         isDimmed ? "opacity-35" : "opacity-100"
       }`}
     >
@@ -654,6 +689,40 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 />
               ))}
             </div>
+          )}
+
+          {node.type === "image" && (
+            <button
+              type="button"
+              data-node-crop-btn={node.id}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (effectiveCropping) {
+                  onExitCrop?.();
+                } else {
+                  onSelect(false);
+                  onSwitchToSelect();
+                  onStartCrop?.();
+                }
+              }}
+              title={
+                effectiveCropping
+                  ? "Exit crop mode (Esc)"
+                  : activeImageCrop
+                    ? "Adjust crop (or double-click image)"
+                    : "Crop image (or double-click image)"
+              }
+              className={`rounded-md p-1 shadow-xs ring-1 transition-colors cursor-pointer ${
+                effectiveCropping
+                  ? "bg-indigo-600 text-white ring-indigo-600"
+                  : activeImageCrop
+                    ? "bg-indigo-50 text-indigo-700 ring-indigo-200 hover:bg-indigo-100"
+                    : "bg-white/90 text-slate-500 ring-slate-200/80 hover:text-indigo-600"
+              }`}
+            >
+              <Crop className="h-3.5 w-3.5" />
+            </button>
           )}
 
           <button
@@ -923,7 +992,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         data-node-content-id={node.id}
         data-interactive-preview={effectiveInteractive ? "true" : "false"}
         style={{ width: node.width, height: node.height }}
-        onPointerDown={effectiveInteractive ? (e) => e.stopPropagation() : startDrag}
+        onPointerDown={effectiveInteractive || effectiveCropping ? (e) => e.stopPropagation() : startDrag}
         onDoubleClick={
           node.type === "web-preview" && tool !== "comment"
             ? (e) => {
@@ -936,12 +1005,18 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 }
                 setInteractive(true);
               }
-            : node.type === "video" && tool === "select"
+            : node.type === "image" && tool === "select" && !effectiveCropping
               ? (e) => {
                   e.stopPropagation();
-                  toggleVideoPlay();
+                  onSelect(false);
+                  onStartCrop?.();
                 }
-              : undefined
+              : node.type === "video" && tool === "select"
+                ? (e) => {
+                    e.stopPropagation();
+                    toggleVideoPlay();
+                  }
+                : undefined
         }
         onClick={handleContentClick}
         className={`relative rounded-xl border transition-shadow ${
@@ -966,12 +1041,40 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
       >
         {/* Polymorphic Node Body */}
         {node.type === "image" ? (
-          <img
-            src={node.assetUrl}
-            alt={node.title}
-            draggable={false}
-            className="h-full w-full rounded-[11px] object-fill pointer-events-none select-none"
-          />
+          effectiveCropping ? (
+            <ImageCropOverlay
+              node={node}
+              zoom={zoom}
+              onApply={handleApplyCrop}
+              onCancel={() => onExitCrop?.()}
+              onInteractionChange={onInteractionChange}
+            />
+          ) : activeImageCrop ? (
+            <div className="relative h-full w-full overflow-hidden rounded-[11px]">
+              <img
+                src={node.assetUrl}
+                alt={node.title}
+                draggable={false}
+                style={{
+                  position: "absolute",
+                  width: `${100 / activeImageCrop.width}%`,
+                  height: `${100 / activeImageCrop.height}%`,
+                  left: `${-(activeImageCrop.x / activeImageCrop.width) * 100}%`,
+                  top: `${-(activeImageCrop.y / activeImageCrop.height) * 100}%`,
+                  maxWidth: "none",
+                  maxHeight: "none",
+                }}
+                className="pointer-events-none select-none object-fill"
+              />
+            </div>
+          ) : (
+            <img
+              src={node.assetUrl}
+              alt={node.title}
+              draggable={false}
+              className="h-full w-full rounded-[11px] object-fill pointer-events-none select-none"
+            />
+          )
         ) : node.type === "video" ? (
           <div className="relative h-full w-full overflow-hidden rounded-[11px] bg-slate-950">
             <video
@@ -1065,7 +1168,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         )}
 
         {/* Spatial Comment Pin Overlay Layer */}
-        {showPins && (
+        {showPins && !effectiveCropping && (
           <div className="pointer-events-none absolute inset-0 overflow-visible">
             {threads.map((thread) => {
               if (thread.anchor.kind !== "node-point") return null;
@@ -1115,7 +1218,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         )}
 
         {/* Corner Resize Handles */}
-        {selected && tool === "select" && (
+        {selected && tool === "select" && !effectiveCropping && (
           <>
             {(["nw", "ne", "sw", "se"] as const).map((corner) => {
               const posClass =
@@ -1195,6 +1298,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
 
       {/* Expandable "Context" Footer for Images, Videos & Website Previews */}
       {(node.type === "image" || node.type === "video" || node.type === "web-preview") &&
+        !effectiveCropping &&
         (selected || node.description.trim().length > 0) && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
@@ -1214,7 +1318,9 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 </span>
                 <span className="text-[10px] text-slate-400">
                   {node.type === "image"
-                    ? `${node.naturalWidth}×${node.naturalHeight}`
+                    ? activeImageCrop && effectiveImagePixels
+                      ? `${effectiveImagePixels.width}×${effectiveImagePixels.height} (cropped)`
+                      : `${node.naturalWidth}×${node.naturalHeight}`
                     : node.type === "video"
                       ? `${node.naturalWidth}×${node.naturalHeight}${
                           videoDuration > 0 ? ` · ${formatMediaTime(videoDuration)}` : ""

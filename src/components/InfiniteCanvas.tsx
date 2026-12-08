@@ -53,6 +53,7 @@ export function InfiniteCanvas({
     activeThreadId,
     draftPin,
     showPins,
+    croppingNodeId,
     videoSeekRequest,
     focusSpotlightDim,
     focusDimMode,
@@ -67,6 +68,7 @@ export function InfiniteCanvas({
     setDraftPin,
     setWebPreviewModalOpen,
     setContextEditorTarget,
+    setCroppingNodeId,
     uploadMedia,
     addNote,
     updateNodeLocal,
@@ -190,6 +192,14 @@ export function InfiniteCanvas({
         return;
       }
 
+      if (croppingNodeId) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setCroppingNodeId(null);
+        }
+        return;
+      }
+
       if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z") && !e.shiftKey) {
         e.preventDefault();
         void undoLastVersion();
@@ -277,6 +287,7 @@ export function InfiniteCanvas({
     containerRef,
     createEmptyGroup,
     createGroupFromSelection,
+    croppingNodeId,
     deleteGroup,
     deleteSelectedNodes,
     focusCurrentSelection,
@@ -284,6 +295,7 @@ export function InfiniteCanvas({
     selectedGroupId,
     selectedNodeIds,
     setActiveThread,
+    setCroppingNodeId,
     setDraftPin,
     setTool,
     setWebPreviewModalOpen,
@@ -1013,6 +1025,9 @@ export function InfiniteCanvas({
                   ? videoSeekRequest
                   : null
               }
+              isCropping={node.type === "image" && croppingNodeId === node.id}
+              onStartCrop={() => setCroppingNodeId(node.id)}
+              onExitCrop={() => setCroppingNodeId(null)}
               onSelect={(additive) => selectNode(node.id, additive)}
               onBringToFront={() => {
                 const maxZ = Math.max(0, ...nodes.map((n) => n.zIndex));

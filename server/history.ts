@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { nanoid } from "nanoid";
+import { getCroppedPixelRect, normalizeImageCrop } from "../shared/crop.js";
 import type {
   AffectedEntityRef,
   CanvasDocument,
@@ -196,6 +197,26 @@ function diffNodeFields(before: CanvasNode, after: CanvasNode): FieldChange[] {
       after: after.groupId ?? null,
       summary: `group: ${before.groupId ?? "none"} → ${after.groupId ?? "none"}`,
     });
+  }
+
+  if (before.type === "image" && after.type === "image") {
+    const prevCrop = normalizeImageCrop(before.crop);
+    const nextCrop = normalizeImageCrop(after.crop);
+    if (JSON.stringify(prevCrop) !== JSON.stringify(nextCrop)) {
+      const fmtCrop = (c: typeof prevCrop, node: typeof before) => {
+        if (!c) return "full image";
+        const r = getCroppedPixelRect(node.naturalWidth, node.naturalHeight, c);
+        return `${r.width}×${r.height}px (${Math.round(c.x * 100)}%, ${Math.round(c.y * 100)}%)`;
+      };
+      fields.push({
+        field: "crop",
+        before: prevCrop,
+        after: nextCrop,
+        summary: nextCrop
+          ? `crop: ${fmtCrop(prevCrop, before)} → ${fmtCrop(nextCrop, after)}`
+          : `crop: reset to full image`,
+      });
+    }
   }
 
   if (before.type === "note" && after.type === "note") {

@@ -83,6 +83,7 @@ interface CanvasStoreState {
   agentModalOpen: boolean;
   webPreviewModalOpen: boolean;
   contextEditorTarget: ContextEditorTarget | null;
+  croppingNodeId: string | null;
   videoSeekRequest: { nodeId: string; timestamp: number; nonce: number } | null;
   focusSpotlightDim: boolean;
   focusDimMode: FocusDimMode;
@@ -129,6 +130,7 @@ interface CanvasStoreState {
   setWebPreviewModalOpen: (open: boolean) => void;
   setContextEditorNodeId: (nodeId: string | null) => void;
   setContextEditorTarget: (target: ContextEditorTarget | null) => void;
+  setCroppingNodeId: (nodeId: string | null) => void;
   requestVideoSeek: (nodeId: string, timestamp: number) => void;
   clearError: () => void;
 
@@ -238,6 +240,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   agentModalOpen: false,
   webPreviewModalOpen: false,
   contextEditorTarget: null,
+  croppingNodeId: null,
   videoSeekRequest: null,
   focusSpotlightDim: false,
   focusDimMode: "active-session",
@@ -310,6 +313,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
                 selectedNodeId: remainingSelected.length === 1 ? remainingSelected[0] : null,
                 selectedGroupId: selectedGroupStillExists ? state.selectedGroupId : null,
                 activeThreadId: activeThreadStillExists ? state.activeThreadId : null,
+                croppingNodeId:
+                  state.croppingNodeId && nodeIds.has(state.croppingNodeId)
+                    ? state.croppingNodeId
+                    : null,
               };
             });
           } else if (msg.type === "agent:activity") {
@@ -493,11 +500,21 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     });
   },
 
-  setTool: (tool) => set({ tool, draftPin: null }),
+  setTool: (tool) =>
+    set((state) => ({
+      tool,
+      draftPin: null,
+      croppingNodeId: tool === "select" ? state.croppingNodeId : null,
+    })),
 
   selectNode: (nodeId, additive = false) => {
     if (!nodeId) {
-      set({ selectedNodeId: null, selectedNodeIds: [], selectedGroupId: null });
+      set({
+        selectedNodeId: null,
+        selectedNodeIds: [],
+        selectedGroupId: null,
+        croppingNodeId: null,
+      });
       syncAutoFollow(get, [], null);
       return;
     }
@@ -509,14 +526,16 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         selectedNodeIds: next,
         selectedNodeId: next.length === 1 ? next[0] : null,
         selectedGroupId: null,
+        croppingNodeId: null,
       });
       syncAutoFollow(get, next, null);
     } else {
-      set({
+      set((state) => ({
         selectedNodeIds: [nodeId],
         selectedNodeId: nodeId,
         selectedGroupId: null,
-      });
+        croppingNodeId: state.croppingNodeId === nodeId ? state.croppingNodeId : null,
+      }));
       syncAutoFollow(get, [nodeId], null);
     }
   },
@@ -527,6 +546,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       selectedNodeIds: unique,
       selectedNodeId: unique.length === 1 ? unique[0] : null,
       selectedGroupId: null,
+      croppingNodeId: null,
     });
     syncAutoFollow(get, unique, null);
   },
@@ -536,12 +556,18 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       selectedGroupId: groupId,
       selectedNodeId: null,
       selectedNodeIds: [],
+      croppingNodeId: null,
     });
     syncAutoFollow(get, [], groupId);
   },
 
   clearSelection: () => {
-    set({ selectedNodeId: null, selectedNodeIds: [], selectedGroupId: null });
+    set({
+      selectedNodeId: null,
+      selectedNodeIds: [],
+      selectedGroupId: null,
+      croppingNodeId: null,
+    });
   },
 
   setActiveThread: (threadId) => set({ activeThreadId: threadId, draftPin: null }),
@@ -587,6 +613,20 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   setContextEditorNodeId: (nodeId) =>
     set({ contextEditorTarget: nodeId ? { kind: "node", id: nodeId } : null }),
   setContextEditorTarget: (target) => set({ contextEditorTarget: target }),
+  setCroppingNodeId: (nodeId) =>
+    set((state) => ({
+      croppingNodeId: nodeId,
+      ...(nodeId
+        ? {
+            tool: "select" as const,
+            selectedNodeId: nodeId,
+            selectedNodeIds: [nodeId],
+            selectedGroupId: null,
+            activeThreadId: null,
+            draftPin: null,
+          }
+        : { tool: state.tool }),
+    })),
   requestVideoSeek: (nodeId, timestamp) =>
     set((state) => ({
       videoSeekRequest: {

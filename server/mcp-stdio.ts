@@ -9,6 +9,7 @@ import {
   groupColorSchema,
   historyEntityKindSchema,
   httpUrlSchema,
+  imageCropSchema,
   viewportPresetSchema,
 } from "../shared/schemas.js";
 import type {
@@ -532,7 +533,7 @@ function createProxiedMcpServer(baseActor: ActorContext): McpServer {
 
   server.tool(
     "update_node",
-    "Update an existing node's title, description, content, color, groupId, position, or size.",
+    "Update an existing node's title, description, content, color, groupId, crop (for images: normalized {x,y,width,height} or null to reset), position, or size.",
     {
       nodeId: z.string().min(1),
       title: z.string().optional(),
@@ -540,6 +541,7 @@ function createProxiedMcpServer(baseActor: ActorContext): McpServer {
       content: z.string().optional(),
       color: z.enum(["neutral", "amber", "indigo", "emerald"]).optional(),
       groupId: z.string().nullable().optional(),
+      crop: imageCropSchema.nullable().optional(),
       x: z.number().optional(),
       y: z.number().optional(),
       width: z.number().optional(),

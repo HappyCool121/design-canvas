@@ -8,8 +8,10 @@ import {
   groupColorSchema,
   historyEntityKindSchema,
   httpUrlSchema,
+  imageCropSchema,
   viewportPresetSchema,
 } from "../shared/schemas.js";
+import { getCroppedPixelRect, normalizeImageCrop } from "../shared/crop.js";
 import type { CanvasStore } from "./store.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
@@ -60,7 +62,15 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
   }
   if (node.type === "image") {
     lines.push(`Image path: ${store.getAssetDiskPath(node)}`);
-    lines.push(`Natural size: ${node.naturalWidth}x${node.naturalHeight}px (${node.mimeType})`);
+    const activeCrop = normalizeImageCrop(node.crop);
+    if (activeCrop) {
+      const rect = getCroppedPixelRect(node.naturalWidth, node.naturalHeight, activeCrop);
+      lines.push(
+        `Cropped size: ${rect.width}x${rect.height}px (cropped from ${node.naturalWidth}x${node.naturalHeight}px at left=${rect.left}, top=${rect.top}; ${node.mimeType})`,
+      );
+    } else {
+      lines.push(`Natural size: ${node.naturalWidth}x${node.naturalHeight}px (${node.mimeType})`);
+    }
     lines.push(`Canvas asset URL (usable in HTML prototypes): ${node.assetUrl}`);
   } else if (node.type === "video") {
     lines.push(`Video path: ${store.getAssetDiskPath(node)}`);
@@ -96,11 +106,16 @@ function formatNodeDetails(store: CanvasStore, node: CanvasNode, threads: Commen
       const pctX = (thread.anchor.nx * 100).toFixed(1);
       const pctY = (thread.anchor.ny * 100).toFixed(1);
       let coord = `(${pctX}%, ${pctY}%)`;
-      if (node.type === "image" || node.type === "video") {
+      if (node.type === "image") {
+        const eff = getCroppedPixelRect(node.naturalWidth, node.naturalHeight, node.crop);
+        const pxX = Math.round(thread.anchor.nx * eff.width);
+        const pxY = Math.round(thread.anchor.ny * eff.height);
+        coord += ` / pixel (${pxX}, ${pxY})`;
+      } else if (node.type === "video") {
         const pxX = Math.round(thread.anchor.nx * node.naturalWidth);
         const pxY = Math.round(thread.anchor.ny * node.naturalHeight);
         coord += ` / pixel (${pxX}, ${pxY})`;
-        if (node.type === "video" && thread.anchor.timestamp !== undefined) {
+        if (thread.anchor.timestamp !== undefined) {
           coord += ` @ ${formatVideoTimestamp(thread.anchor.timestamp)} (${thread.anchor.timestamp.toFixed(2)}s)`;
         }
       } else if (node.type === "web-preview") {
@@ -298,12 +313,22 @@ export function createCanvasMcpServer(
                     width: n.width,
                     height: n.height,
                     ...(n.type === "image"
-                      ? {
-                          diskPath: store.getAssetDiskPath(n),
-                          assetUrl: n.assetUrl,
-                          naturalWidth: n.naturalWidth,
-                          naturalHeight: n.naturalHeight,
-                        }
+                      ? (() => {
+                          const activeCrop = normalizeImageCrop(n.crop);
+                          const croppedRect = activeCrop
+                            ? getCroppedPixelRect(n.naturalWidth, n.naturalHeight, activeCrop)
+                            : null;
+                          return {
+                            diskPath: store.getAssetDiskPath(n),
+                            assetUrl: n.assetUrl,
+                            naturalWidth: n.naturalWidth,
+                            naturalHeight: n.naturalHeight,
+                            crop: activeCrop,
+                            ...(croppedRect
+                              ? { croppedWidth: croppedRect.width, croppedHeight: croppedRect.height }
+                              : {}),
+                          };
+                        })()
                       : n.type === "video"
                         ? {
                             diskPath: store.getAssetDiskPath(n),
@@ -846,7 +871,7 @@ export function createCanvasMcpServer(
 
   server.tool(
     "update_node",
-    "Update an existing node's title, description, content (for notes), color, groupId, position, or size.",
+    "Update an existing node's title, description, content (for notes), color, groupId, crop (for images: normalized {x,y,width,height} or null to reset), position, or size.",
     {
       nodeId: z.string().min(1),
       title: z.string().optional(),
@@ -854,6 +879,7 @@ export function createCanvasMcpServer(
       content: z.string().optional(),
       color: z.enum(["neutral", "amber", "indigo", "emerald"]).optional(),
       groupId: z.string().nullable().optional(),
+      crop: imageCropSchema.nullable().optional(),
       x: z.number().optional(),
       y: z.number().optional(),
       width: z.number().optional(),

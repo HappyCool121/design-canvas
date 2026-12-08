@@ -13,7 +13,8 @@ import {
   StickyNote,
   Ungroup,
 } from "lucide-react";
-import type { CanvasGroup, CanvasNode, GroupColor } from "../../shared/types";
+import type { CanvasGroup, CanvasNode, GroupColor, ImageCrop } from "../../shared/types";
+import { normalizeImageCrop } from "../../shared/crop";
 import { FOCUS_COLOR_THEMES, type FocusBadgeInfo } from "../canvas/focusColors";
 import type { CanvasTool } from "../store/useCanvasStore";
 
@@ -279,12 +280,12 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
   const previewThumbnails = members
     .map((m) =>
       m.type === "image"
-        ? { id: m.id, src: m.assetUrl, title: m.title }
+        ? { id: m.id, src: m.assetUrl, title: m.title, crop: normalizeImageCrop(m.crop) }
         : m.type === "video" && m.posterUrl
-          ? { id: m.id, src: m.posterUrl, title: m.title }
+          ? { id: m.id, src: m.posterUrl, title: m.title, crop: null as ImageCrop | null }
           : null,
     )
-    .filter((t): t is { id: string; src: string; title: string } => Boolean(t))
+    .filter((t): t is { id: string; src: string; title: string; crop: ImageCrop | null } => Boolean(t))
     .slice(0, 3);
 
   // Collapsed Compact Card View (unmounts all heavy child nodes & iframes!)
@@ -449,12 +450,29 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                 {previewThumbnails.length > 0 && (
                   <div className="flex -space-x-1.5">
                     {previewThumbnails.map((thumb) => (
-                      <img
+                      <div
                         key={thumb.id}
-                        src={thumb.src}
-                        alt={thumb.title}
-                        className="h-6 w-6 rounded-md object-cover ring-2 ring-white"
-                      />
+                        className="relative h-6 w-6 overflow-hidden rounded-md bg-slate-100 ring-2 ring-white"
+                      >
+                        <img
+                          src={thumb.src}
+                          alt={thumb.title}
+                          style={
+                            thumb.crop
+                              ? {
+                                  position: "absolute",
+                                  width: `${100 / thumb.crop.width}%`,
+                                  height: `${100 / thumb.crop.height}%`,
+                                  left: `${-(thumb.crop.x / thumb.crop.width) * 100}%`,
+                                  top: `${-(thumb.crop.y / thumb.crop.height) * 100}%`,
+                                  maxWidth: "none",
+                                  maxHeight: "none",
+                                }
+                              : undefined
+                          }
+                          className={thumb.crop ? "object-fill" : "h-full w-full object-cover"}
+                        />
+                      </div>
                     ))}
                   </div>
                 )}

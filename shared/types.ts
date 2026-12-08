@@ -52,6 +52,17 @@ export interface BaseNode {
   updatedAt: string;
 }
 
+export interface ImageCrop {
+  /** Normalized left offset in [0, 1) relative to the full original image */
+  x: number;
+  /** Normalized top offset in [0, 1) relative to the full original image */
+  y: number;
+  /** Normalized width in (0, 1] relative to the full original image */
+  width: number;
+  /** Normalized height in (0, 1] relative to the full original image */
+  height: number;
+}
+
 export interface ImageNode extends BaseNode {
   type: "image";
   assetId: string;
@@ -60,6 +71,8 @@ export interface ImageNode extends BaseNode {
   mimeType: string;
   naturalWidth: number;
   naturalHeight: number;
+  /** Optional non-destructive crop rectangle in normalized [0, 1] coordinates */
+  crop?: ImageCrop | null;
 }
 
 export interface VideoNode extends BaseNode {

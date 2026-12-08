@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import sharp from "sharp";
-import type { CommentThread, ImageNode } from "../shared/types.js";
+import type { CommentThread, ImageCrop, ImageNode } from "../shared/types.js";
+import { getCroppedPixelRect, normalizeImageCrop } from "../shared/crop.js";
 
 export interface AnnotatedImageResult {
   buffer: Buffer;
@@ -80,6 +81,7 @@ export async function renderAnnotatedBuffer(params: {
   fallbackMimeType?: string;
   threads: CommentThread[];
   includePins?: boolean;
+  crop?: ImageCrop | null;
 }): Promise<AnnotatedImageResult> {
   const includePins = params.includePins !== false;
   const nodeThreads = params.threads.filter(
@@ -92,11 +94,20 @@ export async function renderAnnotatedBuffer(params: {
     const origW = meta.width || params.fallbackWidth || 800;
     const origH = meta.height || params.fallbackHeight || 600;
 
-    const scale = Math.min(1, MAX_OUTPUT_DIMENSION / Math.max(origW, origH));
-    const targetW = Math.max(1, Math.round(origW * scale));
-    const targetH = Math.max(1, Math.round(origH * scale));
+    const activeCrop = normalizeImageCrop(params.crop);
+    const extractRect = activeCrop ? getCroppedPixelRect(origW, origH, activeCrop) : null;
+    const sourceW = extractRect ? extractRect.width : origW;
+    const sourceH = extractRect ? extractRect.height : origH;
 
-    let pipeline = sharp(params.rawBuffer).resize(targetW, targetH, { fit: "fill" });
+    const scale = Math.min(1, MAX_OUTPUT_DIMENSION / Math.max(sourceW, sourceH));
+    const targetW = Math.max(1, Math.round(sourceW * scale));
+    const targetH = Math.max(1, Math.round(sourceH * scale));
+
+    let pipeline = sharp(params.rawBuffer);
+    if (extractRect) {
+      pipeline = pipeline.extract(extractRect);
+    }
+    pipeline = pipeline.resize(targetW, targetH, { fit: "fill" });
 
     if (includePins && nodeThreads.length > 0) {
       const svg = buildPinsSvgOverlay(targetW, targetH, nodeThreads);
@@ -137,5 +148,6 @@ export async function renderAnnotatedImage(params: {
     fallbackMimeType: params.node.mimeType,
     threads: params.threads,
     includePins: params.includePins,
+    crop: params.node.crop ?? null,
   });
 }

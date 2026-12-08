@@ -432,4 +432,81 @@ describe("CanvasStore", () => {
     expect(reloaded.getCanvas().currentVersion).toBe(fullRes.version.version);
     expect(reloaded.listHistory().entries.length).toBeGreaterThanOrEqual(7);
   });
+
+  it("supports non-destructive image cropping, pin remapping, version history diff, and crop reset", async () => {
+    const dir = makeTempDir();
+    const store = new CanvasStore(dir);
+
+    const pngBuffer = await sharp({
+      create: { width: 1000, height: 800, channels: 4, background: { r: 79, g: 70, b: 229, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const img = await store.addImageNodeFromBuffer({
+      buffer: pngBuffer,
+      filename: "hero-shot.png",
+      mimeType: "image/png",
+      title: "Hero Shot",
+      x: 100,
+      y: 100,
+      width: 500,
+      height: 400,
+    });
+
+    // Drop a pin at (0.5, 0.5) on the full image
+    const thread = store.createThread({
+      anchor: { kind: "node-point", nodeId: img.id, nx: 0.5, ny: 0.5 },
+      body: "Headline alignment",
+      author: "human",
+    });
+
+    // Crop to [0.25..0.75] x [0.25..0.75] — the pin at full (0.5, 0.5) remains centered at (0.5, 0.5)
+    const cropped = store.updateNode(img.id, {
+      x: 225,
+      y: 200,
+      width: 250,
+      height: 200,
+      crop: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+    });
+    expect(cropped?.type === "image" && cropped.crop).toEqual({
+      x: 0.25,
+      y: 0.25,
+      width: 0.5,
+      height: 0.5,
+    });
+
+    const cropVer = store.getCanvas().currentVersion;
+    const detail = store.getVersion(cropVer);
+    expect(detail?.changes.some((c) => c.fields.some((f) => f.field === "crop"))).toBe(true);
+
+    // Move crop to top-right quadrant [0.25..0.75] x [0..0.5] -> pin at full (0.5, 0.5) remaps to (0.5, 1.0)
+    store.updateNode(img.id, {
+      crop: { x: 0.25, y: 0, width: 0.5, height: 0.5 },
+    });
+    const remappedThread = store.getCanvas().threads.find((t) => t.id === thread.id);
+    expect(remappedThread?.anchor.kind).toBe("node-point");
+    if (remappedThread?.anchor.kind === "node-point") {
+      expect(remappedThread.anchor.nx).toBeCloseTo(0.5, 3);
+      expect(remappedThread.anchor.ny).toBeCloseTo(1, 3);
+    }
+
+    const md = store.buildAgentMarkdownContext();
+    expect(md).toContain("cropped to 500x400px from 1000x800px");
+
+    // Reset crop back to full image
+    const reset = store.updateNode(img.id, {
+      x: 100,
+      y: 100,
+      width: 500,
+      height: 400,
+      crop: null,
+    });
+    expect(reset?.type === "image" && reset.crop).toBeNull();
+    const restoredThread = store.getCanvas().threads.find((t) => t.id === thread.id);
+    if (restoredThread?.anchor.kind === "node-point") {
+      expect(restoredThread.anchor.nx).toBeCloseTo(0.5, 3);
+      expect(restoredThread.anchor.ny).toBeCloseTo(0.5, 3);
+    }
+  });
 });
