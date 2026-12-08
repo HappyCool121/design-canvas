@@ -13,11 +13,19 @@ import type {
   OrcaBridgeContext,
 } from "../shared/types.js";
 import { CanvasStore } from "./store.js";
-import { BoardManager } from "./board-manager.js";
+import { BoardManager, type ManagedBoard } from "./board-manager.js";
 import { createApiRouter } from "./routes.js";
 import { attachWebSocketHub, type CanvasWebSocketHub } from "./ws.js";
 import { createCanvasMcpServer } from "./mcp.js";
-import type { ActorContext } from "./sandbox.js";
+import {
+  SandboxError,
+  actorFromCapabilityClaims,
+  createCapabilitySecret,
+  issueCapabilityToken,
+  verifyCapabilityToken,
+  type ActorContext,
+  type CapabilityClaims,
+} from "./sandbox.js";
 
 export interface OrcaServerBridge {
   getContext: () => Promise<OrcaBridgeContext>;
@@ -54,6 +62,8 @@ export interface CanvasAppInstance {
   store: CanvasStore;
   boardManager: BoardManager;
   bridgeToken: string | null;
+  capabilitySecret: string;
+  issueScopedCapability: (claims: Omit<CapabilityClaims, "iat"> & { iat?: number }) => string;
   broadcastTheme: (colorScheme: "light" | "dark", themeMode?: "orca" | "light" | "dark") => void;
   broadcastContext: (context: OrcaBridgeContext) => void;
   broadcastNavigate: (boardId: string, target: CanvasNavigateTarget) => void;
@@ -84,6 +94,30 @@ export function isLoopbackOrigin(origin: string | undefined): boolean {
   }
 }
 
+export function isAllowedBrowserOrigin(
+  origin: string | undefined,
+  options: { actualPort: number | string; allowViteDev?: boolean },
+): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const h = parsed.hostname.toLowerCase();
+    const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+    if (!isLoopback) return false;
+    const originPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+    if (originPort === String(options.actualPort)) {
+      return true;
+    }
+    if (options.allowViteDev && parsed.protocol === "http:" && originPort === "5173") {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function createCanvasApp(options?: {
   store?: CanvasStore;
   boardManager?: BoardManager;
@@ -91,6 +125,7 @@ export function createCanvasApp(options?: {
   serveStaticDist?: boolean;
   staticDistDir?: string;
   orcaBridge?: OrcaServerBridge;
+  capabilitySecret?: string;
 }): CanvasAppInstance {
   const boardManager =
     options?.boardManager ??
@@ -102,6 +137,27 @@ export function createCanvasApp(options?: {
   const app = express();
   const httpServer = http.createServer(app);
   const bridgeToken = options?.orcaBridge ? crypto.randomBytes(24).toString("hex") : null;
+  const capabilitySecret = options?.capabilitySecret?.trim() || createCapabilitySecret();
+  const issueScopedCapability = (claims: Omit<CapabilityClaims, "iat"> & { iat?: number }) =>
+    issueCapabilityToken(capabilitySecret, claims);
+
+  const managedBoards = new Set<ManagedBoard>([defaultBoard]);
+  const trackBoard = (managed: ManagedBoard | null | undefined) => {
+    if (managed) managedBoards.add(managed);
+  };
+
+  const allowViteDev = options?.serveStaticDist === false;
+
+  const getActualPort = (): number => {
+    const addr = httpServer.address();
+    if (addr && typeof addr === "object") {
+      return addr.port;
+    }
+    return Number(process.env.CANVAS_PORT || 4310);
+  };
+
+  const checkAllowedOrigin = (origin: string | undefined): boolean =>
+    isAllowedBrowserOrigin(origin, { actualPort: getActualPort(), allowViteDev });
 
   const getBaseUrl = () => {
     const addr = httpServer.address();
@@ -117,27 +173,104 @@ export function createCanvasApp(options?: {
     return qBoard || hBoard || undefined;
   };
 
-  const resolveRequestBoard = (req: express.Request) => {
+  const extractRawCap = (req: express.Request): string | undefined => {
+    const headerCap = req.header("x-canvas-capability")?.trim();
+    if (headerCap) return headerCap;
+    const authHeader = req.header("authorization")?.trim();
+    if (authHeader && /^bearer\s+/i.test(authHeader)) {
+      const bearer = authHeader.replace(/^bearer\s+/i, "").trim();
+      if (bearer) return bearer;
+    }
+    const queryCap = typeof req.query.cap === "string" ? req.query.cap.trim() : "";
+    return queryCap || undefined;
+  };
+
+  const extractOptionalScopedActor = (
+    req: express.Request,
+  ): { actor?: ActorContext; invalidCapability?: boolean } => {
+    const rawCap = extractRawCap(req);
+    if (rawCap) {
+      const claims = verifyCapabilityToken(capabilitySecret, rawCap);
+      if (!claims) {
+        return { invalidCapability: true };
+      }
+      return { actor: actorFromCapabilityClaims(claims) };
+    }
+    const focusHeader = req.header("x-canvas-focus")?.trim() || undefined;
+    const focusQuery = typeof req.query.focus === "string" ? req.query.focus.trim() || undefined : undefined;
+    const boundFocusSession = focusHeader || focusQuery;
+    if (boundFocusSession) {
+      const agentHeader = req.header("x-canvas-agent")?.trim() || undefined;
+      const agentQuery = typeof req.query.agent === "string" ? req.query.agent.trim() || undefined : undefined;
+      return {
+        actor: {
+          role: "agent",
+          agentName: agentHeader || agentQuery || "Design Agent",
+          boundFocusSession,
+          isHardBound: true,
+        },
+      };
+    }
+    return {};
+  };
+
+  const resolveRequestBoardDetailed = (
+    req: express.Request,
+    boundBoardId?: string,
+  ):
+    | { board: ManagedBoard; errorStatus?: undefined; errorMessage?: undefined }
+    | { board: null; errorStatus: 403 | 404; errorMessage: string } => {
     const explicitRef = extractExplicitBoardRef(req);
+    if (boundBoardId) {
+      const capBoard = boardManager.findBoard(boundBoardId);
+      if (!capBoard) {
+        return { board: null, errorStatus: 404, errorMessage: `Board not found: ${boundBoardId}` };
+      }
+      if (explicitRef) {
+        const expBoard = boardManager.findBoard(explicitRef);
+        if (!expBoard || expBoard.id !== capBoard.id) {
+          return {
+            board: null,
+            errorStatus: 403,
+            errorMessage: `Access denied: capability is bound to board "${capBoard.id}" and cannot access "${explicitRef}".`,
+          };
+        }
+      }
+      trackBoard(capBoard);
+      return { board: capBoard };
+    }
     if (explicitRef) {
-      return boardManager.findBoard(explicitRef);
+      const found = boardManager.findBoard(explicitRef);
+      if (!found) {
+        return { board: null, errorStatus: 404, errorMessage: `Board not found: ${explicitRef}` };
+      }
+      trackBoard(found);
+      return { board: found };
     }
     const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
     if (envBoard) {
       const envMatch = boardManager.findBoard(envBoard);
-      if (envMatch) return envMatch;
+      if (envMatch) {
+        trackBoard(envMatch);
+        return { board: envMatch };
+      }
+      if (!boardManager.isSingleStoreMode()) {
+        return { board: null, errorStatus: 404, errorMessage: `Board not found: ${envBoard}` };
+      }
     }
-    return boardManager.resolveBoard();
+    const resolved = boardManager.resolveBoard();
+    trackBoard(resolved);
+    return { board: resolved };
   };
 
-  // Defense-in-depth: block DNS rebinding & cross-origin browser attacks from external websites
+  // Defense-in-depth: block DNS rebinding & cross-origin browser attacks from other origins/ports
   app.use((req, res, next) => {
     if (!isLoopbackHost(req.header("host"))) {
       res.status(403).json({ error: "Forbidden host" });
       return;
     }
     const origin = req.header("origin");
-    if (origin && !isLoopbackOrigin(origin)) {
+    if (origin && !checkAllowedOrigin(origin)) {
       res.status(403).json({ error: "Forbidden cross-origin request" });
       return;
     }
@@ -147,7 +280,7 @@ export function createCanvasApp(options?: {
   app.use(
     cors({
       origin: (origin, callback) => {
-        if (!origin || isLoopbackOrigin(origin)) {
+        if (!origin || checkAllowedOrigin(origin)) {
           callback(null, true);
         } else {
           callback(null, false);
@@ -172,12 +305,57 @@ export function createCanvasApp(options?: {
     ".avi",
   ]);
 
+  const isAssetReadableByActor = (
+    targetStore: CanvasStore,
+    safeFile: string,
+    actor?: ActorContext,
+  ): "allowed" | "forbidden" => {
+    if (!actor || actor.role === "human") return "allowed";
+    let scopedDoc;
+    try {
+      scopedDoc = targetStore.getScopedCanvas(actor);
+    } catch {
+      return "forbidden";
+    }
+    const isIsolated =
+      scopedDoc.focusSessions.length === 1 && scopedDoc.focusSessions[0]?.restrictionMode === "isolated";
+    if (!isIsolated) return "allowed";
+
+    const nodeOwnsFile = (n: (typeof scopedDoc.nodes)[number]): boolean => {
+      if (n.type === "image") {
+        return path.basename(n.assetUrl) === safeFile;
+      }
+      if (n.type === "video") {
+        return (
+          path.basename(n.assetUrl) === safeFile ||
+          Boolean(n.posterUrl && path.basename(n.posterUrl) === safeFile)
+        );
+      }
+      if (n.type === "web-preview" && n.source.kind === "html") {
+        const needle = `/assets/${safeFile}`;
+        return n.source.html.includes(needle) || Boolean(n.source.css?.includes(needle));
+      }
+      return false;
+    };
+
+    if (scopedDoc.nodes.some(nodeOwnsFile)) {
+      return "allowed";
+    }
+    return "forbidden";
+  };
+
   // Serve uploaded assets for the requested or active board (with fallback across registered boards
-  // ONLY when no explicit board selector was provided).
+  // ONLY when no explicit board selector or scoped actor was provided).
   // Falls through via next() when not an uploaded board asset so express.static can serve Vite's
   // built frontend bundles under /assets/*.js and /assets/*.css.
   app.get("/assets/:filename", (req, res, next) => {
     const safeFile = path.basename(req.params.filename);
+    const { actor, invalidCapability } = extractOptionalScopedActor(req);
+    if (invalidCapability) {
+      res.status(401).send("Invalid or expired capability token");
+      return;
+    }
+
     const sendSafeAsset = (diskPath: string) => {
       const ext = path.extname(diskPath).toLowerCase();
       res.setHeader("X-Content-Type-Options", "nosniff");
@@ -192,50 +370,75 @@ export function createCanvasApp(options?: {
     };
 
     const tryServeFromStore = (targetStore: CanvasStore): "served" | "missing" | "forbidden" => {
+      if (actor && isAssetReadableByActor(targetStore, safeFile, actor) === "forbidden") {
+        return "forbidden";
+      }
       try {
-        const diskPath = targetStore.resolveContainedAssetPath(safeFile);
-        if (!fs.existsSync(diskPath)) return "missing";
-        const stat = fs.statSync(diskPath);
-        if (!stat.isFile()) return "missing";
-        sendSafeAsset(diskPath);
-        return "served";
-      } catch {
+        const opened = targetStore.openContainedAssetFd(safeFile);
+        try {
+          // Descriptor verified containment + isFile + dev/ino; close before Range-capable sendFile
+          const diskPath = opened.diskPath;
+          fs.closeSync(opened.fd);
+          sendSafeAsset(diskPath);
+          return "served";
+        } catch (err) {
+          try {
+            fs.closeSync(opened.fd);
+          } catch {
+            // Ignore close failure
+          }
+          throw err;
+        }
+      } catch (err) {
+        const statusCode =
+          err && typeof err === "object" && "statusCode" in err
+            ? Number((err as { statusCode?: unknown }).statusCode)
+            : 0;
+        if (statusCode === 404) return "missing";
         return "forbidden";
       }
     };
 
     const explicitBoardRef = extractExplicitBoardRef(req);
-    if (explicitBoardRef) {
-      const explicitBoard = boardManager.findBoard(explicitBoardRef);
-      if (!explicitBoard) {
-        res.status(404).send("Board not found");
+    const isScopedRequest = Boolean(actor?.boundBoardId || actor?.isHardBound);
+    const resolved = resolveRequestBoardDetailed(req, actor?.boundBoardId);
+
+    if (explicitBoardRef || isScopedRequest) {
+      if (!resolved.board) {
+        res.status(resolved.errorStatus).send(resolved.errorMessage);
         return;
       }
-      const outcome = tryServeFromStore(explicitBoard.store);
+      const outcome = tryServeFromStore(resolved.board.store);
       if (outcome === "served") return;
       if (outcome === "forbidden") {
-        res.status(403).send("Forbidden asset path");
+        res.status(403).send("Forbidden asset access");
         return;
       }
-      // Explicit board selector was provided: do NOT fall back to searching other boards
+      // Explicit board or scoped actor was provided: do NOT fall back to searching other boards
       res.status(404).send("Asset not found");
       return;
     }
 
-    const primary = resolveRequestBoard(req);
-    if (primary) {
-      const outcome = tryServeFromStore(primary.store);
+    if (resolved.board) {
+      const outcome = tryServeFromStore(resolved.board.store);
       if (outcome === "served") return;
       if (outcome === "forbidden") {
         res.status(403).send("Forbidden asset path");
         return;
       }
+    } else if (process.env.DESIGN_CANVAS_BOARD?.trim()) {
+      // Allow static Vite assets (/assets/index-*.js) to still fall through if dist is served,
+      // otherwise return 404 when no static file matches below.
+      next();
+      return;
     }
-    // Check other boards only when the URL omitted ?board= / X-Canvas-Board
+
+    // Check other boards only when the URL omitted ?board= / X-Canvas-Board / focus / capability
     for (const summary of boardManager.listBoards()) {
-      if (primary && summary.id === primary.id) continue;
+      if (resolved.board && summary.id === resolved.board.id) continue;
       const candidate = boardManager.findBoard(summary.id);
       if (!candidate) continue;
+      trackBoard(candidate);
       const outcome = tryServeFromStore(candidate.store);
       if (outcome === "served") return;
       if (outcome === "forbidden") {
@@ -249,17 +452,33 @@ export function createCanvasApp(options?: {
   // Serve inline HTML website prototypes inside an opaque sandboxed origin (no allow-same-origin)
   // so neither embedded iframes nor top-level navigation can read `/` bridge tokens or call same-origin APIs.
   app.get("/previews/:id", (req, res) => {
-    const managed = resolveRequestBoard(req);
-    if (!managed) {
-      res.status(404).send("Board not found");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    const { actor, invalidCapability } = extractOptionalScopedActor(req);
+    if (invalidCapability) {
+      res.status(401).send("Invalid or expired capability token");
       return;
     }
-    const node = managed.store.getNode(req.params.id);
+    const resolved = resolveRequestBoardDetailed(req, actor?.boundBoardId);
+    if (!resolved.board) {
+      res.status(resolved.errorStatus).send(resolved.errorMessage);
+      return;
+    }
+    let node;
+    try {
+      node = resolved.board.store.getNode(req.params.id, actor);
+    } catch (err) {
+      if (err instanceof SandboxError) {
+        res.status(err.statusCode).send(err.message);
+        return;
+      }
+      res.status(403).send("Access denied");
+      return;
+    }
     if (!node || node.type !== "web-preview" || node.source.kind !== "html") {
       res.status(404).send("Preview not found");
       return;
     }
-    const html = managed.store.renderPreviewHtmlDocument(node);
+    const html = resolved.board.store.renderPreviewHtmlDocument(node);
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -274,6 +493,7 @@ export function createCanvasApp(options?: {
   if (options?.orcaBridge && bridgeToken) {
     const bridge = options.orcaBridge;
     const requireOrcaAuth: express.RequestHandler = (req, res, next) => {
+      res.setHeader("Referrer-Policy", "no-referrer");
       if (!isLoopbackHost(req.header("host"))) {
         res.status(403).json({ error: "Forbidden host" });
         return;
@@ -380,11 +600,12 @@ export function createCanvasApp(options?: {
 
     app.post("/api/orca/selection", requireOrcaAuth, (req, res) => {
       try {
-        const managed = resolveRequestBoard(req);
-        if (!managed) {
-          res.status(404).json({ error: "Board not found" });
+        const resolved = resolveRequestBoardDetailed(req);
+        if (!resolved.board) {
+          res.status(resolved.errorStatus).json({ error: resolved.errorMessage });
           return;
         }
+        const managed = resolved.board;
         const body = (req.body ?? {}) as Partial<CanvasSelectionState>;
         const selection: CanvasSelectionState = {
           boardId: typeof body.boardId === "string" && body.boardId.trim() ? body.boardId : managed.id,
@@ -426,41 +647,81 @@ export function createCanvasApp(options?: {
   }
 
   // REST API
-  app.use("/api", createApiRouter(boardManager, { getBaseUrl, bridgeToken }));
+  app.use(
+    "/api",
+    createApiRouter(boardManager, {
+      getBaseUrl,
+      bridgeToken,
+      capabilitySecret,
+      onBoardAccessed: trackBoard,
+    }),
+  );
 
   // MCP Streamable HTTP endpoint (stateless per request; supports optional scoped focus/agent/board binding)
   const handleMcpPost: express.RequestHandler = async (req, res) => {
+    const rawCap = extractRawCap(req);
+    let verifiedClaims: CapabilityClaims | null = null;
+    if (rawCap) {
+      verifiedClaims = verifyCapabilityToken(capabilitySecret, rawCap);
+      if (!verifiedClaims) {
+        res.status(401).json({
+          jsonrpc: "2.0",
+          error: {
+            code: -32001,
+            message: "Invalid or expired capability token",
+          },
+          id: req.body?.id ?? null,
+        });
+        return;
+      }
+    }
+
     const paramFocus = typeof req.params?.sessionRef === "string" ? req.params.sessionRef : undefined;
     const queryFocus = typeof req.query.focus === "string" ? req.query.focus : undefined;
     const headerFocus = req.header("x-canvas-focus") ?? undefined;
-    const boundFocusSession = (paramFocus || queryFocus || headerFocus)?.trim() || undefined;
+    const boundFocusSession = verifiedClaims
+      ? verifiedClaims.focusSessionId
+      : (paramFocus || queryFocus || headerFocus)?.trim() || undefined;
 
     const queryAgent = typeof req.query.agent === "string" ? req.query.agent : undefined;
     const headerAgent = req.header("x-canvas-agent") ?? undefined;
-    const agentName = (queryAgent || headerAgent)?.trim() || undefined;
+    const agentName = verifiedClaims
+      ? verifiedClaims.agentName || (queryAgent || headerAgent)?.trim() || undefined
+      : (queryAgent || headerAgent)?.trim() || undefined;
 
     const explicitBoardRef = extractExplicitBoardRef(req);
     const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
-    const isBoardHardBound = Boolean(explicitBoardRef || (envBoard && boardManager.findBoard(envBoard)));
+    const boundBoardId = verifiedClaims?.boardId;
+    const isBoardHardBound = Boolean(
+      boundBoardId || explicitBoardRef || (envBoard && !boardManager.isSingleStoreMode()),
+    );
 
-    const managed = resolveRequestBoard(req);
-    if (!managed) {
-      res.status(404).json({
+    const resolved = resolveRequestBoardDetailed(req, boundBoardId);
+    if (!resolved.board) {
+      res.status(resolved.errorStatus).json({
         jsonrpc: "2.0",
         error: {
-          code: -32004,
-          message: `Board not found: ${explicitBoardRef}`,
+          code: resolved.errorStatus === 403 ? -32003 : -32004,
+          message: resolved.errorMessage,
         },
         id: req.body?.id ?? null,
       });
       return;
     }
-    const actor: ActorContext = {
-      role: "agent",
-      agentName,
-      boundFocusSession,
-      isHardBound: Boolean(boundFocusSession),
-    };
+    const managed = resolved.board;
+    const actor: ActorContext = verifiedClaims
+      ? {
+          ...actorFromCapabilityClaims(verifiedClaims),
+          role: "agent",
+          agentName,
+          isHardBound: Boolean(boundFocusSession),
+        }
+      : {
+          role: "agent",
+          agentName,
+          boundFocusSession,
+          isHardBound: Boolean(boundFocusSession),
+        };
 
     const mcpServer = createCanvasMcpServer(managed.store, {
       getBaseUrl,
@@ -527,9 +788,16 @@ export function createCanvasApp(options?: {
         return raw.replace("</head>", `    ${metaTags}\n  </head>`);
       };
 
-      app.get("/", (_req, res) => {
+      const setAppShellSecurityHeaders = (res: express.Response) => {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Frame-Options", "DENY");
+        res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+        res.setHeader("Referrer-Policy", "no-referrer");
+      };
+
+      app.get("/", (_req, res) => {
+        setAppShellSecurityHeaders(res);
         res.send(renderIndexHtml());
       });
       app.use(express.static(distDir, { index: false }));
@@ -546,8 +814,7 @@ export function createCanvasApp(options?: {
           next();
           return;
         }
-        res.setHeader("Content-Type", "text/html; charset=utf-8");
-        res.setHeader("Cache-Control", "no-store");
+        setAppShellSecurityHeaders(res);
         res.send(renderIndexHtml());
       });
     }
@@ -560,9 +827,18 @@ export function createCanvasApp(options?: {
   const wsHub = attachWebSocketHub(httpServer, boardManager, {
     getInitialTheme: options?.orcaBridge ? () => options.orcaBridge!.getTheme() : undefined,
     getInitialContext: options?.orcaBridge ? () => options.orcaBridge!.getContext() : undefined,
+    bridgeToken,
+    capabilitySecret,
+    isAllowedOrigin: checkAllowedOrigin,
+    onBoardAccessed: trackBoard,
   });
 
   const close = async () => {
+    for (const managed of managedBoards) {
+      managed.snapshotCache.dispose();
+      managed.store.dispose();
+    }
+    await Promise.allSettled(Array.from(managedBoards).map((managed) => managed.snapshotCache.drain()));
     await wsHub.close();
     await new Promise<void>((resolve) => {
       if (!httpServer.listening) {
@@ -581,6 +857,8 @@ export function createCanvasApp(options?: {
     store,
     boardManager,
     bridgeToken,
+    capabilitySecret,
+    issueScopedCapability,
     broadcastTheme: wsHub.broadcastTheme,
     broadcastContext: wsHub.broadcastContext,
     broadcastNavigate: wsHub.broadcastNavigate,

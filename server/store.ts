@@ -2,7 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { nanoid } from "nanoid";
-import { detectImageFormat, isValidImageBuffer, probeImageDimensions, type SupportedImageFormat } from "./image-meta.js";
+import {
+  detectImageFormat,
+  isValidImageBuffer,
+  verifyImageBuffer,
+  type SupportedImageFormat,
+} from "./image-meta.js";
 import {
   VIEWPORT_PRESET_SIZES,
   type AgentActivityEvent,
@@ -297,6 +302,17 @@ export class CanvasStore {
   private readonly events = new EventEmitter();
   private doc: CanvasDocument;
   private disposed = false;
+  private allowedImportRoots: string[] = [];
+  private readonly revertIdempotencyCache = new Map<
+    string,
+    {
+      document: CanvasDocument;
+      version: CanvasVersionSummary;
+      affectedWebPreviewIds: string[];
+      skippedConflicts: RevertSkippedConflict[];
+      conflicts: RevertSkippedConflict[];
+    }
+  >();
 
   public dispose(): void {
     this.disposed = true;
@@ -306,12 +322,25 @@ export class CanvasStore {
     return this.disposed;
   }
 
-  constructor(dataDir?: string, options?: { boardId?: string; defaultName?: string }) {
+  public setAllowedImportRoots(roots: string[]): void {
+    this.allowedImportRoots = roots
+      .map((r) => r.trim())
+      .filter((r) => r.length > 0)
+      .map((r) => path.resolve(r));
+  }
+
+  constructor(
+    dataDir?: string,
+    options?: { boardId?: string; defaultName?: string; allowedImportRoots?: string[] },
+  ) {
     this.boardId = options?.boardId?.trim() || "default";
     this.defaultName = options?.defaultName?.trim() || "Untitled Design Board";
     this.dataDir = path.resolve(dataDir || process.env.CANVAS_DATA_DIR || path.join(process.cwd(), "data"));
     this.assetsDir = path.join(this.dataDir, "assets");
     this.docPath = path.join(this.dataDir, "canvas.json");
+    if (options?.allowedImportRoots) {
+      this.setAllowedImportRoots(options.allowedImportRoots);
+    }
     fs.mkdirSync(this.assetsDir, { recursive: true });
     this.history = new HistoryManager(this.dataDir);
     this.doc = this.loadFromDisk();
@@ -346,6 +375,9 @@ export class CanvasStore {
    * incoming content actually differs from the live document.
    */
   public hydrateDocument(incoming: Partial<CanvasDocument>, options?: { recordHistory?: boolean }): CanvasDocument {
+    if (this.disposed) {
+      throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
+    }
     const normalized = normalizeCanvasDocument(incoming, this.boardId, this.defaultName);
     const beforeDoc = structuredClone(this.doc);
     const changes = computeDocumentChanges(beforeDoc, normalized);
@@ -390,6 +422,7 @@ export class CanvasStore {
   }
 
   private saveToDisk(doc: CanvasDocument): void {
+    if (this.disposed) return;
     fs.mkdirSync(this.dataDir, { recursive: true });
     const tmpPath = `${this.docPath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(doc, null, 2), "utf-8");
@@ -410,6 +443,9 @@ export class CanvasStore {
       minVersion?: number;
     },
   ): { doc: CanvasDocument; version: CanvasVersionSummary | null } {
+    if (this.disposed) {
+      throw createHttpError(`Canvas store "${this.boardId}" has been disposed.`, 409);
+    }
     syncLegacyFocusProjection(this.doc);
     this.doc.updatedAt = new Date().toISOString();
 
@@ -641,6 +677,44 @@ export class CanvasStore {
     return realTarget;
   }
 
+  public openContainedAssetFd(filename: string): {
+    fd: number;
+    diskPath: string;
+    stat: fs.Stats;
+    fileKey: string;
+  } {
+    const safeName = path.basename(filename);
+    const diskPath = this.resolveContainedAssetPath(safeName);
+    if (!fs.existsSync(diskPath)) {
+      throw createHttpError(`Asset not found: ${safeName}`, 404);
+    }
+    const fd = fs.openSync(diskPath, "r");
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) {
+        throw createHttpError(`Asset is not a regular file: ${safeName}`, 403);
+      }
+      const realAssetsDir = fs.realpathSync(this.assetsDir);
+      const realDiskPath = fs.realpathSync(diskPath);
+      if (!isPathInsideDir(realAssetsDir, realDiskPath)) {
+        throw createHttpError(`Asset symlink escapes board assets directory: ${safeName}`, 403);
+      }
+      const pathStat = fs.statSync(realDiskPath);
+      if (pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) {
+        throw createHttpError(`Asset changed concurrently during open: ${safeName}`, 409);
+      }
+      const fileKey = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+      return { fd, diskPath: realDiskPath, stat, fileKey };
+    } catch (err) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close failure
+      }
+      throw err;
+    }
+  }
+
   public getAssetDiskPath(node: ImageNode | VideoNode): string {
     const fileName = path.basename(node.assetUrl);
     return this.resolveContainedAssetPath(fileName);
@@ -652,7 +726,7 @@ export class CanvasStore {
     return this.resolveContainedAssetPath(fileName);
   }
 
-  private resolveValidatedImportFile(filePath: string, kindLabel: string): { realPath: string; stat: fs.Stats } {
+  public resolveContainedImportPath(filePath: string, kindLabel = "Import"): { realPath: string; stat: fs.Stats } {
     const rawResolved = path.resolve(filePath);
     if (!fs.existsSync(rawResolved)) {
       throw createHttpError(`${kindLabel} file not found: ${rawResolved}`, 404);
@@ -671,22 +745,38 @@ export class CanvasStore {
     if (!stat.isFile()) {
       throw createHttpError(`${kindLabel} path is not a regular file: ${realPath}`, 400);
     }
-    const importRoot = process.env.CANVAS_IMPORT_ROOT?.trim();
-    if (importRoot) {
-      let realRoot: string;
-      try {
-        realRoot = fs.realpathSync(path.resolve(importRoot));
-      } catch {
-        throw createHttpError(`Configured CANVAS_IMPORT_ROOT does not exist: ${importRoot}`, 403);
+
+    const envRootRaw = process.env.CANVAS_IMPORT_ROOT?.trim() || "";
+    const envImportRoots = envRootRaw
+      ? envRootRaw
+          .split(path.delimiter)
+          .map((r) => r.trim())
+          .filter(Boolean)
+      : [];
+    const configuredRoots = [...this.allowedImportRoots, ...envImportRoots];
+    if (configuredRoots.length > 0) {
+      const resolvedRoots: string[] = [];
+      for (const root of configuredRoots) {
+        try {
+          resolvedRoots.push(fs.realpathSync(path.resolve(root)));
+        } catch {
+          // Ignore individual missing roots unless none resolve
+        }
       }
-      if (!isPathInsideDir(realRoot, realPath)) {
-        throw createHttpError(
-          `${kindLabel} path "${realPath}" is outside allowed CANVAS_IMPORT_ROOT`,
-          403,
-        );
+      if (resolvedRoots.length === 0) {
+        throw createHttpError(`Configured CANVAS_IMPORT_ROOT does not exist: ${envRootRaw || configuredRoots[0]}`, 403);
+      }
+      const allowed = resolvedRoots.some((realRoot) => isPathInsideDir(realRoot, realPath));
+      if (!allowed) {
+        const label = envImportRoots.length > 0 ? "CANVAS_IMPORT_ROOT" : "allowed import roots";
+        throw createHttpError(`${kindLabel} path "${realPath}" is outside allowed ${label}`, 403);
       }
     }
     return { realPath, stat };
+  }
+
+  private resolveValidatedImportFile(filePath: string, kindLabel: string): { realPath: string; stat: fs.Stats } {
+    return this.resolveContainedImportPath(filePath, kindLabel);
   }
 
   private cleanupNodeAssets(node: CanvasNode): void {
@@ -836,20 +926,36 @@ export class CanvasStore {
         400,
       );
     }
-    const { mimeType, ext } = FORMAT_TO_IMAGE_META[detectedFormat];
+
+    let verified: Awaited<ReturnType<typeof verifyImageBuffer>>;
+    try {
+      verified = await verifyImageBuffer(params.buffer);
+    } catch (err) {
+      throw createHttpError(
+        `Uploaded image "${params.filename}" failed decode verification: ${err instanceof Error ? err.message : String(err)}`,
+        400,
+      );
+    }
+
+    if (this.disposed) {
+      throw createHttpError(`Canvas store "${this.boardId}" was disposed before image import could commit.`, 409);
+    }
+    const liveGroupId =
+      params.groupId && this.doc.groups.some((g) => g.id === params.groupId) ? params.groupId : null;
+    const { autoAddToSessionId: liveAutoAddToSessionId } = assertCanCreate(this.doc, effectiveActor, {
+      kind: "node",
+      groupId: liveGroupId,
+    });
+
+    const { mimeType, ext } = FORMAT_TO_IMAGE_META[verified.format];
     const assetId = nanoid(12);
     const storedFileName = `${assetId}${ext}`;
     const fullPath = path.join(this.assetsDir, storedFileName);
 
     fs.writeFileSync(fullPath, params.buffer);
 
-    let naturalWidth = 800;
-    let naturalHeight = 600;
-    const probed = probeImageDimensions(params.buffer);
-    if (probed && probed.width > 0 && probed.height > 0) {
-      naturalWidth = probed.width;
-      naturalHeight = probed.height;
-    }
+    const naturalWidth = verified.width;
+    const naturalHeight = verified.height;
 
     const fitted = fitInitialCanvasSize(naturalWidth, naturalHeight);
     const width = params.width ?? fitted.width;
@@ -870,7 +976,7 @@ export class CanvasStore {
       width,
       height,
       zIndex: this.nextZIndex(),
-      ...(params.groupId ? { groupId: params.groupId } : {}),
+      ...(liveGroupId ? { groupId: liveGroupId } : {}),
       createdBy,
       createdByName: params.createdByName || effectiveActor.agentName || defaultAuthorName(createdBy),
       createdAt: now,
@@ -884,7 +990,7 @@ export class CanvasStore {
     };
 
     this.doc.nodes.push(node);
-    this.autoJoinFocusSession(autoAddToSessionId, { nodeId: node.id });
+    this.autoJoinFocusSession(liveAutoAddToSessionId ?? autoAddToSessionId, { nodeId: node.id });
     this.commit(beforeDoc, { action: "node:created", actor: effectiveActor });
     return structuredClone(node);
   }
@@ -1481,25 +1587,69 @@ export class CanvasStore {
   /**
    * Renders an inline HTML prototype with local `/assets/<filename>` URLs inlined as data URIs
    * so it can render offline inside zero-network isolated plugin frames via `<iframe srcDoc>`.
+   * Deduplicates asset reads/encoding and enforces an aggregate byte budget across the document.
    */
-  public renderInlineSrcDocHtml(node: WebPreviewNode): string {
-    const html = this.renderPreviewHtmlDocument(node);
-    const MAX_INLINE_BYTES = 10 * 1024 * 1024;
-    return html.replace(/(["'(])\/assets\/([a-zA-Z0-9._-]+)(["')])/g, (full, open, fileName, close) => {
-      try {
-        const safeName = path.basename(fileName);
-        const diskPath = this.resolveContainedAssetPath(safeName);
-        if (!fs.existsSync(diskPath)) return full;
-        const stat = fs.statSync(diskPath);
-        if (!stat.isFile() || stat.size > MAX_INLINE_BYTES) return full;
-        const ext = path.extname(safeName).toLowerCase();
-        const mime = EXT_TO_MIME[ext] || "application/octet-stream";
-        const b64 = fs.readFileSync(diskPath).toString("base64");
-        return `${open}data:${mime};base64,${b64}${close}`;
-      } catch {
+  public renderPreviewHtmlWithStats(
+    node: WebPreviewNode,
+    options?: { maxTotalInlinedBytes?: number },
+  ): { html: string; totalBytes: number; omittedAssets: number } {
+    const baseHtml = this.renderPreviewHtmlDocument(node);
+    const MAX_TOTAL_INLINED_BYTES = options?.maxTotalInlinedBytes ?? 512 * 1024;
+    const encodedCache = new Map<string, { dataUri: string; encodedBytes: number } | null>();
+    let totalInlinedBytes = 0;
+    let omittedAssets = 0;
+
+    const html = baseHtml.replace(/(["'(])\/assets\/([a-zA-Z0-9._-]+)(["')])/g, (full, open, fileName, close) => {
+      const safeName = path.basename(fileName);
+      let cached = encodedCache.get(safeName);
+      if (cached === undefined) {
+        try {
+          const opened = this.openContainedAssetFd(safeName);
+          try {
+            // Skip reading/base64-encoding files whose base64 representation alone exceeds the total budget
+            const estimatedB64Bytes = Math.ceil(opened.stat.size / 3) * 4;
+            if (estimatedB64Bytes > MAX_TOTAL_INLINED_BYTES) {
+              cached = { dataUri: "", encodedBytes: estimatedB64Bytes };
+            } else {
+              const buf = Buffer.allocUnsafe(opened.stat.size);
+              let offset = 0;
+              while (offset < opened.stat.size) {
+                const n = fs.readSync(opened.fd, buf, offset, opened.stat.size - offset, offset);
+                if (n <= 0) break;
+                offset += n;
+              }
+              const ext = path.extname(safeName).toLowerCase();
+              const mime = EXT_TO_MIME[ext] || "application/octet-stream";
+              const dataUri = `data:${mime};base64,${buf.subarray(0, offset).toString("base64")}`;
+              cached = { dataUri, encodedBytes: Buffer.byteLength(dataUri, "utf-8") };
+            }
+          } finally {
+            fs.closeSync(opened.fd);
+          }
+        } catch {
+          cached = null;
+        }
+        encodedCache.set(safeName, cached);
+      }
+
+      if (!cached) return full;
+      if (!cached.dataUri || totalInlinedBytes + cached.encodedBytes > MAX_TOTAL_INLINED_BYTES) {
+        omittedAssets += 1;
         return full;
       }
+      totalInlinedBytes += cached.encodedBytes;
+      return `${open}${cached.dataUri}${close}`;
     });
+
+    return {
+      html,
+      totalBytes: Buffer.byteLength(html, "utf-8"),
+      omittedAssets,
+    };
+  }
+
+  public renderInlineSrcDocHtml(node: WebPreviewNode): string {
+    return this.renderPreviewHtmlWithStats(node).html;
   }
 
   public updateNode(nodeId: string, patch: UpdateNodeInput, actor?: ActorContext): CanvasNode | null {
@@ -1576,6 +1726,17 @@ export class CanvasStore {
       if (patch.source !== undefined) {
         node.source = patch.source;
         shouldBump = true;
+      } else if (patch.sourcePatch !== undefined && node.source.kind === "html") {
+        const nextHtml = patch.sourcePatch.html !== undefined ? patch.sourcePatch.html : node.source.html;
+        const nextCss = patch.sourcePatch.css !== undefined ? patch.sourcePatch.css : node.source.css;
+        if (nextHtml !== node.source.html || nextCss !== node.source.css) {
+          node.source = {
+            kind: "html",
+            html: nextHtml,
+            ...(nextCss !== undefined ? { css: nextCss } : {}),
+          };
+          shouldBump = true;
+        }
       }
       if (patch.viewportPreset !== undefined) {
         node.viewportPreset = patch.viewportPreset;
@@ -1609,6 +1770,7 @@ export class CanvasStore {
       patch.description === undefined &&
       patch.content === undefined &&
       patch.source === undefined &&
+      patch.sourcePatch === undefined &&
       patch.crop === undefined &&
       patch.width === undefined &&
       patch.height === undefined;
@@ -2439,6 +2601,19 @@ export class CanvasStore {
     skippedConflicts: RevertSkippedConflict[];
     conflicts: RevertSkippedConflict[];
   } {
+    const idempotencyKey = input.idempotencyKey?.trim();
+    const scopedIdemKey = idempotencyKey
+      ? `${actor?.role ?? "human"}:${actor?.boundFocusSession ?? ""}:${targetVersion}:${idempotencyKey}`
+      : null;
+    if (scopedIdemKey) {
+      const cached = this.revertIdempotencyCache.get(scopedIdemKey);
+      if (cached) {
+        return structuredClone(cached);
+      }
+    }
+
+    this.assertExpectedVersion(input.expectedHeadVersion);
+
     const targetDetail = this.history.getVersion(targetVersion, { includeSnapshot: true });
     if (!targetDetail) {
       throw new Error(`Version v${targetVersion} not found`);
@@ -2525,13 +2700,23 @@ export class CanvasStore {
       forceRecord: true,
     });
 
-    return {
+    const result = {
       document: this.getCanvas(actor),
       version: version!,
       affectedWebPreviewIds: built.affectedWebPreviewIds,
       skippedConflicts: built.skippedConflicts,
       conflicts: built.skippedConflicts,
     };
+
+    if (scopedIdemKey) {
+      if (this.revertIdempotencyCache.size >= 32) {
+        const oldestKey = this.revertIdempotencyCache.keys().next().value;
+        if (oldestKey !== undefined) this.revertIdempotencyCache.delete(oldestKey);
+      }
+      this.revertIdempotencyCache.set(scopedIdemKey, structuredClone(result));
+    }
+
+    return result;
   }
 
   // ==================== Markdown Context Export ====================
@@ -2585,10 +2770,11 @@ export class CanvasStore {
         lines.push(`  > ${contentLine}`);
       }
     } else if (node.type === "web-preview") {
+      const previewUrl = `/previews/${encodeURIComponent(node.id)}?board=${encodeURIComponent(this.boardId)}&rev=${node.revision}`;
       const sourceDesc =
         node.source.kind === "url"
           ? `Live URL \`${node.source.url}\``
-          : `Inline HTML Prototype (\`/previews/${node.id}\`, rev ${node.revision})`;
+          : `Inline HTML Prototype (\`${previewUrl}\`, rev ${node.revision})`;
       lines.push(
         `- **Web Preview:** ${sourceDesc} | Viewport: ${node.viewportWidth}x${node.viewportHeight} (${node.viewportPreset})`,
       );

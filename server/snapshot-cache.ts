@@ -16,8 +16,9 @@ export interface CachedSnapshotResult {
 export class SnapshotCache {
   public readonly snapshotsDir: string;
   private readonly inflight = new Map<string, Promise<CachedSnapshotResult>>();
+  private readonly activeBakes = new Set<Promise<unknown>>();
   private activeCount = 0;
-  private readonly waitQueue: Array<() => void> = [];
+  private readonly waitQueue: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private disposed = false;
 
   constructor(dataDir: string) {
@@ -31,7 +32,17 @@ export class SnapshotCache {
 
   public dispose(): void {
     this.disposed = true;
+    const err = new Error("SnapshotCache disposed");
+    while (this.waitQueue.length > 0) {
+      const waiter = this.waitQueue.shift();
+      waiter?.reject(err);
+    }
     this.inflight.clear();
+  }
+
+  public async drain(): Promise<void> {
+    if (this.activeBakes.size === 0) return;
+    await Promise.allSettled(Array.from(this.activeBakes));
   }
 
   private sanitizeId(id: string): string {
@@ -50,25 +61,37 @@ export class SnapshotCache {
   }
 
   private async acquireSlot(): Promise<void> {
+    if (this.disposed) {
+      throw new Error("SnapshotCache disposed");
+    }
     if (this.activeCount < MAX_CONCURRENT_BAKES) {
       this.activeCount++;
       return;
     }
-    await new Promise<void>((resolve) => {
-      this.waitQueue.push(() => {
-        this.activeCount++;
-        resolve();
+    await new Promise<void>((resolve, reject) => {
+      this.waitQueue.push({
+        resolve: () => {
+          if (this.disposed) {
+            reject(new Error("SnapshotCache disposed"));
+            return;
+          }
+          this.activeCount++;
+          resolve();
+        },
+        reject,
       });
     });
   }
 
   private releaseSlot(): void {
     this.activeCount = Math.max(0, this.activeCount - 1);
+    if (this.disposed) return;
     const next = this.waitQueue.shift();
-    if (next) next();
+    if (next) next.resolve();
   }
 
   private cleanupOlderForNode(nodeId: string, keepFilename?: string): void {
+    if (this.disposed) return;
     const prefix = `${this.sanitizeId(nodeId)}-rev`;
     try {
       const entries = fs.readdirSync(this.snapshotsDir);
@@ -87,6 +110,7 @@ export class SnapshotCache {
   }
 
   public invalidateNode(nodeId: string): void {
+    if (this.disposed) return;
     this.cleanupOlderForNode(nodeId);
   }
 
@@ -96,6 +120,9 @@ export class SnapshotCache {
     forceRefresh?: boolean;
     waitBudgetMs?: number;
   }): Promise<CachedSnapshotResult> {
+    if (this.disposed) {
+      throw new Error("SnapshotCache disposed");
+    }
     const cacheKey = this.getCacheKey(params.node);
     const filePath = this.getSnapshotPath(cacheKey);
     const safeW = Math.max(240, Math.min(2560, Math.round(params.node.viewportWidth)));
@@ -127,6 +154,9 @@ export class SnapshotCache {
     const bakePromise = (async (): Promise<CachedSnapshotResult> => {
       await this.acquireSlot();
       try {
+        if (this.disposed) {
+          throw new Error("SnapshotCache disposed");
+        }
         // Double-check disk cache after waiting in semaphore queue
         if (!params.forceRefresh && fs.existsSync(filePath)) {
           const cached = fs.readFileSync(filePath);
@@ -148,6 +178,11 @@ export class SnapshotCache {
           waitBudgetMs: params.waitBudgetMs ?? 2000,
         });
 
+        // Fence disk writes: NEVER write PNGs or recreate snapshotsDir after dispose()
+        if (this.disposed) {
+          throw new Error("SnapshotCache disposed");
+        }
+
         fs.mkdirSync(this.snapshotsDir, { recursive: true });
         const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
         fs.writeFileSync(tmpPath, shot.buffer);
@@ -166,6 +201,11 @@ export class SnapshotCache {
         this.inflight.delete(inflightKey);
       }
     })();
+
+    this.activeBakes.add(bakePromise);
+    bakePromise.finally(() => {
+      this.activeBakes.delete(bakePromise);
+    }).catch(() => {});
 
     this.inflight.set(inflightKey, bakePromise);
     return bakePromise;

@@ -7,8 +7,15 @@ import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { CanvasStore } from "./store.js";
 import { BoardManager } from "./board-manager.js";
-import { createCanvasApp, isLoopbackOrigin } from "./app.js";
-import { HUMAN_ACTOR, SandboxError, type ActorContext } from "./sandbox.js";
+import { createCanvasApp, isAllowedBrowserOrigin, isLoopbackOrigin } from "./app.js";
+import {
+  HUMAN_ACTOR,
+  SandboxError,
+  createCapabilitySecret,
+  issueCapabilityToken,
+  verifyCapabilityToken,
+  type ActorContext,
+} from "./sandbox.js";
 import type { ServerWsMessage } from "../shared/types.js";
 
 const tempDirs: string[] = [];
@@ -396,7 +403,14 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       expect((await fetch(`${baseUrl}/api/canvas?board=does-not-exist`)).status).toBe(404);
       expect((await fetch(`${baseUrl}/api/health?board=does-not-exist`)).status).toBe(404);
       expect((await fetch(`${baseUrl}/previews/${previewNode.id}?board=does-not-exist`)).status).toBe(404);
-      expect((await fetch(`${baseUrl}/api/boards/does-not-exist/activate`, { method: "POST" })).status).toBe(404);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/boards/does-not-exist/activate`, {
+            method: "POST",
+            headers: { "X-Orca-Bridge-Token": bridgeToken },
+          })
+        ).status,
+      ).toBe(404);
       expect(boardManager.listBoards().length).toBe(boardsBefore);
 
       // P2-01: Single-store standalone mode rejects POST /api/boards and POST /api/boards/:id/activate with 400
@@ -439,18 +453,26 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
         }),
       ).rejects.toThrow();
 
-      // P2-03: Unknown explicit ?board= on WS closes with 4004
+      // P2-03: Unknown explicit ?board= on authenticated Orca WS closes with 4004
       const closeCode = await new Promise<number>((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?board=nonexistent-board`);
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(bridgeToken)}&board=nonexistent-board`,
+        );
         ws.once("close", (code) => resolve(code));
         ws.once("error", reject);
       });
       expect(closeCode).toBe(4004);
 
-      // P1-02 (WS): Isolated focus-scoped WS receives ONLY isolated items on initial sync AND broadcasts
+      // P1-02 / H2 (WS): Isolated focus-scoped WS (authenticated with signed capability) receives ONLY isolated items on initial sync AND broadcasts
+      const isoCap = appInstance.issueScopedCapability({
+        role: "agent",
+        boardId: boardA.id,
+        focusSessionId: isoSession.id,
+        agentName: "iso-ws-agent",
+      });
       const isoWsMsgs: ServerWsMessage[] = [];
       const isoWs = new WebSocket(
-        `ws://127.0.0.1:${port}/ws?board=${encodeURIComponent(boardA.id)}&focus=${encodeURIComponent(isoSession.name)}`,
+        `ws://127.0.0.1:${port}/ws?cap=${encodeURIComponent(isoCap)}`,
       );
       await new Promise<void>((resolve, reject) => {
         isoWs.once("message", (raw) => {
@@ -486,7 +508,9 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       // P2-03: WS alias (?board=Alpha Board) tags canonical ID and receives live updates;
       // follow-active WS (no ?board=) atomically resnapshots when active board switches to Beta Board!
       const aliasMsgs: ServerWsMessage[] = [];
-      const aliasWs = new WebSocket(`ws://127.0.0.1:${port}/ws?board=${encodeURIComponent("Alpha Board")}`);
+      const aliasWs = new WebSocket(
+        `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(bridgeToken)}&board=${encodeURIComponent("Alpha Board")}`,
+      );
       await new Promise<void>((resolve, reject) => {
         aliasWs.once("message", (raw) => {
           aliasMsgs.push(JSON.parse(String(raw)) as ServerWsMessage);
@@ -499,7 +523,7 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       });
 
       const followMsgs: ServerWsMessage[] = [];
-      const followWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      const followWs = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(bridgeToken)}`);
       await new Promise<void>((resolve, reject) => {
         followWs.once("message", (raw) => {
           followMsgs.push(JSON.parse(String(raw)) as ServerWsMessage);
@@ -539,6 +563,302 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
     } finally {
       await appInstance.close();
       await singleApp.close();
+    }
+  }, 20_000);
+
+  it("H1 / H2 / H5-WS / M3 / M11: enforces app-shell anti-framing headers, signed capabilities, strict CORS, scoped media, Orca WS auth, fileWriteError broadcasts, and fail-closed DESIGN_CANVAS_BOARD", async () => {
+    // Unit check signed capability token issuance, verification, tamper rejection, and expiry
+    const secret = createCapabilitySecret();
+    const validTok = issueCapabilityToken(secret, {
+      role: "agent",
+      boardId: "board_a",
+      focusSessionId: "sess_1",
+      agentName: "codex",
+    });
+    expect(verifyCapabilityToken(secret, validTok)).toMatchObject({
+      role: "agent",
+      boardId: "board_a",
+      focusSessionId: "sess_1",
+      agentName: "codex",
+    });
+    expect(verifyCapabilityToken(secret, `${validTok}tamper`)).toBeNull();
+    expect(verifyCapabilityToken("wrong-secret", validTok)).toBeNull();
+    const expiredTok = issueCapabilityToken(secret, {
+      role: "agent",
+      iat: 1000,
+      exp: 1001,
+    });
+    expect(verifyCapabilityToken(secret, expiredTok)).toBeNull();
+
+    // Unit check isAllowedBrowserOrigin
+    expect(isAllowedBrowserOrigin("http://127.0.0.1:4310", { actualPort: 4310, allowViteDev: false })).toBe(true);
+    expect(isAllowedBrowserOrigin("http://localhost:4310", { actualPort: 4310, allowViteDev: false })).toBe(true);
+    expect(isAllowedBrowserOrigin("http://localhost:9999", { actualPort: 4310, allowViteDev: true })).toBe(false);
+    expect(isAllowedBrowserOrigin("http://localhost:5173", { actualPort: 4310, allowViteDev: true })).toBe(true);
+    expect(isAllowedBrowserOrigin("http://localhost:5173", { actualPort: 4310, allowViteDev: false })).toBe(false);
+
+    const rootDir = makeTempDir();
+    const distDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(distDir, "index.html"),
+      "<!doctype html><html><head><title>Canvas</title></head><body><div id='root'></div></body></html>",
+    );
+
+    const boardManager = new BoardManager({ rootDir });
+    const wsDir = makeTempDir();
+    const backingFile = path.join(wsDir, "board-a.canvas.json");
+    const boardA = boardManager.createBoard({ name: "Alpha", filePath: backingFile, setActive: true });
+    const boardB = boardManager.createBoard({ name: "Beta", setActive: false });
+
+    const pngBuf = await sharp({
+      create: { width: 20, height: 20, channels: 4, background: { r: 20, g: 30, b: 40, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const hiddenImg = await boardA.store.addImageNodeFromBuffer({ buffer: pngBuf, filename: "secret.png" });
+    const visibleImg = await boardA.store.addImageNodeFromBuffer({ buffer: pngBuf, filename: "visible.png" });
+    const hiddenPreview = boardA.store.addWebPreviewNode({
+      title: "Secret Preview",
+      source: { kind: "html", html: "<h1>Secret</h1>" },
+    });
+    const visiblePreview = boardA.store.addWebPreviewNode({
+      title: "Visible Preview",
+      source: { kind: "html", html: "<h1>Visible</h1>" },
+    });
+
+    const isoSession = boardA.store.createFocusSession({
+      name: "Isolated Lane",
+      nodeIds: [visibleImg.id, visiblePreview.id],
+      restrictionMode: "isolated",
+      allowCreate: false,
+    });
+
+    const appInstance = createCanvasApp({
+      boardManager,
+      serveStaticDist: true,
+      staticDistDir: distDir,
+      orcaBridge: {
+        getContext: async () => ({
+          inOrca: true,
+          workspace: null,
+          activeBoardId: boardManager.getActiveBoardId(),
+          boards: boardManager.listBoards(),
+          agents: [],
+          themeScheme: "light",
+          themeMode: "orca",
+          defaultOpenMode: "embedded-browser",
+          defaultAgent: "claude",
+          serverPort: 0,
+          mcpUrl: "",
+          browserUseAvailable: false,
+        }),
+        getTheme: () => ({ colorScheme: "light", themeMode: "orca" }),
+        launchAgent: async () => ({ terminalId: "t1" }),
+        sendToAgent: async () => ({ accepted: true }),
+        focusTerminal: async () => ({ focused: true }),
+        openBoardInEditor: async () => ({ opened: false }),
+        openBoardInBrowser: async () => ({ opened: false, url: "" }),
+      },
+    });
+    await new Promise<void>((resolve) => appInstance.httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = appInstance.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const bridgeToken = appInstance.bridgeToken!;
+
+    const isoCap = appInstance.issueScopedCapability({
+      role: "agent",
+      boardId: boardA.id,
+      focusSessionId: isoSession.id,
+      agentName: "iso-agent",
+    });
+
+    const prevEnvBoard = process.env.DESIGN_CANVAS_BOARD;
+    try {
+      // H1: GET / and SPA fallback send X-Frame-Options: DENY, CSP frame-ancestors 'none', Referrer-Policy: no-referrer
+      const rootRes = await fetch(`${baseUrl}/`);
+      expect(rootRes.status).toBe(200);
+      expect(rootRes.headers.get("x-frame-options")).toBe("DENY");
+      expect(rootRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      expect(rootRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+      const orcaCtxRes = await fetch(`${baseUrl}/api/orca/context`, {
+        headers: { "X-Orca-Bridge-Token": bridgeToken },
+      });
+      expect(orcaCtxRes.status).toBe(200);
+      expect(orcaCtxRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+      // H2: Strict CORS rejects http://localhost:9999 and (in prod mode) http://localhost:5173, allows exact port
+      const badOriginRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { Origin: "http://localhost:9999" },
+      });
+      expect(badOriginRes.status).toBe(403);
+      const viteInProdRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { Origin: "http://localhost:5173" },
+      });
+      expect(viteInProdRes.status).toBe(403);
+      const samePortOriginRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { Origin: `http://127.0.0.1:${port}` },
+      });
+      expect(samePortOriginRes.status).toBe(200);
+
+      // H2: Board admin endpoints reject agents with 403 and unauthenticated Orca callers with 401
+      const agentCreateBoard = await fetch(`${baseUrl}/api/boards`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Canvas-Capability": isoCap,
+        },
+        body: JSON.stringify({ name: "Rogue Board" }),
+      });
+      expect(agentCreateBoard.status).toBe(403);
+
+      const agentDeleteBoard = await fetch(`${baseUrl}/api/boards/${encodeURIComponent(boardB.id)}`, {
+        method: "DELETE",
+        headers: { "X-Canvas-Actor": "agent" },
+      });
+      expect(agentDeleteBoard.status).toBe(403);
+
+      const unauthCreateBoard = await fetch(`${baseUrl}/api/boards`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Unauth Board" }),
+      });
+      expect(unauthCreateBoard.status).toBe(401);
+
+      // Isolated agent calling GET /api/boards sees ONLY its bound board with scoped counts
+      const isoBoardsRes = await fetch(`${baseUrl}/api/boards`, {
+        headers: { "X-Canvas-Capability": isoCap },
+      });
+      expect(isoBoardsRes.status).toBe(200);
+      const isoBoardsBody = (await isoBoardsRes.json()) as {
+        activeBoardId: string;
+        boards: Array<{ id: string; nodeCount: number }>;
+      };
+      expect(isoBoardsBody.boards).toHaveLength(1);
+      expect(isoBoardsBody.boards[0].id).toBe(boardA.id);
+      expect(isoBoardsBody.boards[0].nodeCount).toBe(2);
+
+      // H2: Signed capability ignores spoofed X-Canvas-Actor: human and blocks cross-board access with 403
+      const crossBoardViaCap = await fetch(`${baseUrl}/api/canvas?board=${encodeURIComponent(boardB.id)}`, {
+        headers: {
+          "X-Canvas-Capability": isoCap,
+          "X-Canvas-Actor": "human",
+          "X-Orca-Bridge-Token": bridgeToken,
+        },
+      });
+      expect(crossBoardViaCap.status).toBe(403);
+
+      const invalidCapRes = await fetch(`${baseUrl}/api/canvas`, {
+        headers: { "X-Canvas-Capability": "dc1.invalid.sig" },
+      });
+      expect(invalidCapRes.status).toBe(401);
+
+      // H2: Scoped /previews/:id and /assets/:filename return 403 for isolated hidden nodes, 200 for visible nodes
+      const hiddenPrevRes = await fetch(`${baseUrl}/previews/${hiddenPreview.id}?cap=${encodeURIComponent(isoCap)}`);
+      expect(hiddenPrevRes.status).toBe(403);
+      expect(hiddenPrevRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+      const hiddenPrevViaQueryFocus = await fetch(
+        `${baseUrl}/previews/${hiddenPreview.id}?board=${encodeURIComponent(boardA.id)}&focus=${encodeURIComponent(isoSession.id)}`,
+      );
+      expect(hiddenPrevViaQueryFocus.status).toBe(403);
+
+      const visiblePrevRes = await fetch(`${baseUrl}/previews/${visiblePreview.id}?cap=${encodeURIComponent(isoCap)}`);
+      expect(visiblePrevRes.status).toBe(200);
+      expect(visiblePrevRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+      const hiddenAssetRes = await fetch(`${baseUrl}${hiddenImg.assetUrl}?cap=${encodeURIComponent(isoCap)}`);
+      expect(hiddenAssetRes.status).toBe(403);
+
+      const hiddenAssetViaFocus = await fetch(
+        `${baseUrl}${hiddenImg.assetUrl}?board=${encodeURIComponent(boardA.id)}&focus=${encodeURIComponent(isoSession.name)}`,
+      );
+      expect(hiddenAssetViaFocus.status).toBe(403);
+
+      const visibleAssetRes = await fetch(`${baseUrl}${visibleImg.assetUrl}?cap=${encodeURIComponent(isoCap)}`);
+      expect(visibleAssetRes.status).toBe(200);
+
+      // H2 (WS): Orca-mode WS rejects unauthenticated connections (401) and non-matching localhost ports (403)
+      await expect(
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+          ws.once("open", () => { ws.close(); resolve(); });
+          ws.once("error", reject);
+        }),
+      ).rejects.toThrow(/401/);
+
+      await expect(
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(bridgeToken)}`, {
+            origin: "http://localhost:9999",
+          });
+          ws.once("open", () => { ws.close(); resolve(); });
+          ws.once("error", reject);
+        }),
+      ).rejects.toThrow(/403/);
+
+      // H5 (WS): Broadcast fileWriteError on canvas:sync when backing file mirror fails
+      const wsEvents: ServerWsMessage[] = [];
+      const humanWs = new WebSocket(
+        `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(bridgeToken)}&board=${encodeURIComponent(boardA.id)}`,
+      );
+      await new Promise<void>((resolve, reject) => {
+        humanWs.once("message", (raw) => {
+          wsEvents.push(JSON.parse(String(raw)) as ServerWsMessage);
+          resolve();
+        });
+        humanWs.once("error", reject);
+      });
+      humanWs.on("message", (raw) => {
+        wsEvents.push(JSON.parse(String(raw)) as ServerWsMessage);
+      });
+      try {
+        // Replace backing file with a directory so mirroring fails cleanly
+        fs.rmSync(backingFile, { force: true });
+        fs.mkdirSync(backingFile);
+        boardA.store.addNoteNode({ title: "Trigger Mirror Error", content: "fail write" });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const errSync = [...wsEvents]
+          .reverse()
+          .find((m) => m.type === "canvas:sync" && typeof m.fileWriteError === "string" && m.fileWriteError.length > 0);
+        expect(errSync).toBeDefined();
+      } finally {
+        humanWs.close();
+      }
+
+      // M3: Stale DESIGN_CANVAS_BOARD fails closed with 404 across REST, previews, MCP, and WS
+      process.env.DESIGN_CANVAS_BOARD = "board_deleted_stale_id";
+      expect((await fetch(`${baseUrl}/api/canvas`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/api/health`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/previews/${visiblePreview.id}`)).status).toBe(404);
+
+      const staleMcpRes = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      expect(staleMcpRes.status).toBe(404);
+      const staleMcpBody = (await staleMcpRes.json()) as { error?: { message?: string } };
+      expect(staleMcpBody.error?.message).toContain("board_deleted_stale_id");
+
+      const staleWsClose = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(bridgeToken)}`);
+        ws.once("close", (code) => resolve(code));
+        ws.once("error", reject);
+      });
+      expect(staleWsClose).toBe(4004);
+    } finally {
+      if (prevEnvBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
+      else process.env.DESIGN_CANVAS_BOARD = prevEnvBoard;
+      await appInstance.close();
+      // H8 / M11: appInstance.close() fences accessed stores and snapshot caches
+      expect(boardA.store.isDisposed()).toBe(true);
+      expect(boardA.snapshotCache.isDisposed()).toBe(true);
     }
   }, 20_000);
 });

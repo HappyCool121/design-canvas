@@ -226,3 +226,185 @@ export function sniffImageMimeType(buffer: Buffer, fallback = "image/png"): stri
       return fallback;
   }
 }
+
+export interface VerifiedImageMeta {
+  format: SupportedImageFormat;
+  width: number;
+  height: number;
+  mimeType: string;
+}
+
+const MAX_DECODE_INPUT_PIXELS = 64_000_000;
+
+type SharpDecodeFactory = (
+  input: Buffer,
+  options?: { limitInputPixels?: number; failOn?: "none" | "truncated" | "error" | "warning" },
+) => {
+  metadata(): Promise<{ format?: string; width?: number; height?: number }>;
+  resize(width: number, height: number): { raw(): { toBuffer(): Promise<Buffer> } };
+};
+
+let sharpDecodeLoaderPromise: Promise<SharpDecodeFactory | null> | null = null;
+
+async function loadSharpForDecode(): Promise<SharpDecodeFactory | null> {
+  if (process.env.CANVAS_DISABLE_SHARP === "1") return null;
+  if (!sharpDecodeLoaderPromise) {
+    sharpDecodeLoaderPromise = (async () => {
+      try {
+        const modName = "sharp";
+        const mod = (await import(/* @vite-ignore */ modName)) as { default?: SharpDecodeFactory };
+        return typeof mod.default === "function" ? mod.default : null;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return sharpDecodeLoaderPromise;
+}
+
+function isWellFormedSvgDocument(buffer: Buffer): boolean {
+  const text = buffer.toString("utf-8");
+  if (!isSvgDocumentHead(text)) return false;
+  const openTagMatch = text.match(/<svg\b[^>]*>/i);
+  if (!openTagMatch) return false;
+  // Require either a self-closing <svg ... /> or a matching </svg> closing tag
+  if (/\/>\s*$/.test(openTagMatch[0])) return true;
+  return /<\/svg\s*>/i.test(text);
+}
+
+function hasMinimalRasterPayloadStructure(buffer: Buffer, format: Exclude<SupportedImageFormat, "svg">): boolean {
+  if (format === "png") {
+    return buffer.includes(Buffer.from("IDAT")) && buffer.includes(Buffer.from("IEND"));
+  }
+  if (format === "jpeg") {
+    // Must contain Start-Of-Scan (0xFF 0xDA) and End-Of-Image (0xFF 0xD9)
+    return buffer.includes(Buffer.from([0xff, 0xda])) && buffer.includes(Buffer.from([0xff, 0xd9]));
+  }
+  if (format === "gif") {
+    return buffer.length >= 14 && buffer[buffer.length - 1] === 0x3b;
+  }
+  if (format === "webp") {
+    return buffer.length >= 30 && buffer.readUInt32LE(4) + 8 <= buffer.length;
+  }
+  if (format === "avif") {
+    return buffer.includes(Buffer.from("mdat")) && buffer.includes(Buffer.from("ispe"));
+  }
+  return false;
+}
+
+function mapSharpFormat(
+  sharpFormat: string | undefined,
+  headerFormat: SupportedImageFormat,
+): SupportedImageFormat | null {
+  switch (sharpFormat) {
+    case "png":
+      return "png";
+    case "jpeg":
+    case "jpg":
+      return "jpeg";
+    case "webp":
+      return "webp";
+    case "gif":
+      return "gif";
+    case "avif":
+      return "avif";
+    case "heif":
+      return headerFormat === "avif" ? "avif" : null;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Verifies an image buffer by decoding raster images via bounded `sharp` (or strict
+ * structural verification when native `sharp` is unavailable) and validating SVG root documents.
+ * Rejects truncated, corrupt, or container-only payloads instead of inventing fallback dimensions.
+ */
+export async function verifyImageBuffer(buffer: Buffer): Promise<VerifiedImageMeta> {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) {
+    throw new Error("Image buffer is empty or truncated.");
+  }
+
+  const headerFormat = detectImageFormat(buffer);
+  if (!headerFormat) {
+    throw new Error(
+      "Buffer does not contain a valid supported image header (supported: png, jpg, webp, gif, avif, svg).",
+    );
+  }
+
+  if (headerFormat === "svg") {
+    if (!isWellFormedSvgDocument(buffer)) {
+      throw new Error("SVG image is malformed or missing a closing </svg> element.");
+    }
+    const parsed = parseSvg(buffer);
+    return {
+      format: "svg",
+      width: parsed?.width ?? 800,
+      height: parsed?.height ?? 600,
+      mimeType: "image/svg+xml",
+    };
+  }
+
+  const sharpFactory = await loadSharpForDecode();
+  if (sharpFactory) {
+    let meta: { format?: string; width?: number; height?: number };
+    try {
+      meta = await sharpFactory(buffer, {
+        limitInputPixels: MAX_DECODE_INPUT_PIXELS,
+        failOn: "error",
+      }).metadata();
+    } catch (err) {
+      throw new Error(
+        `Failed to decode ${headerFormat.toUpperCase()} image metadata: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const width = typeof meta.width === "number" ? meta.width : 0;
+    const height = typeof meta.height === "number" ? meta.height : 0;
+    if (width <= 0 || height <= 0) {
+      throw new Error(`Decoded ${headerFormat.toUpperCase()} image has invalid dimensions (${width}x${height}).`);
+    }
+
+    const verifiedFormat = mapSharpFormat(meta.format, headerFormat);
+    if (!verifiedFormat) {
+      throw new Error(`Unsupported decoded image format "${meta.format ?? "unknown"}".`);
+    }
+
+    try {
+      await sharpFactory(buffer, {
+        limitInputPixels: MAX_DECODE_INPUT_PIXELS,
+        failOn: "error",
+      })
+        .resize(1, 1)
+        .raw()
+        .toBuffer();
+    } catch (err) {
+      throw new Error(
+        `Failed to decode ${verifiedFormat.toUpperCase()} pixel stream: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    return {
+      format: verifiedFormat,
+      width,
+      height,
+      mimeType: sniffImageMimeType(buffer, `image/${verifiedFormat}`),
+    };
+  }
+
+  // Fallback when native sharp is explicitly disabled or unavailable in a zero-native runtime:
+  // require both parsed header dimensions AND basic container payload completeness.
+  const probed = probeImageDimensions(buffer);
+  if (!probed || probed.width <= 0 || probed.height <= 0 || !hasMinimalRasterPayloadStructure(buffer, headerFormat)) {
+    throw new Error(
+      `Image appears truncated or corrupt (${headerFormat.toUpperCase()} payload could not be verified).`,
+    );
+  }
+
+  return {
+    format: headerFormat,
+    width: probed.width,
+    height: probed.height,
+    mimeType: sniffImageMimeType(buffer, `image/${headerFormat}`),
+  };
+}

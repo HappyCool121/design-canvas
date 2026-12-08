@@ -1,4 +1,5 @@
-import type { Server as HttpServer } from "node:http";
+import crypto from "node:crypto";
+import type { IncomingMessage, Server as HttpServer } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import type {
   AgentActivityEvent,
@@ -13,11 +14,14 @@ import type {
 import type { CanvasStore } from "./store.js";
 import type { BoardManager, ManagedBoard } from "./board-manager.js";
 import {
+  actorFromCapabilityClaims,
   filterDocumentForActor,
   filterHistorySummariesForActor,
   getSessionScope,
   resolveEffectiveFocusSession,
+  verifyCapabilityToken,
   type ActorContext,
+  type CapabilityClaims,
 } from "./sandbox.js";
 
 export interface CanvasWebSocketHub {
@@ -67,14 +71,46 @@ function firstHeaderString(value: string | string[] | undefined): string | undef
   return undefined;
 }
 
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf-8");
+  const bufB = Buffer.from(b, "utf-8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function extractWsCapability(req: IncomingMessage, url: URL | null): string | undefined {
+  const headerCap = firstHeaderString(req.headers["x-canvas-capability"]);
+  if (headerCap) return headerCap;
+  const authHeader = firstHeaderString(req.headers.authorization);
+  if (authHeader && /^bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^bearer\s+/i, "").trim();
+    if (bearer) return bearer;
+  }
+  const queryCap = url?.searchParams.get("cap")?.trim();
+  return queryCap || undefined;
+}
+
+function extractWsBridgeToken(req: IncomingMessage, url: URL | null): string | undefined {
+  const headerTok = firstHeaderString(req.headers["x-orca-bridge-token"]);
+  if (headerTok) return headerTok;
+  const queryTok = url?.searchParams.get("token")?.trim();
+  return queryTok || undefined;
+}
+
 export function attachWebSocketHub(
   httpServer: HttpServer,
   source: CanvasStore | BoardManager,
   options?: {
     getInitialTheme?: () => { colorScheme: "light" | "dark"; themeMode?: "orca" | "light" | "dark" } | null;
     getInitialContext?: () => Promise<OrcaBridgeContext | null> | OrcaBridgeContext | null;
+    bridgeToken?: string | null;
+    capabilitySecret?: string | null;
+    isAllowedOrigin?: (origin: string | undefined) => boolean;
+    onBoardAccessed?: (board: ManagedBoard) => void;
   },
 ): CanvasWebSocketHub {
+  const reqAuthMap = new WeakMap<IncomingMessage, { claims?: CapabilityClaims; hasBridgeToken?: boolean }>();
+
   const wss = new WebSocketServer({
     server: httpServer,
     path: "/ws",
@@ -83,10 +119,42 @@ export function attachWebSocketHub(
         done(false, 403, "Forbidden host");
         return;
       }
-      if (!isLoopbackWsOrigin(info.origin)) {
+      const originOk = options?.isAllowedOrigin
+        ? options.isAllowedOrigin(info.origin)
+        : isLoopbackWsOrigin(info.origin);
+      if (!originOk) {
         done(false, 403, "Forbidden cross-origin WebSocket");
         return;
       }
+
+      let parsedUrl: URL | null = null;
+      try {
+        parsedUrl = new URL(info.req.url || "/ws", "http://127.0.0.1");
+      } catch {
+        parsedUrl = null;
+      }
+
+      const rawCap = extractWsCapability(info.req, parsedUrl);
+      if (rawCap) {
+        const claims = verifyCapabilityToken(options?.capabilitySecret, rawCap);
+        if (!claims) {
+          done(false, 401, "Invalid or expired capability token");
+          return;
+        }
+        reqAuthMap.set(info.req, { claims });
+        done(true);
+        return;
+      }
+
+      if (options?.bridgeToken) {
+        const providedToken = extractWsBridgeToken(info.req, parsedUrl);
+        if (!providedToken || !constantTimeEquals(providedToken, options.bridgeToken)) {
+          done(false, 401, "Authentication required");
+          return;
+        }
+        reqAuthMap.set(info.req, { hasBridgeToken: true });
+      }
+
       done(true);
     },
   });
@@ -169,12 +237,13 @@ export function attachWebSocketHub(
     return message;
   };
 
-  const broadcastAll = (message: ServerWsMessage) => {
+  const broadcastAll = (message: ServerWsMessage, options?: { humanOnly?: boolean }) => {
     const payload = JSON.stringify(message);
-    for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
+    for (const rawClient of wss.clients) {
+      const client = rawClient as TaggedWebSocket;
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (options?.humanOnly && client.__canvasActor && client.__canvasActor.role !== "human") continue;
+      client.send(payload);
     }
   };
 
@@ -202,7 +271,24 @@ export function attachWebSocketHub(
   if (isBoardManager(source)) {
     unsubs.push(
       source.onChange(({ boardId, document }) => {
-        broadcastForBoard(boardId, { type: "canvas:sync", boardId, document });
+        broadcastForBoard(boardId, {
+          type: "canvas:sync",
+          boardId,
+          document,
+          fileWriteError: source.getFileWriteError(boardId),
+        });
+      }),
+    );
+    unsubs.push(
+      source.onFileWriteError(({ boardId, error }) => {
+        const managed = source.findBoard(boardId);
+        if (!managed) return;
+        broadcastForBoard(managed.id, {
+          type: "canvas:sync",
+          boardId: managed.id,
+          document: managed.store.getCanvas(),
+          fileWriteError: error,
+        });
       }),
     );
     unsubs.push(
@@ -225,7 +311,9 @@ export function attachWebSocketHub(
           if (client.__canvasBoardId === nextActiveId) continue;
 
           const nextBoard = source.findBoard(nextActiveId) ?? source.resolveBoard();
+          options?.onBoardAccessed?.(nextBoard);
           client.__canvasBoardId = nextBoard.id;
+          const fileWriteError = source.getFileWriteError(nextBoard.id);
 
           if (client.__canvasActor && client.__canvasActor.role !== "human") {
             try {
@@ -235,6 +323,7 @@ export function attachWebSocketHub(
                   type: "canvas:sync",
                   boardId: nextBoard.id,
                   document: scopedDoc,
+                  fileWriteError,
                 } satisfies ServerWsMessage),
               );
             } catch {
@@ -246,6 +335,7 @@ export function attachWebSocketHub(
                 type: "canvas:sync",
                 boardId: nextBoard.id,
                 document: nextBoard.store.getCanvas(),
+                fileWriteError,
               } satisfies ServerWsMessage),
             );
           }
@@ -273,6 +363,9 @@ export function attachWebSocketHub(
 
   wss.on("connection", (rawSocket, req) => {
     const socket = rawSocket as TaggedWebSocket;
+    const authInfo = reqAuthMap.get(req);
+    const claims = authInfo?.claims;
+
     let boardParam: string | null = null;
     let focusParam: string | null = null;
     let agentParam: string | null = null;
@@ -291,20 +384,52 @@ export function attachWebSocketHub(
     const headerAgent = firstHeaderString(req.headers["x-canvas-agent"]) ?? null;
 
     const explicitBoardRef = boardParam || headerBoard;
-    const boundFocusSession = focusParam || headerFocus || undefined;
-    const agentName = agentParam || headerAgent || undefined;
+    const boundFocusSession = claims
+      ? claims.focusSessionId
+      : focusParam || headerFocus || undefined;
+    const agentName = claims
+      ? claims.agentName
+      : agentParam || headerAgent || undefined;
 
+    const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
     let managed: ManagedBoard | null = null;
+    let followActive = !explicitBoardRef;
+
     if (isBoardManager(source)) {
-      if (explicitBoardRef) {
+      if (claims?.boardId) {
+        const capBoard = source.findBoard(claims.boardId);
+        if (!capBoard) {
+          socket.close(4004, `Board not found: ${claims.boardId}`);
+          return;
+        }
+        if (explicitBoardRef) {
+          const expBoard = source.findBoard(explicitBoardRef);
+          if (!expBoard || expBoard.id !== capBoard.id) {
+            socket.close(4003, "Access denied: capability bound to another board");
+            return;
+          }
+        }
+        managed = capBoard;
+        followActive = false;
+      } else if (explicitBoardRef) {
         managed = source.findBoard(explicitBoardRef);
         if (!managed) {
           socket.close(4004, "Board not found");
           return;
         }
+        followActive = false;
+      } else if (envBoard) {
+        const envMatch = source.findBoard(envBoard);
+        if (!envMatch && !source.isSingleStoreMode()) {
+          socket.close(4004, `Board not found: ${envBoard}`);
+          return;
+        }
+        managed = envMatch ?? source.resolveBoard();
+        followActive = source.isSingleStoreMode();
       } else {
         managed = source.resolveBoard();
       }
+      options?.onBoardAccessed?.(managed);
     }
 
     const targetStore = managed ? managed.store : (source as CanvasStore);
@@ -312,9 +437,13 @@ export function attachWebSocketHub(
 
     // Tag with canonical board ID (never raw alias/query) and whether client follows active switches
     socket.__canvasBoardId = canonicalBoardId;
-    socket.__canvasFollowActive = !explicitBoardRef;
+    socket.__canvasFollowActive = followActive;
 
-    if (boundFocusSession || agentName) {
+    if (claims) {
+      if (claims.role === "agent") {
+        socket.__canvasActor = actorFromCapabilityClaims(claims);
+      }
+    } else if (boundFocusSession || agentName) {
       socket.__canvasActor = {
         role: "agent",
         agentName: agentName || "Design Agent",
@@ -337,6 +466,7 @@ export function attachWebSocketHub(
       type: "canvas:sync",
       boardId: canonicalBoardId,
       document: initialDocument,
+      ...(isBoardManager(source) ? { fileWriteError: source.getFileWriteError(canonicalBoardId) } : {}),
     };
     socket.send(JSON.stringify(initial));
 
@@ -362,7 +492,7 @@ export function attachWebSocketHub(
       broadcastAll({ type: "orca:theme", colorScheme, themeMode });
     },
     broadcastContext: (context) => {
-      broadcastAll({ type: "orca:context", context });
+      broadcastAll({ type: "orca:context", context }, { humanOnly: true });
     },
     broadcastNavigate: (boardId, target) => {
       broadcastForBoard(boardId, { type: "canvas:navigate", boardId, target });

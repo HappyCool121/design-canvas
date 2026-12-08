@@ -24,11 +24,16 @@ import {
   updateThreadSchema,
 } from "../shared/schemas.js";
 import type { CanvasStore } from "./store.js";
-import type { BoardManager } from "./board-manager.js";
+import type { BoardManager, ManagedBoard } from "./board-manager.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
 import { extractVideoFrameBuffer, isVideoMimeOrExt } from "./video-meta.js";
-import { SandboxError, type ActorContext } from "./sandbox.js";
+import {
+  SandboxError,
+  actorFromCapabilityClaims,
+  verifyCapabilityToken,
+  type ActorContext,
+} from "./sandbox.js";
 
 const upload = multer({
   dest: os.tmpdir(),
@@ -47,11 +52,51 @@ function createRouteError(message: string, statusCode: number): Error & { status
   return err;
 }
 
+function extractRawCapabilityToken(req: Request): string | undefined {
+  const capHeader = req.header("x-canvas-capability")?.trim();
+  if (capHeader) return capHeader;
+  const authHeader = req.header("authorization")?.trim();
+  if (authHeader && /^bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^bearer\s+/i, "").trim();
+    if (bearer) return bearer;
+  }
+  const capQuery = typeof req.query.cap === "string" ? req.query.cap.trim() : "";
+  return capQuery || undefined;
+}
+
+function hasValidBridgeTokenHeader(req: Request, bridgeToken?: string | null): boolean {
+  return Boolean(
+    bridgeToken &&
+      (req.header("x-orca-bridge-token") === bridgeToken ||
+        (typeof req.query.token === "string" && req.query.token === bridgeToken)),
+  );
+}
+
+function hasExplicitAgentMetadata(req: Request): boolean {
+  const actorHeader = req.header("x-canvas-actor")?.trim().toLowerCase();
+  const focusHeader = req.header("x-canvas-focus")?.trim();
+  const focusQuery = typeof req.query.focus === "string" ? req.query.focus.trim() : "";
+  const agentHeader = req.header("x-canvas-agent")?.trim();
+  const agentQuery = typeof req.query.agent === "string" ? req.query.agent.trim() : "";
+  return Boolean(focusHeader || focusQuery || agentHeader || agentQuery || actorHeader === "agent");
+}
+
 function extractActor(
   req: Request,
   bodyHint?: { role?: "human" | "agent"; agentName?: string },
   bridgeToken?: string | null,
+  capabilitySecret?: string | null,
 ): ActorContext {
+  // 1. Signed capability token takes highest authority (ignores spoofed headers/query/body!)
+  const rawCap = extractRawCapabilityToken(req);
+  if (rawCap) {
+    const claims = verifyCapabilityToken(capabilitySecret, rawCap);
+    if (!claims) {
+      throw createRouteError("Invalid or expired capability token", 401);
+    }
+    return actorFromCapabilityClaims(claims);
+  }
+
   const actorHeader = req.header("x-canvas-actor")?.trim().toLowerCase();
   const focusHeader = req.header("x-canvas-focus")?.trim() || undefined;
   const focusQuery = typeof req.query.focus === "string" ? req.query.focus.trim() || undefined : undefined;
@@ -61,11 +106,7 @@ function extractActor(
   const agentQuery = typeof req.query.agent === "string" ? req.query.agent.trim() || undefined : undefined;
   const agentNameHint = agentHeader || agentQuery;
 
-  const hasValidBridgeToken = Boolean(
-    bridgeToken &&
-      (req.header("x-orca-bridge-token") === bridgeToken ||
-        (typeof req.query.token === "string" && req.query.token === bridgeToken)),
-  );
+  const hasValidBridgeToken = hasValidBridgeTokenHeader(req, bridgeToken);
 
   // Whenever focus or agent headers/query params are supplied, ALWAYS force role="agent"
   // so callers cannot combine focus/agent metadata with role="human" to bypass write locks.
@@ -126,30 +167,91 @@ function extractBoardRef(req: Request): string | undefined {
 
 export function createApiRouter(
   source: CanvasStore | BoardManager,
-  options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache; bridgeToken?: string | null },
+  options?: {
+    getBaseUrl?: () => string;
+    snapshotCache?: SnapshotCache;
+    bridgeToken?: string | null;
+    capabilitySecret?: string | null;
+    onBoardAccessed?: (board: ManagedBoard) => void;
+  },
 ): Router {
   const router = express.Router();
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
   const bridgeToken = options?.bridgeToken ?? null;
+  const capabilitySecret = options?.capabilitySecret ?? null;
   const resolveActor = (req: Request, bodyHint?: { role?: "human" | "agent"; agentName?: string }): ActorContext =>
-    extractActor(req, bodyHint, bridgeToken);
+    extractActor(req, bodyHint, bridgeToken, capabilitySecret);
   const fallbackStore = isBoardManager(source) ? null : source;
   const fallbackSnapshotCache = fallbackStore
     ? options?.snapshotCache ?? new SnapshotCache(fallbackStore.dataDir)
     : null;
 
-  const resolveBoard = (req: Request): { store: CanvasStore; snapshotCache: SnapshotCache; boardId: string } => {
+  const assertBoardAdminAuthorized = (req: Request): void => {
+    const actor = resolveActor(req);
+    const explicitAgent =
+      (actor.authenticatedByCapability && actor.role === "agent") || hasExplicitAgentMetadata(req);
+    if (explicitAgent) {
+      throw createRouteError("Agents are not permitted to create, activate, or delete boards.", 403);
+    }
+    if (bridgeToken) {
+      const hasHumanCapability = Boolean(actor.authenticatedByCapability && actor.role === "human");
+      if (!hasHumanCapability && !hasValidBridgeTokenHeader(req, bridgeToken)) {
+        throw createRouteError(
+          "Valid X-Orca-Bridge-Token or signed human capability is required for board management.",
+          401,
+        );
+      }
+    }
+    if (actor.role === "agent") {
+      throw createRouteError("Agents are not permitted to create, activate, or delete boards.", 403);
+    }
+  };
+
+  const resolveBoard = (
+    req: Request,
+    actor?: ActorContext,
+  ): { store: CanvasStore; snapshotCache: SnapshotCache; boardId: string } => {
+    const resolvedActor = actor ?? resolveActor(req);
     if (isBoardManager(source)) {
       const explicitRef = extractBoardRef(req);
+      if (resolvedActor.boundBoardId) {
+        const capBoard = source.findBoard(resolvedActor.boundBoardId);
+        if (!capBoard) {
+          throw createRouteError(`Board not found: ${resolvedActor.boundBoardId}`, 404);
+        }
+        if (explicitRef) {
+          const expBoard = source.findBoard(explicitRef);
+          if (!expBoard || expBoard.id !== capBoard.id) {
+            throw createRouteError(
+              `Access denied: capability is bound to board "${capBoard.id}" and cannot access "${explicitRef}".`,
+              403,
+            );
+          }
+        }
+        options?.onBoardAccessed?.(capBoard);
+        return { store: capBoard.store, snapshotCache: capBoard.snapshotCache, boardId: capBoard.id };
+      }
       if (explicitRef) {
         const found = source.findBoard(explicitRef);
         if (!found) {
           throw createRouteError(`Board not found: ${explicitRef}`, 404);
         }
+        options?.onBoardAccessed?.(found);
         return { store: found.store, snapshotCache: found.snapshotCache, boardId: found.id };
       }
       const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
-      const managed = (envBoard ? source.findBoard(envBoard) : null) ?? source.resolveBoard();
+      if (envBoard) {
+        const envMatch = source.findBoard(envBoard);
+        if (envMatch) {
+          options?.onBoardAccessed?.(envMatch);
+          return { store: envMatch.store, snapshotCache: envMatch.snapshotCache, boardId: envMatch.id };
+        }
+        if (!source.isSingleStoreMode()) {
+          throw createRouteError(`Board not found: ${envBoard}`, 404);
+        }
+      }
+      const managed = source.resolveBoard();
+      options?.onBoardAccessed?.(managed);
       return { store: managed.store, snapshotCache: managed.snapshotCache, boardId: managed.id };
     }
     return {
@@ -170,40 +272,71 @@ export function createApiRouter(
 
   // ==================== Multi-Board Management ====================
 
-  router.get("/boards", (_req, res) => {
-    if (isBoardManager(source)) {
+  router.get("/boards", (req, res) => {
+    try {
+      const actor = resolveActor(req);
+      if (actor.role === "agent" && (actor.boundBoardId || actor.isHardBound)) {
+        const { store, boardId } = resolveBoard(req, actor);
+        const scopedDoc = store.getScopedCanvas(actor);
+        const isIsolated =
+          scopedDoc.focusSessions.length === 1 && scopedDoc.focusSessions[0]?.restrictionMode === "isolated";
+        if (actor.boundBoardId || isIsolated) {
+          res.json({
+            activeBoardId: boardId,
+            boards: [
+              {
+                id: boardId,
+                name: scopedDoc.name,
+                nodeCount: scopedDoc.nodes.length,
+                openThreadCount: scopedDoc.threads.filter((t) => t.status === "open").length,
+                focusSessionCount: scopedDoc.focusSessions.length,
+                currentVersion: scopedDoc.currentVersion,
+                updatedAt: scopedDoc.updatedAt,
+                isActive: true,
+              },
+            ],
+          });
+          return;
+        }
+      }
+      if (isBoardManager(source)) {
+        res.json({
+          activeBoardId: source.getActiveBoardId(),
+          boards: source.listBoards(),
+        });
+        return;
+      }
+      const doc = fallbackStore!.getCanvas();
       res.json({
-        activeBoardId: source.getActiveBoardId(),
-        boards: source.listBoards(),
+        activeBoardId: doc.id,
+        boards: [
+          {
+            id: doc.id,
+            name: doc.name,
+            nodeCount: doc.nodes.length,
+            openThreadCount: doc.threads.filter((t) => t.status === "open").length,
+            focusSessionCount: doc.focusSessions.length,
+            currentVersion: doc.currentVersion,
+            updatedAt: doc.updatedAt,
+            isActive: true,
+          },
+        ],
       });
-      return;
+    } catch (err) {
+      handleRouteError(res, err);
     }
-    const doc = fallbackStore!.getCanvas();
-    res.json({
-      activeBoardId: doc.id,
-      boards: [
-        {
-          id: doc.id,
-          name: doc.name,
-          nodeCount: doc.nodes.length,
-          openThreadCount: doc.threads.filter((t) => t.status === "open").length,
-          focusSessionCount: doc.focusSessions.length,
-          currentVersion: doc.currentVersion,
-          updatedAt: doc.updatedAt,
-          isActive: true,
-        },
-      ],
-    });
   });
 
   router.post("/boards", (req, res) => {
-    if (!isBoardManager(source) || source.isSingleStoreMode()) {
-      res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
-      return;
-    }
     try {
+      assertBoardAdminAuthorized(req);
+      if (!isBoardManager(source) || source.isSingleStoreMode()) {
+        res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
+        return;
+      }
       const name = typeof req.body?.name === "string" && req.body.name.trim() ? req.body.name.trim() : undefined;
       const managed = source.createBoard({ name, setActive: req.body?.setActive !== false });
+      options?.onBoardAccessed?.(managed);
       const doc = managed.store.getCanvas();
       res.status(201).json({
         id: managed.id,
@@ -216,17 +349,19 @@ export function createApiRouter(
   });
 
   router.post("/boards/:id/activate", (req, res) => {
-    if (!isBoardManager(source) || source.isSingleStoreMode()) {
-      res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
-      return;
-    }
     try {
+      assertBoardAdminAuthorized(req);
+      if (!isBoardManager(source) || source.isSingleStoreMode()) {
+        res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
+        return;
+      }
       const existing = source.findBoard(req.params.id);
       if (!existing) {
         res.status(404).json({ error: `Board not found: ${req.params.id}` });
         return;
       }
       const managed = source.setActiveBoard(existing.id);
+      options?.onBoardAccessed?.(managed);
       res.json({ activeBoardId: managed.id, document: managed.store.getCanvas() });
     } catch (err) {
       handleRouteError(res, err);
@@ -234,17 +369,19 @@ export function createApiRouter(
   });
 
   router.delete("/boards/:id", (req, res) => {
-    if (!isBoardManager(source) || source.isSingleStoreMode()) {
-      res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
-      return;
-    }
     try {
+      assertBoardAdminAuthorized(req);
+      if (!isBoardManager(source) || source.isSingleStoreMode()) {
+        res.status(400).json({ error: "Multi-board operations are unavailable in standalone single-board mode." });
+        return;
+      }
       const result = source.deleteBoard(req.params.id);
       if (!result.deleted) {
         res.status(404).json({ error: "Board not found" });
         return;
       }
       const next = source.resolveBoard(result.nextActiveBoardId);
+      options?.onBoardAccessed?.(next);
       res.json({ deleted: true, activeBoardId: next.id, document: next.store.getCanvas() });
     } catch (err) {
       handleRouteError(res, err);
@@ -450,6 +587,7 @@ export function createApiRouter(
       if (
         updated.type === "web-preview" &&
         (parsed.data.source !== undefined ||
+          parsed.data.sourcePatch !== undefined ||
           parsed.data.viewportPreset !== undefined ||
           parsed.data.viewportWidth !== undefined ||
           parsed.data.viewportHeight !== undefined ||
