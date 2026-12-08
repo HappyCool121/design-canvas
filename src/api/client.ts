@@ -49,6 +49,11 @@ const SERVER_UNREACHABLE_MSG =
 
 const UPLOAD_CHUNK_BYTES = 384 * 1024; // ~512 KiB base64 JSON per chunk (well below 1 MiB limit)
 
+export const FRAME_CLIENT_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? `frame_${crypto.randomUUID()}`
+    : `frame_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
 async function safeFetch(url: string, init?: RequestInit, boardId?: string): Promise<Response> {
   try {
     return await fetch(withBoardQuery(url, boardId), init);
@@ -123,6 +128,7 @@ async function pluginRpc<T>(
     "canvas.rpc",
     stripUndefinedDeep({
       boardId: boardId ?? getActiveBoardId() ?? undefined,
+      clientId: FRAME_CLIENT_ID,
       action,
       payload: payload ?? {},
     }),
@@ -745,14 +751,23 @@ export function revertVersion(
   skippedFields?: string[];
   warning?: string;
 }> {
+  const payload: RevertVersionInput = stripUndefinedDeep({
+    mode: input.mode,
+    entityKind: input.entityKind,
+    entityId: input.entityId,
+    restoreMode: input.restoreMode,
+    includeFocus: input.includeFocus,
+    expectedHeadVersion: input.expectedHeadVersion,
+    idempotencyKey: input.idempotencyKey,
+  });
   if (isOrcaIsolatedFrame()) {
-    return pluginRpc("revertVersion", { version, input }, boardId);
+    return pluginRpc("revertVersion", { version, input: payload }, boardId);
   }
   return requestJson(
     `/api/history/${version}/revert`,
     {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
     },
     boardId,
   );

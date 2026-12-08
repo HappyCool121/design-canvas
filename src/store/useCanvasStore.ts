@@ -33,6 +33,7 @@ import type {
 import * as api from "../api/client";
 import {
   getActiveBoardId,
+  getOrcaBridgeToken,
   getOrcaFrame,
   getRuntimeMode,
   isOrcaIsolatedFrame,
@@ -40,7 +41,11 @@ import {
   setActiveBoardId,
   type CanvasRuntimeMode,
 } from "../runtime/env";
-import { startOrcaEditorDocumentSync, type EditorSyncHandle } from "../runtime/editorDocumentSync";
+import {
+  mergeDocuments3Way,
+  startOrcaEditorDocumentSync,
+  type EditorSyncHandle,
+} from "../runtime/editorDocumentSync";
 import { applyCanvasTheme } from "../runtime/theme";
 import {
   centerOnWorldPoint,
@@ -283,7 +288,13 @@ let selectionSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let activeReconnectTrigger: (() => void) | null = null;
 let activeEditorSync: EditorSyncHandle | null = null;
 let activeEditorFileBacked = false;
+let lastEditorBaseline: CanvasDocument | null = null;
+let lastFileWriteError: string | null = null;
 let boardTransitionGen = 0;
+let historyRequestSeq = 0;
+let localMutationSeq = 0;
+let authoritativeSyncSeq = 0;
+const entityWriteSeq = new Map<string, number>();
 let activeHistoryFilters: {
   actor?: string;
   role?: "human" | "agent";
@@ -380,8 +391,34 @@ function isStaleBoardRequest(
   return false;
 }
 
+function isStaleSameBoardDocument(
+  currentDoc: CanvasDocument | null,
+  nextDoc: CanvasDocument,
+  forceAuthoritative = false,
+): boolean {
+  if (forceAuthoritative || !currentDoc) return false;
+  if (currentDoc.id !== nextDoc.id) return false;
+  const curVer = Number.isFinite(currentDoc.currentVersion) ? currentDoc.currentVersion : 0;
+  const nextVer = Number.isFinite(nextDoc.currentVersion) ? nextDoc.currentVersion : 0;
+  return nextVer < curVer;
+}
+
+function makeRevertIdempotencyKey(
+  kind: "undo" | "redo" | "revert",
+  targetVersion: number,
+): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${kind}_v${targetVersion}_${rand}`.slice(0, 128);
+}
+
 function createBoardResetPatch() {
   activeHistoryFilters = null;
+  historyRequestSeq += 1;
+  entityWriteSeq.clear();
+  lastFileWriteError = null;
   return {
     selectedNodeId: null as string | null,
     selectedNodeIds: [] as string[],
@@ -526,7 +563,19 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     const runtimeMode = getRuntimeMode();
     set({ runtimeMode });
 
+    const syncFileWriteErrorState = (fileWriteError: string | null | undefined) => {
+      if (fileWriteError) {
+        lastFileWriteError = fileWriteError;
+        set({ errorMessage: fileWriteError });
+      } else if (fileWriteError === null && lastFileWriteError !== null) {
+        const prevErr = lastFileWriteError;
+        lastFileWriteError = null;
+        set((state) => (state.errorMessage === prevErr ? { errorMessage: null } : state));
+      }
+    };
+
     const refreshUndoTimeline = (boardId: string | null, reqGen: number) => {
+      const capturedHistorySeq = historyRequestSeq;
       void api
         .fetchHistory({ limit: 80 }, boardId ?? undefined)
         .then((res) => {
@@ -535,7 +584,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
             undoHistoryEntries: res.entries,
             historyConflicts: res.conflicts,
             historyTotal: res.total,
-            ...(isUnfilteredHistory(activeHistoryFilters) && !state.historyEntityFilterId
+            ...(capturedHistorySeq === historyRequestSeq &&
+            isUnfilteredHistory(activeHistoryFilters) &&
+            !state.historyEntityFilterId
               ? { historyEntries: res.entries }
               : {}),
           }));
@@ -543,8 +594,37 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         .catch(() => {});
     };
 
-    const applySyncedDocument = (doc: CanvasDocument, mirrorToEditor = true) => {
+    const applySyncedDocument = (
+      doc: CanvasDocument,
+      options?: {
+        mirrorToEditor?: boolean;
+        expectedBoardId?: string | null;
+        fileWriteError?: string | null;
+        forceAuthoritative?: boolean;
+        syncEditorBaseline?: boolean;
+      },
+    ): boolean => {
+      const mirrorToEditor = options?.mirrorToEditor ?? true;
+      const forceAuthoritative = options?.forceAuthoritative ?? false;
+      if (options?.expectedBoardId && doc.id !== options.expectedBoardId) {
+        return false;
+      }
+      if (isStaleSameBoardDocument(get().document, doc, forceAuthoritative)) {
+        return false;
+      }
+
+      const hasWriteError = Boolean(options?.fileWriteError);
+      if (options?.fileWriteError !== undefined) {
+        syncFileWriteErrorState(options.fileWriteError);
+      }
+
+      let applied = false;
       set((state) => {
+        if (isStaleSameBoardDocument(state.document, doc, forceAuthoritative)) {
+          return state;
+        }
+        applied = true;
+        authoritativeSyncSeq += 1;
         const nodeIds = new Set(doc.nodes.map((n) => n.id));
         const groupIds = new Set((doc.groups ?? []).map((g) => g.id));
         const remainingSelected = state.selectedNodeIds.filter((id) => nodeIds.has(id));
@@ -565,9 +645,19 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
               : null,
         };
       });
-      if (mirrorToEditor && activeEditorSync && !get().isReadOnlyEditor) {
-        activeEditorSync.pushDocument(doc);
+
+      if (!applied) return false;
+
+      if (!hasWriteError) {
+        if (options?.syncEditorBaseline && activeEditorSync) {
+          activeEditorSync.syncBaseline(doc);
+          lastEditorBaseline = doc;
+        } else if (mirrorToEditor && activeEditorSync && !get().isReadOnlyEditor) {
+          activeEditorSync.pushDocument(doc);
+          lastEditorBaseline = doc;
+        }
       }
+      return true;
     };
 
     const handleActivity = (activity: AgentActivityEvent) => {
@@ -764,11 +854,15 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         const doc = await api.fetchCanvas(targetBoardId ?? undefined);
         if (closed || boardTransitionGen !== reqGen) return;
         const prevBoardId = get().activeBoardId ?? get().document?.id;
+        const boardChanged = Boolean(prevBoardId && prevBoardId !== doc.id);
         setActiveBoardId(doc.id);
-        if (prevBoardId && prevBoardId !== doc.id) {
+        if (boardChanged) {
           set({ ...createBoardResetPatch(), activeBoardId: doc.id });
         }
-        applySyncedDocument(doc, false);
+        applySyncedDocument(doc, {
+          mirrorToEditor: false,
+          forceAuthoritative: boardChanged,
+        });
         const sel = await api.fetchCanvasSelection(doc.id);
         if (closed || boardTransitionGen !== reqGen) return;
         if (sel) applyRemoteSelection(sel);
@@ -795,7 +889,13 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
             activeEditorSync = editorSync;
 
             if (editorSync && orca?.plugin) {
-              const attachEditorDoc = async (docToAttach: CanvasDocument, isInitial: boolean) => {
+              lastEditorBaseline = editorSync.isFromNewTemplate ? null : editorSync.initialDocument;
+
+              const attachEditorDoc = async (
+                docToAttach: CanvasDocument,
+                isInitial: boolean,
+                explicitBaseVersion?: number,
+              ) => {
                 if (editorSync.decodeError) {
                   set({
                     isReadOnlyEditor: true,
@@ -809,10 +909,21 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                 const handleReadOnly = Boolean(editorSync.readOnly);
                 set({ isReadOnlyEditor: handleReadOnly });
 
+                const baseVersion =
+                  explicitBaseVersion !== undefined
+                    ? explicitBaseVersion
+                    : !editorSync.isFromNewTemplate &&
+                        typeof docToAttach.currentVersion === "number" &&
+                        Number.isFinite(docToAttach.currentVersion)
+                      ? docToAttach.currentVersion
+                      : undefined;
+
                 const attached = (await orca.plugin!.request("canvas.attach", {
                   boardId: docToAttach.id,
                   document: docToAttach,
                   readOnly: handleReadOnly,
+                  clientId: api.FRAME_CLIENT_ID,
+                  ...(baseVersion !== undefined ? { baseVersion } : {}),
                 })) as {
                   boardId: string;
                   document: CanvasDocument;
@@ -828,29 +939,40 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                 const effectiveReadOnly = Boolean(handleReadOnly || attached.readOnly);
                 const hasWriteError = Boolean(attached.fileWriteError);
                 const prevBoardId = get().activeBoardId ?? get().document?.id;
+                const boardChanged = Boolean(prevBoardId && prevBoardId !== attached.boardId);
                 setActiveBoardId(attached.boardId);
-                if (prevBoardId && prevBoardId !== attached.boardId) {
+                if (boardChanged) {
                   set({ ...createBoardResetPatch(), activeBoardId: attached.boardId });
                 }
 
                 if (hasWriteError) {
                   // Do NOT advance baseline or push to session while fileWriteError is present
-                  applySyncedDocument(attached.document, false);
+                  applySyncedDocument(attached.document, {
+                    mirrorToEditor: false,
+                    fileWriteError: attached.fileWriteError ?? "Failed to write canvas file.",
+                    forceAuthoritative: isInitial || boardChanged,
+                  });
                   set({
                     isReadOnlyEditor: effectiveReadOnly,
                     connectionStatus: "connected",
-                    errorMessage: attached.fileWriteError ?? "Failed to write canvas file.",
                   });
                   return;
                 }
 
+                syncFileWriteErrorState(null);
                 // Only push back to Orca's document session on initial attach when initializing a
                 // brand-new __new__ template file (and not read-only); opening an existing .canvas.json stays clean!
                 if (isInitial && editorSync.isFromNewTemplate && !effectiveReadOnly) {
-                  applySyncedDocument(attached.document, true);
+                  applySyncedDocument(attached.document, {
+                    mirrorToEditor: true,
+                    forceAuthoritative: true,
+                  });
                 } else {
-                  editorSync.syncBaseline(attached.document);
-                  applySyncedDocument(attached.document, false);
+                  applySyncedDocument(attached.document, {
+                    mirrorToEditor: false,
+                    syncEditorBaseline: true,
+                    forceAuthoritative: isInitial || boardChanged,
+                  });
                 }
                 set({
                   isReadOnlyEditor: effectiveReadOnly,
@@ -861,7 +983,21 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
 
               unsubExternal = editorSync.onExternalReplace((replacedDoc) => {
                 if (closed) return;
-                void attachEditorDoc(replacedDoc, false).catch(() => {});
+                if (editorSync.decodeError) {
+                  void attachEditorDoc(replacedDoc, false).catch(() => {});
+                  return;
+                }
+                const currentLiveDoc = get().document;
+                if (currentLiveDoc && currentLiveDoc.id === replacedDoc.id) {
+                  const baseDoc =
+                    lastEditorBaseline && lastEditorBaseline.id === currentLiveDoc.id
+                      ? lastEditorBaseline
+                      : currentLiveDoc;
+                  const mergedDoc = mergeDocuments3Way(baseDoc, replacedDoc, currentLiveDoc);
+                  void attachEditorDoc(mergedDoc, false, currentLiveDoc.currentVersion).catch(() => {});
+                } else {
+                  void attachEditorDoc(replacedDoc, false, replacedDoc.currentVersion).catch(() => {});
+                }
               });
 
               await attachEditorDoc(editorSync.initialDocument, true);
@@ -871,7 +1007,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
               const doc = await api.fetchCanvas(reqBoardId ?? undefined);
               if (!closed && boardTransitionGen === reqGen) {
                 setActiveBoardId(doc.id);
-                applySyncedDocument(doc, false);
+                applySyncedDocument(doc, {
+                  mirrorToEditor: false,
+                });
                 set({ connectionStatus: "connected", errorMessage: null });
               }
             }
@@ -891,32 +1029,39 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                   truncated?: boolean;
                   fileWriteError?: string | null;
                 };
-                const currentBoard = getActiveBoardId();
+                const currentBoard = get().document?.id ?? getActiveBoardId();
                 if (msg.boardId && currentBoard && msg.boardId !== currentBoard) return;
                 const hasWriteError = Boolean(msg.fileWriteError);
-                if (hasWriteError) {
-                  set({ errorMessage: msg.fileWriteError ?? "Failed to write canvas file." });
-                }
                 // When BoardManager backs this .canvas.json file on disk directly, keep the editor
                 // baseline aligned without marking Orca's buffer dirty on every autosaved edit —
                 // EXCEPT while fileWriteError is present!
                 const shouldMirrorToEditor =
                   !isSidebar && !activeEditorFileBacked && !hasWriteError && !get().isReadOnlyEditor;
+                const shouldSyncBaseline = !isSidebar && activeEditorFileBacked && !hasWriteError;
                 if (msg.document) {
-                  if (!isSidebar && activeEditorFileBacked && !hasWriteError) {
-                    activeEditorSync?.syncBaseline(msg.document);
-                  }
-                  applySyncedDocument(msg.document, shouldMirrorToEditor);
+                  applySyncedDocument(msg.document, {
+                    expectedBoardId: get().document?.id ?? msg.boardId ?? null,
+                    fileWriteError: msg.fileWriteError,
+                    mirrorToEditor: shouldMirrorToEditor,
+                    syncEditorBaseline: shouldSyncBaseline,
+                  });
                 } else if (msg.truncated) {
+                  if (msg.fileWriteError !== undefined) {
+                    syncFileWriteErrorState(msg.fileWriteError);
+                  }
                   const { reqBoardId, reqGen } = captureRequestContext(get);
                   void api.fetchCanvas(reqBoardId ?? undefined).then((doc) => {
                     if (!closed && !isStaleBoardRequest(get, reqBoardId, reqGen)) {
-                      if (!isSidebar && activeEditorFileBacked && !hasWriteError) {
-                        activeEditorSync?.syncBaseline(doc);
-                      }
-                      applySyncedDocument(doc, shouldMirrorToEditor);
+                      applySyncedDocument(doc, {
+                        expectedBoardId: get().document?.id ?? null,
+                        fileWriteError: msg.fileWriteError,
+                        mirrorToEditor: shouldMirrorToEditor,
+                        syncEditorBaseline: shouldSyncBaseline,
+                      });
                     }
                   });
+                } else if (msg.fileWriteError !== undefined) {
+                  syncFileWriteErrorState(msg.fileWriteError);
                 }
               }),
             );
@@ -1025,13 +1170,18 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         activeEditorSync?.dispose();
         activeEditorSync = null;
         activeEditorFileBacked = false;
+        lastEditorBaseline = null;
+        lastFileWriteError = null;
       };
     }
 
     // ===== Mode 2: Orca Embedded Browser & Standalone Web (HTTP + WebSocket) =====
+    let hadDisconnect = false;
+
     const loadInitial = () => {
       const reqGen = boardTransitionGen;
       const reqBoardId = getActiveBoardId();
+      const capturedHistorySeq = historyRequestSeq;
 
       api
         .fetchCanvas(reqBoardId ?? undefined)
@@ -1039,7 +1189,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
           if (closed || boardTransitionGen !== reqGen) return;
           if (reqBoardId && getActiveBoardId() && getActiveBoardId() !== reqBoardId) return;
           setActiveBoardId(doc.id);
-          applySyncedDocument(doc, false);
+          applySyncedDocument(doc, {
+            mirrorToEditor: false,
+          });
         })
         .catch((err) => {
           if (!closed && boardTransitionGen === reqGen) {
@@ -1055,7 +1207,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
             undoHistoryEntries: hist.entries,
             historyConflicts: hist.conflicts,
             historyTotal: hist.total,
-            ...(isUnfilteredHistory(activeHistoryFilters) && !state.historyEntityFilterId
+            ...(capturedHistorySeq === historyRequestSeq &&
+            isUnfilteredHistory(activeHistoryFilters) &&
+            !state.historyEntityFilterId
               ? { historyEntries: hist.entries }
               : {}),
           }));
@@ -1087,13 +1241,20 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
       set({ connectionStatus: "connecting" });
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const boardId = getActiveBoardId();
-      const qs = boardId ? `?board=${encodeURIComponent(boardId)}` : "";
-      const wsUrl = `${proto}//${window.location.host}/ws${qs}`;
+      const bridgeToken = getOrcaBridgeToken();
+      const wsParams = new URLSearchParams();
+      if (boardId) wsParams.set("board", boardId);
+      if (bridgeToken) wsParams.set("token", bridgeToken);
+      const qs = wsParams.toString();
+      const wsUrl = `${proto}//${window.location.host}/ws${qs ? `?${qs}` : ""}`;
       const ws = new WebSocket(wsUrl);
       socket = ws;
+      let reconnectAuthoritativePending = hadDisconnect;
+      hadDisconnect = false;
 
       ws.onopen = () => {
         if (closed || socket !== ws) return;
+        lastFileWriteError = null;
         set({ connectionStatus: "connected", errorMessage: null });
       };
 
@@ -1105,24 +1266,30 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
             const prevBoardId = get().activeBoardId ?? get().document?.id;
             const nextBoardId = msg.boardId ?? msg.document.id;
             const boardChanged = Boolean(prevBoardId && nextBoardId && prevBoardId !== nextBoardId);
+            const forceAuthoritative = boardChanged || reconnectAuthoritativePending;
+            reconnectAuthoritativePending = false;
+            const hasWriteError = Boolean(msg.fileWriteError);
             if (boardChanged) {
               boardTransitionGen += 1;
               const nextGen = boardTransitionGen;
               setActiveBoardId(nextBoardId);
               set({ ...createBoardResetPatch(), activeBoardId: nextBoardId });
-              applySyncedDocument(msg.document, false);
-              if (msg.fileWriteError) {
-                set({ errorMessage: msg.fileWriteError });
-              }
+              applySyncedDocument(msg.document, {
+                mirrorToEditor: false,
+                fileWriteError: msg.fileWriteError,
+                forceAuthoritative: true,
+              });
               refreshUndoTimeline(nextBoardId, nextGen);
             } else {
               if (!getActiveBoardId() && nextBoardId) {
                 setActiveBoardId(nextBoardId);
               }
-              applySyncedDocument(msg.document, false);
-              if (msg.fileWriteError) {
-                set({ errorMessage: msg.fileWriteError });
-              }
+              applySyncedDocument(msg.document, {
+                mirrorToEditor: false,
+                syncEditorBaseline: activeEditorFileBacked && !hasWriteError,
+                fileWriteError: msg.fileWriteError,
+                forceAuthoritative,
+              });
             }
           } else if (msg.type === "agent:activity") {
             const currentBoard = get().activeBoardId ?? getActiveBoardId();
@@ -1160,6 +1327,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
 
       ws.onclose = () => {
         if (closed || socket !== ws) return;
+        hadDisconnect = true;
         set({ connectionStatus: "disconnected" });
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(openSocket, 1500);
@@ -1183,6 +1351,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     return () => {
       closed = true;
       activeReconnectTrigger = null;
+      lastFileWriteError = null;
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -1573,7 +1742,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     try {
       const doc = await api.renameCanvas(trimmed, reqBoardId ?? undefined);
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
-      set({ document: doc });
+      set((state) =>
+        isStaleSameBoardDocument(state.document, doc) ? state : { document: doc },
+      );
       return true;
     } catch (err) {
       if (!isStaleBoardRequest(get, reqBoardId, reqGen)) {
@@ -1744,11 +1915,23 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   persistNodePatch: async (nodeId, patch) => {
     if (!guardWritable()) return false;
     const { reqBoardId, reqGen } = captureRequestContext(get);
+    const entityKey = `node:${nodeId}`;
+    const reqSeq = ++localMutationSeq;
+    entityWriteSeq.set(entityKey, reqSeq);
+    const startVersion = get().document?.currentVersion ?? 0;
+    const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.patchNode(nodeId, patch, reqBoardId ?? undefined);
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       set((state) => {
         if (!state.document) return state;
+        if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
+        if (
+          authoritativeSyncSeq > startSyncSeq &&
+          (state.document.currentVersion ?? 0) > startVersion
+        ) {
+          return state;
+        }
         return {
           document: {
             ...state.document,
@@ -1907,11 +2090,23 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   persistGroupPatch: async (groupId, patch) => {
     if (!guardWritable()) return false;
     const { reqBoardId, reqGen } = captureRequestContext(get);
+    const entityKey = `group:${groupId}`;
+    const reqSeq = ++localMutationSeq;
+    entityWriteSeq.set(entityKey, reqSeq);
+    const startVersion = get().document?.currentVersion ?? 0;
+    const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.patchGroup(groupId, patch, reqBoardId ?? undefined);
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       set((state) => {
         if (!state.document) return state;
+        if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
+        if (
+          authoritativeSyncSeq > startSyncSeq &&
+          (state.document.currentVersion ?? 0) > startVersion
+        ) {
+          return state;
+        }
         return {
           document: {
             ...state.document,
@@ -2175,11 +2370,23 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     if (!guardWritable()) return false;
     if (!body.trim()) return false;
     const { reqBoardId, reqGen } = captureRequestContext(get);
+    const entityKey = `thread:${threadId}`;
+    const reqSeq = ++localMutationSeq;
+    entityWriteSeq.set(entityKey, reqSeq);
+    const startVersion = get().document?.currentVersion ?? 0;
+    const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.replyToThread(threadId, body.trim(), reqBoardId ?? undefined);
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       set((state) => {
         if (!state.document) return state;
+        if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
+        if (
+          authoritativeSyncSeq > startSyncSeq &&
+          (state.document.currentVersion ?? 0) > startVersion
+        ) {
+          return state;
+        }
         return {
           document: {
             ...state.document,
@@ -2199,11 +2406,23 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   setThreadStatus: async (threadId, status) => {
     if (!guardWritable()) return;
     const { reqBoardId, reqGen } = captureRequestContext(get);
+    const entityKey = `thread:${threadId}`;
+    const reqSeq = ++localMutationSeq;
+    entityWriteSeq.set(entityKey, reqSeq);
+    const startVersion = get().document?.currentVersion ?? 0;
+    const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.patchThread(threadId, { status }, reqBoardId ?? undefined);
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return;
       set((state) => {
         if (!state.document) return state;
+        if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
+        if (
+          authoritativeSyncSeq > startSyncSeq &&
+          (state.document.currentVersion ?? 0) > startVersion
+        ) {
+          return state;
+        }
         return {
           document: {
             ...state.document,
@@ -2245,6 +2464,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
 
   loadHistory: async (filters) => {
     const { reqBoardId, reqGen } = captureRequestContext(get);
+    const reqSeq = ++historyRequestSeq;
     activeHistoryFilters = filters
       ? {
           actor: filters.actor,
@@ -2257,7 +2477,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     set({ historyLoading: true });
     try {
       const res = await api.fetchHistory({ limit: 80, ...filters }, reqBoardId ?? undefined);
-      if (isStaleBoardRequest(get, reqBoardId, reqGen)) return;
+      if (reqSeq !== historyRequestSeq || isStaleBoardRequest(get, reqBoardId, reqGen)) return;
       const unfiltered = isUnfilteredHistory(filters);
       set({
         historyEntries: res.entries,
@@ -2267,7 +2487,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         historyLoading: false,
       });
     } catch (err) {
-      if (!isStaleBoardRequest(get, reqBoardId, reqGen)) {
+      if (reqSeq === historyRequestSeq && !isStaleBoardRequest(get, reqBoardId, reqGen)) {
         set({
           historyLoading: false,
           errorMessage: err instanceof Error ? err.message : "Failed to load version history",
@@ -2324,11 +2544,16 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         {
           mode: "full",
           includeFocus,
+          idempotencyKey: makeRevertIdempotencyKey("revert", version),
         },
         reqBoardId ?? undefined,
       );
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
-      set({ document: res.document });
+      set((state) =>
+        isStaleSameBoardDocument(state.document, res.document)
+          ? state
+          : { document: res.document },
+      );
       void get().loadHistory({
         limit: 80,
         ...(activeHistoryFilters ?? {}),
@@ -2368,15 +2593,18 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
           entityKind: options?.entityKind,
           entityId: options?.entityId,
           restoreMode: options?.restoreMode ?? "undo-change",
+          idempotencyKey: makeRevertIdempotencyKey("revert", version),
         },
         reqBoardId ?? undefined,
       );
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       const conflictWarning = formatRevertConflictWarning(res);
-      set({
-        document: res.document,
+      set((state) => ({
+        ...(isStaleSameBoardDocument(state.document, res.document)
+          ? {}
+          : { document: res.document }),
         ...(conflictWarning ? { errorMessage: conflictWarning } : {}),
-      });
+      }));
       void get().loadHistory({
         limit: 80,
         ...(activeHistoryFilters ?? {}),
@@ -2438,11 +2666,19 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
       );
       if (!target) return false;
 
+      const currentDoc = get().document;
+      const expectedHeadVersion =
+        currentDoc && Number.isInteger(currentDoc.currentVersion) && currentDoc.currentVersion >= 1
+          ? currentDoc.currentVersion
+          : undefined;
+
       const res = await api.revertVersion(
         target.version,
         {
           mode: "surgical",
           restoreMode: "undo-change",
+          ...(expectedHeadVersion !== undefined ? { expectedHeadVersion } : {}),
+          idempotencyKey: makeRevertIdempotencyKey("undo", target.version),
         },
         reqBoardId ?? undefined,
       );
@@ -2450,7 +2686,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
 
       const conflictWarning = formatRevertConflictWarning(res);
       set((state) => ({
-        document: res.document,
+        ...(isStaleSameBoardDocument(state.document, res.document)
+          ? {}
+          : { document: res.document }),
         undoneSourceVersions: [...state.undoneSourceVersions, target.version],
         redoStack: [
           ...state.redoStack,
@@ -2498,11 +2736,19 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     const { reqBoardId, reqGen } = captureRequestContext(get);
     set({ undoRedoInFlight: true });
     try {
+      const currentDoc = get().document;
+      const expectedHeadVersion =
+        currentDoc && Number.isInteger(currentDoc.currentVersion) && currentDoc.currentVersion >= 1
+          ? currentDoc.currentVersion
+          : undefined;
+
       const res = await api.revertVersion(
         item.revertVersion,
         {
           mode: "surgical",
           restoreMode: "undo-change",
+          ...(expectedHeadVersion !== undefined ? { expectedHeadVersion } : {}),
+          idempotencyKey: makeRevertIdempotencyKey("redo", item.revertVersion),
         },
         reqBoardId ?? undefined,
       );
@@ -2510,7 +2756,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
 
       const conflictWarning = formatRevertConflictWarning(res);
       set((state) => ({
-        document: res.document,
+        ...(isStaleSameBoardDocument(state.document, res.document)
+          ? {}
+          : { document: res.document }),
         redoStack: state.redoStack.slice(0, -1),
         undoneSourceVersions: state.undoneSourceVersions.filter((v) => v !== item.sourceVersion),
         ...(conflictWarning ? { errorMessage: conflictWarning } : {}),
