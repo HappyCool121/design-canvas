@@ -4,7 +4,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import sharp from "sharp";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CanvasStore } from "./store.js";
 import { BoardManager } from "./board-manager.js";
 import { createCanvasApp, isAllowedBrowserOrigin, isLoopbackOrigin } from "./app.js";
@@ -22,6 +22,8 @@ import {
 import type { ServerWsMessage } from "../shared/types.js";
 
 const tempDirs: string[] = [];
+let savedDesignCanvasBoard: string | undefined;
+let savedDesignCanvasUrl: string | undefined;
 
 function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-sandbox-test-"));
@@ -29,11 +31,22 @@ function makeTempDir(): string {
   return dir;
 }
 
+beforeEach(() => {
+  savedDesignCanvasBoard = process.env.DESIGN_CANVAS_BOARD;
+  savedDesignCanvasUrl = process.env.DESIGN_CANVAS_URL;
+  delete process.env.DESIGN_CANVAS_BOARD;
+  delete process.env.DESIGN_CANVAS_URL;
+});
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  if (savedDesignCanvasBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
+  else process.env.DESIGN_CANVAS_BOARD = savedDesignCanvasBoard;
+  if (savedDesignCanvasUrl === undefined) delete process.env.DESIGN_CANVAS_URL;
+  else process.env.DESIGN_CANVAS_URL = savedDesignCanvasUrl;
 });
 
 describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
@@ -465,13 +478,16 @@ describe("Focus-Session Sandboxing & Exclusive Write-Locks", () => {
       expect(ownBoardAsset.status).toBe(200);
       expect(ownBoardAsset.headers.get("x-content-type-options")).toBe("nosniff");
 
-      // P1-03: Unknown non-media asset in assetsDir gets sandbox CSP + Content-Disposition: attachment + nosniff
+      // P1-03 + R2: Unknown non-media asset in assetsDir gets sandbox + frame-ancestors 'none' CSP + X-Frame-Options: DENY + attachment + nosniff
       const legacyHtmlRes = await fetch(`${baseUrl}/assets/legacy.html?board=${encodeURIComponent(boardA.id)}`, {
         headers: humanHeaders,
       });
       expect(legacyHtmlRes.status).toBe(200);
       expect(legacyHtmlRes.headers.get("x-content-type-options")).toBe("nosniff");
-      expect(legacyHtmlRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+      expect(legacyHtmlRes.headers.get("x-frame-options")).toBe("DENY");
+      expect(legacyHtmlRes.headers.get("content-security-policy")).toBe(
+        "default-src 'none'; frame-ancestors 'none'; sandbox",
+      );
       expect(legacyHtmlRes.headers.get("content-disposition")).toContain("attachment");
 
       // P2-16 (WS): Reject Origin: null and non-loopback Host on WebSocket upgrade

@@ -8,7 +8,7 @@ import {
   parseCanvasFileText,
   startOrcaEditorDocumentSync,
 } from "./editorDocumentSync";
-import type { NoteNode, WebPreviewNode } from "../../shared/types";
+import type { CanvasDocument, NoteNode, WebPreviewNode } from "../../shared/types";
 
 function makeNote(id: string, title: string, updatedAt: string): NoteNode {
   return {
@@ -1022,5 +1022,126 @@ describe("Round 3 store, sync, client auth, and assetCache fixes", () => {
     expect(snapLease.url.startsWith("blob:")).toBe(true);
     expect(snapshotCalls).toBe(4);
     snapLease.release();
+  });
+
+  it("R4: Custom Editor subscribes to canvas:snapshot-updated to bump node nonces and notifies canvas.detach on unmount", async () => {
+    vi.resetModules();
+
+    const doc: CanvasDocument = {
+      ...createClientEmptyDocument("board_mur_sync"),
+      currentVersion: 2,
+    };
+    const listeners = new Map<string, (payload: unknown) => void>();
+    const detachCalls: Array<Record<string, unknown>> = [];
+
+    (globalThis as { window?: unknown }).window = {
+      location: { search: "", origin: "null" },
+      orca: {
+        document: {
+          session: async (opts: {
+            decode: (c: { kind: "text"; text: string }) => CanvasDocument;
+          }) => {
+            const initial = opts.decode({ kind: "text", text: JSON.stringify(doc) });
+            return {
+              value: initial,
+              readOnly: false,
+              change: vi.fn(),
+              onReplace: () => ({ dispose: () => {} }),
+              dispose: () => {},
+            };
+          },
+        },
+        plugin: {
+          request: vi.fn(async (name: string, input?: Record<string, unknown>) => {
+            if (name === "canvas.attach") {
+              return {
+                boardId: doc.id,
+                document: doc,
+                fileBacked: true,
+                attachStatus: "attached",
+                readOnly: false,
+                fileWriteError: null,
+                serverPort: 4310,
+                serverUrl: `http://127.0.0.1:4310/?board=${doc.id}`,
+                mcpUrl: "http://127.0.0.1:4310/mcp",
+              };
+            }
+            if (name === "canvas.detach") {
+              detachCalls.push(input ?? {});
+              return { ok: true };
+            }
+            if (name === "orca.getSummary") {
+              return {
+                workspace: null,
+                activeBoardId: doc.id,
+                activeBoardName: doc.name,
+                boards: [],
+                focusSessions: [],
+                pins: [],
+                agents: [],
+                serverPort: 4310,
+                configuredPort: 4310,
+                portConflict: false,
+                serverUrl: "http://127.0.0.1:4310",
+                mcpUrl: "http://127.0.0.1:4310/mcp",
+                defaultOpenMode: "embedded-browser",
+                defaultAgent: "claude",
+                themeScheme: "dark",
+                themeMode: "orca",
+                browserUseAvailable: true,
+              };
+            }
+            if (name === "canvas.rpc") {
+              return { entries: [], conflicts: [], total: 0 };
+            }
+            return null;
+          }),
+          on: (event: string, cb: (payload: unknown) => void) => {
+            listeners.set(event, cb);
+            return { dispose: () => listeners.delete(event) };
+          },
+        },
+      },
+    };
+
+    const { useCanvasStore } = await import("../store/useCanvasStore");
+    const disconnect = useCanvasStore.getState().connect();
+    await flushMicrotasks();
+
+    expect(listeners.has("canvas:snapshot-updated")).toBe(true);
+    expect(useCanvasStore.getState().snapshotRefreshNonces).toEqual({});
+
+    // Event for another board is ignored
+    listeners.get("canvas:snapshot-updated")?.({
+      boardId: "board_other",
+      nodeIds: ["wp_1"],
+      updatedAt: Date.now(),
+    });
+    expect(useCanvasStore.getState().snapshotRefreshNonces).toEqual({});
+
+    // Event for the active board bumps nonces for affected nodes
+    listeners.get("canvas:snapshot-updated")?.({
+      boardId: doc.id,
+      nodeIds: ["wp_1", "wp_2"],
+      origin: "http://127.0.0.1:4320",
+      reason: "manifest",
+      updatedAt: Date.now(),
+    });
+    expect(useCanvasStore.getState().snapshotRefreshNonces).toEqual({ wp_1: 1, wp_2: 1 });
+
+    // Second update increments again
+    listeners.get("canvas:snapshot-updated")?.({
+      boardId: doc.id,
+      nodeIds: ["wp_1"],
+      updatedAt: Date.now(),
+    });
+    expect(useCanvasStore.getState().snapshotRefreshNonces).toEqual({ wp_1: 2, wp_2: 1 });
+
+    // Unmount sends canvas.detach
+    disconnect();
+    await flushMicrotasks();
+    expect(detachCalls.length).toBe(1);
+    expect(detachCalls[0].boardId).toBe(doc.id);
+    expect(typeof detachCalls[0].clientId).toBe("string");
   });
 });

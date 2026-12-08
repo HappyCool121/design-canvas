@@ -284,6 +284,13 @@ declare module "orca" {
         mcpUrl: string;
       };
     };
+    "canvas.detach": {
+      input: {
+        boardId?: string;
+        clientId?: string;
+      };
+      output: { ok: true };
+    };
     "canvas.rpc": {
       input: {
         boardId?: string;
@@ -358,6 +365,13 @@ declare module "orca" {
     "canvas:ui-action": {
       boardId: string;
       action: PluginUiAction;
+    };
+    "canvas:snapshot-updated": {
+      boardId: string;
+      nodeIds: string[];
+      origin?: string;
+      reason?: string;
+      updatedAt: number;
     };
   }
 }

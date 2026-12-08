@@ -3,17 +3,30 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CanvasStore } from "./store.js";
 import { renderAnnotatedImage } from "./annotator.js";
 import { createCanvasApp } from "./app.js";
 
 const tempDirs: string[] = [];
+let savedDesignCanvasBoard: string | undefined;
+let savedDesignCanvasUrl: string | undefined;
+
+beforeEach(() => {
+  savedDesignCanvasBoard = process.env.DESIGN_CANVAS_BOARD;
+  savedDesignCanvasUrl = process.env.DESIGN_CANVAS_URL;
+  delete process.env.DESIGN_CANVAS_BOARD;
+  delete process.env.DESIGN_CANVAS_URL;
+});
 
 afterEach(() => {
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
+  if (savedDesignCanvasBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
+  else process.env.DESIGN_CANVAS_BOARD = savedDesignCanvasBoard;
+  if (savedDesignCanvasUrl === undefined) delete process.env.DESIGN_CANVAS_URL;
+  else process.env.DESIGN_CANVAS_URL = savedDesignCanvasUrl;
 });
 
 describe("renderAnnotatedImage", () => {
@@ -164,11 +177,14 @@ describe("renderAnnotatedImage", () => {
       const bodyBuf = Buffer.from(await annotatedRes.arrayBuffer());
       expect((await sharp(bodyBuf).metadata()).format).toBe("png");
 
-      // HTTP /assets/*.svg sets strict sandbox CSP + nosniff
+      // HTTP /assets/*.svg sets strict sandbox + frame-ancestors 'none' CSP + X-Frame-Options: DENY + nosniff
       const rawSvgRes = await fetch(`${baseUrl}${svgNode.assetUrl}`);
       expect(rawSvgRes.status).toBe(200);
       expect(rawSvgRes.headers.get("x-content-type-options")).toBe("nosniff");
-      expect(rawSvgRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+      expect(rawSvgRes.headers.get("x-frame-options")).toBe("DENY");
+      expect(rawSvgRes.headers.get("content-security-policy")).toBe(
+        "default-src 'none'; frame-ancestors 'none'; sandbox",
+      );
       expect(rawSvgRes.headers.get("accept-ranges")).toBe("bytes");
 
       // P1-06: HTTP /assets/:filename streams from verified FD with working Range (206) and invalid Range (416)

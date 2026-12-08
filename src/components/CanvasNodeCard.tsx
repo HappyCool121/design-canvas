@@ -45,7 +45,7 @@ import type { AgentPresenceEntry, CanvasTool } from "../store/useCanvasStore";
 import { CommentPin } from "./CommentPin";
 import { ImageCropOverlay } from "./ImageCropOverlay";
 import { VideoTransportBar } from "./VideoTransportBar";
-import { WebPreviewNodeBody } from "./WebPreviewNodeBody";
+import { hasTransparentPreviewBg, WebPreviewNodeBody } from "./WebPreviewNodeBody";
 
 interface CanvasNodeCardProps {
   node: CanvasNode;
@@ -1201,7 +1201,15 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
               : tool === "hand"
                 ? "cursor-grab"
                 : "cursor-move"
-        } ${noteTheme ? noteTheme.card : "bg-white"}`}
+        } ${
+          noteTheme
+            ? noteTheme.card
+            : node.type === "web-preview" &&
+                node.source.kind === "url" &&
+                hasTransparentPreviewBg(node.source.url)
+              ? "bg-transparent"
+              : "bg-white"
+        }`}
       >
         {/* Polymorphic Node Body */}
         {node.type === "image" ? (
@@ -1309,6 +1317,10 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             onWakeLive={() => {
               onLocalPatch({ renderMode: "live" });
               onPersistPatch({ renderMode: "live" });
+            }}
+            onUseBaked={() => {
+              onLocalPatch({ renderMode: "baked" });
+              onPersistPatch({ renderMode: "baked" });
             }}
           />
         ) : (

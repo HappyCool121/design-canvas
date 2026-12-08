@@ -478,3 +478,53 @@ export async function startOrcaEditorDocumentSync(): Promise<EditorSyncHandle | 
     },
   };
 }
+
+export interface SnapshotUpdatedPayload {
+  boardId: string;
+  nodeIds: string[];
+  origin?: string;
+  reason?: string;
+  updatedAt?: number;
+}
+
+/**
+ * Subscribe to worker-pushed `canvas:snapshot-updated` events in Orca's isolated Custom Editor
+ * so headless-Chrome auto-rebakes (e.g., from the MUR WebSocket watcher) refresh cards automatically.
+ */
+export function subscribeOrcaSnapshotUpdated(
+  listener: (payload: SnapshotUpdatedPayload) => void,
+): { dispose(): void } | null {
+  const orca = getOrcaFrame();
+  if (!orca?.plugin?.on) return null;
+  return orca.plugin.on("canvas:snapshot-updated", (raw) => {
+    if (!raw || typeof raw !== "object") return;
+    const msg = raw as Record<string, unknown>;
+    const boardId = typeof msg.boardId === "string" ? msg.boardId.trim() : "";
+    const nodeIds = Array.isArray(msg.nodeIds)
+      ? msg.nodeIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : [];
+    if (!boardId || nodeIds.length === 0) return;
+    listener({
+      boardId,
+      nodeIds,
+      origin: typeof msg.origin === "string" ? msg.origin : undefined,
+      reason: typeof msg.reason === "string" ? msg.reason : undefined,
+      updatedAt: typeof msg.updatedAt === "number" ? msg.updatedAt : undefined,
+    });
+  });
+}
+
+/**
+ * Notify the Orca worker when an isolated Custom Editor tab detaches/unmounts so background
+ * MUR WebSocket watchers can be torn down immediately.
+ */
+export function notifyOrcaEditorDetach(boardId?: string | null, clientId?: string): void {
+  const orca = getOrcaFrame();
+  if (!orca?.plugin?.request) return;
+  void orca.plugin
+    .request("canvas.detach", {
+      ...(boardId ? { boardId } : {}),
+      ...(clientId ? { clientId } : {}),
+    })
+    .catch(() => {});
+}

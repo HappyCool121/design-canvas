@@ -351,6 +351,14 @@ export function createCanvasApp(options?: {
     return { board: resolved };
   };
 
+  // R2: Blanket anti-framing defaults on all canvas-origin responses so cross-origin URL previews
+  // cannot frame or access the canvas origin even across arbitrary in-frame redirects.
+  app.use((_req, res, next) => {
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    next();
+  });
+
   // P2-10: Close request admission immediately once shutdown begins
   let closing = false;
   app.use((req, res, next) => {
@@ -544,9 +552,9 @@ export function createCanvasApp(options?: {
         res.setHeader("ETag", etag);
         res.setHeader("X-Content-Type-Options", "nosniff");
         if (ext === ".svg") {
-          res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+          res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox");
         } else if (!SAFE_MEDIA_ASSET_EXTS.has(ext)) {
-          res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+          res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox");
           const safeDispositionName = path.basename(opened.diskPath).replace(/["\r\n\\]/g, "_");
           res.setHeader("Content-Disposition", `attachment; filename="${safeDispositionName}"`);
         }
@@ -766,6 +774,7 @@ export function createCanvasApp(options?: {
         },
       );
     }
+    res.removeHeader("X-Frame-Options");
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");

@@ -43,7 +43,9 @@ import {
 } from "../runtime/env";
 import {
   mergeDocuments3Way,
+  notifyOrcaEditorDetach,
   startOrcaEditorDocumentSync,
+  subscribeOrcaSnapshotUpdated,
   type EditorSyncHandle,
 } from "../runtime/editorDocumentSync";
 import { applyCanvasTheme } from "../runtime/theme";
@@ -133,6 +135,7 @@ interface CanvasStoreState {
   boards: BoardSummary[];
   orcaContext: OrcaBridgeContext | null;
   pendingNavigation: CanvasNavigateTarget | null;
+  snapshotRefreshNonces: Record<string, number>;
 
   // Version History state
   historyEntries: CanvasVersionSummary[];
@@ -259,6 +262,7 @@ interface CanvasStoreState {
 
   // Orca & Multi-Board Actions
   clearPendingNavigation: () => void;
+  bumpSnapshotRefreshNonces: (nodeIds: string[]) => void;
   refreshOrcaContext: () => Promise<void>;
   switchBoard: (boardId: string) => Promise<void>;
   createNewBoard: (name?: string) => Promise<void>;
@@ -459,6 +463,7 @@ function createBoardResetPatch() {
     redoStack: [] as RedoStackItem[],
     undoRedoInFlight: false,
     activeAgentPresence: {} as Record<string, AgentPresenceEntry>,
+    snapshotRefreshNonces: {} as Record<string, number>,
   };
 }
 
@@ -566,6 +571,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   boards: [],
   orcaContext: null,
   pendingNavigation: null,
+  snapshotRefreshNonces: {},
 
   historyEntries: [],
   undoHistoryEntries: [],
@@ -1345,6 +1351,14 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                 void get().refreshOrcaContext();
               }),
             );
+            const snapshotSub = subscribeOrcaSnapshotUpdated(({ boardId, nodeIds }) => {
+              const currentBoard = get().document?.id ?? getActiveBoardId();
+              if (boardId && currentBoard && boardId !== currentBoard) return;
+              get().bumpSnapshotRefreshNonces(nodeIds);
+            });
+            if (snapshotSub) {
+              subs.push(snapshotSub);
+            }
           }
         } catch (err) {
           if (!closed) {
@@ -1358,6 +1372,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
 
       return () => {
         closed = true;
+        if (!isSidebar) {
+          notifyOrcaEditorDetach(get().document?.id ?? getActiveBoardId(), api.FRAME_CLIENT_ID);
+        }
         if (activityTimer) clearTimeout(activityTimer);
         if (presencePruneTimer) clearTimeout(presencePruneTimer);
         if (conflictRefreshTimer) clearTimeout(conflictRefreshTimer);
@@ -3013,6 +3030,20 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
   },
 
   clearPendingNavigation: () => set({ pendingNavigation: null }),
+  bumpSnapshotRefreshNonces: (nodeIds) => {
+    if (!Array.isArray(nodeIds) || nodeIds.length === 0) return;
+    set((state) => {
+      const next = { ...state.snapshotRefreshNonces };
+      let changed = false;
+      for (const rawId of nodeIds) {
+        const id = typeof rawId === "string" ? rawId.trim() : "";
+        if (!id) continue;
+        next[id] = (next[id] ?? 0) + 1;
+        changed = true;
+      }
+      return changed ? { snapshotRefreshNonces: next } : state;
+    });
+  },
 
   refreshOrcaContext: async () => {
     try {

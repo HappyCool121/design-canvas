@@ -2,9 +2,184 @@ import { memo, useEffect, useRef, useState } from "react";
 import { AlertTriangle, ExternalLink, Play, RefreshCw, Snowflake } from "lucide-react";
 import type { WebPreviewNode } from "../../shared/types";
 import { fetchPreviewSrcDoc, getNodeSnapshotUrl } from "../api/client";
-import { useResolvedAssetState, withBoardQuery } from "../api/assetCache";
+import { openExternalOrSave, useResolvedAssetState, withBoardQuery } from "../api/assetCache";
 import { isOrcaIsolatedFrame } from "../runtime/env";
 import { useCanvasStore } from "../store/useCanvasStore";
+
+export const MUR_READY_TIMEOUT_MS = 5_000;
+export const CROSS_ORIGIN_URL_IFRAME_SANDBOX =
+  "allow-scripts allow-forms allow-popups allow-downloads allow-same-origin allow-modals";
+export const RESTRICTED_IFRAME_SANDBOX = "allow-scripts allow-forms allow-popups";
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+}
+
+function getEffectivePort(parsed: URL): string {
+  if (parsed.port) return parsed.port;
+  return parsed.protocol === "https:" ? "443" : "80";
+}
+
+/**
+ * Returns `true` (fail closed) if `rawUrl` is unparseable, uses a non-http(s) scheme,
+ * matches the current canvas origin, or targets a loopback address on any known canvas server port.
+ */
+export function isCanvasOriginUrl(
+  rawUrl: string,
+  serverPort?: number | null,
+  configuredPort?: number | null,
+): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return true;
+  }
+
+  const canvasPorts = new Set<string>(["4310"]);
+  if (typeof serverPort === "number" && Number.isInteger(serverPort) && serverPort > 0) {
+    canvasPorts.add(String(serverPort));
+  }
+  if (typeof configuredPort === "number" && Number.isInteger(configuredPort) && configuredPort > 0) {
+    canvasPorts.add(String(configuredPort));
+  }
+
+  if (typeof window !== "undefined" && window.location) {
+    const locOrigin = window.location.origin;
+    if (locOrigin && locOrigin !== "null" && parsed.origin === locOrigin) {
+      return true;
+    }
+    const locProto = window.location.protocol;
+    if (locProto === "http:" || locProto === "https:") {
+      const locPort = window.location.port || (locProto === "https:" ? "443" : "80");
+      if (locPort) canvasPorts.add(locPort);
+    }
+  }
+
+  if (isLoopbackHostname(parsed.hostname)) {
+    const targetPort = getEffectivePort(parsed);
+    if (canvasPorts.has(targetPort)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isLoopbackCrossOriginUrl(
+  rawUrl: string,
+  serverPort?: number | null,
+  configuredPort?: number | null,
+): boolean {
+  if (isCanvasOriginUrl(rawUrl, serverPort, configuredPort)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isMurEmbedUrl(
+  rawUrl: string,
+  serverPort?: number | null,
+  configuredPort?: number | null,
+): boolean {
+  if (!isLoopbackCrossOriginUrl(rawUrl, serverPort, configuredPort)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.pathname !== "/embed") return false;
+    const sp = parsed.searchParams;
+    return sp.get("source") === "ws" || sp.has("device") || sp.has("screen");
+  } catch {
+    return false;
+  }
+}
+
+export function hasTransparentPreviewBg(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.searchParams.get("bg")?.toLowerCase() === "transparent";
+  } catch {
+    return false;
+  }
+}
+
+export function attachMurReadyHandshake(params: {
+  targetWindow: Pick<Window, "addEventListener" | "removeEventListener">;
+  getIframeWindow: () => MessageEventSource | null | undefined;
+  expectedOrigin: string | null;
+  timeoutMs?: number;
+  onReady: () => void;
+  onTimeout: () => void;
+}): () => void {
+  let receivedReady = false;
+  const timeoutId = setTimeout(() => {
+    if (!receivedReady) {
+      params.onTimeout();
+    }
+  }, params.timeoutMs ?? MUR_READY_TIMEOUT_MS);
+
+  const onMessage = (event: MessageEvent) => {
+    const iframeWin = params.getIframeWindow();
+    if (!iframeWin || event.source !== iframeWin) return;
+    if (params.expectedOrigin && event.origin && event.origin !== params.expectedOrigin) return;
+    const data = event.data as { type?: unknown } | null | undefined;
+    if (data && typeof data === "object" && data.type === "mur:ready") {
+      receivedReady = true;
+      clearTimeout(timeoutId);
+      params.onReady();
+    }
+  };
+
+  params.targetWindow.addEventListener("message", onMessage);
+  return () => {
+    clearTimeout(timeoutId);
+    params.targetWindow.removeEventListener("message", onMessage);
+  };
+}
+
+export function getPreviewIframePolicy(
+  source: WebPreviewNode["source"],
+  serverPort?: number | null,
+  configuredPort?: number | null,
+): {
+  sandbox: string;
+  referrerPolicy: "origin" | "no-referrer";
+  isCrossOriginUrl: boolean;
+  isLoopbackUrl: boolean;
+} {
+  if (source.kind !== "url") {
+    return {
+      sandbox: RESTRICTED_IFRAME_SANDBOX,
+      referrerPolicy: "no-referrer",
+      isCrossOriginUrl: false,
+      isLoopbackUrl: false,
+    };
+  }
+  const isCanvasOrigin = isCanvasOriginUrl(source.url, serverPort, configuredPort);
+  if (isCanvasOrigin) {
+    return {
+      sandbox: RESTRICTED_IFRAME_SANDBOX,
+      referrerPolicy: "no-referrer",
+      isCrossOriginUrl: false,
+      isLoopbackUrl: false,
+    };
+  }
+  const isLoopbackUrl = isLoopbackCrossOriginUrl(source.url, serverPort, configuredPort);
+  return {
+    sandbox: CROSS_ORIGIN_URL_IFRAME_SANDBOX,
+    referrerPolicy: isLoopbackUrl ? "origin" : "no-referrer",
+    isCrossOriginUrl: true,
+    isLoopbackUrl,
+  };
+}
 
 interface WebPreviewNodeBodyProps {
   node: WebPreviewNode;
@@ -14,6 +189,7 @@ interface WebPreviewNodeBodyProps {
   snapshotReason: "frozen" | "eco" | "lod" | "budget" | "offscreen" | null;
   snapshotRefreshNonce?: number;
   onWakeLive?: () => void;
+  onUseBaked?: () => void;
 }
 
 export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
@@ -24,11 +200,22 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   snapshotReason,
   snapshotRefreshNonce,
   onWakeLive,
+  onUseBaked,
 }: WebPreviewNodeBodyProps) {
   const openInOrcaBrowser = useCanvasStore((s) => s.openInOrcaBrowser);
+  const updateNodeLocal = useCanvasStore((s) => s.updateNodeLocal);
+  const persistNodePatch = useCanvasStore((s) => s.persistNodePatch);
+  const isReadOnlyEditor = useCanvasStore((s) => s.isReadOnlyEditor);
+  const serverPort = useCanvasStore((s) => s.orcaContext?.serverPort);
+  const configuredPort = useCanvasStore((s) => s.orcaContext?.configuredPort);
+  const storeSnapshotNonce = useCanvasStore((s) => s.snapshotRefreshNonces[node.id] ?? 0);
   const activeBoardId = useCanvasStore((s) => s.activeBoardId ?? s.document?.id ?? null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [murReady, setMurReady] = useState(false);
+  const [murTimedOut, setMurTimedOut] = useState(false);
+  const [murRetryNonce, setMurRetryNonce] = useState(0);
+  const [forceBakedLocally, setForceBakedLocally] = useState(false);
   const [snapshotLoaded, setSnapshotLoaded] = useState(false);
   const [snapshotFailed, setSnapshotFailed] = useState(false);
   const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
@@ -49,7 +236,14 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   // we display headless-Chrome baked PNG snapshots instead (with a 1-click Live Browser handoff).
   const isUrlInIsolatedFrame = isolated && node.source.kind === "url";
   const isHtmlInIsolatedFrame = isolated && node.source.kind === "html";
-  const effectiveMountLive = shouldMountLive && !isUrlInIsolatedFrame;
+  const effectiveMountLive = shouldMountLive && !isUrlInIsolatedFrame && !forceBakedLocally;
+
+  const isMurEmbed =
+    node.source.kind === "url" && isMurEmbedUrl(node.source.url, serverPort, configuredPort);
+  const isTransparentBg =
+    node.source.kind === "url" && hasTransparentPreviewBg(node.source.url);
+  const surfaceBgClass = isTransparentBg ? "bg-transparent" : "bg-white";
+  const iframePolicy = getPreviewIframePolicy(node.source, serverPort, configuredPort);
 
   const isResponsive = node.viewportPreset === "responsive";
   const virtualW = isResponsive ? Math.max(200, Math.round(node.width)) : Math.max(240, node.viewportWidth);
@@ -74,12 +268,20 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
           activeBoardId ?? undefined,
         );
 
-  const effectiveRefreshNonce = (snapshotRefreshNonce ?? 0) + localRefreshNonce;
-  const rawSnapshotUrl = getNodeSnapshotUrl(node, effectiveRefreshNonce || undefined);
+  const manualRefreshNonce = (snapshotRefreshNonce ?? 0) + localRefreshNonce;
+  const rawSnapshotUrl = getNodeSnapshotUrl(
+    node,
+    manualRefreshNonce || undefined,
+    storeSnapshotNonce || undefined,
+  );
   const needsSrcDocFallback =
     isHtmlInIsolatedFrame && effectiveMountLive && Boolean(activeSrcDocError);
   const shouldFetchSnapshot =
-    !effectiveMountLive || Boolean(effectiveRefreshNonce) || needsSrcDocFallback;
+    !effectiveMountLive ||
+    Boolean(manualRefreshNonce) ||
+    Boolean(storeSnapshotNonce) ||
+    needsSrcDocFallback ||
+    (isMurEmbed && !murReady);
   const snapshotState = useResolvedAssetState(shouldFetchSnapshot ? rawSnapshotUrl : null);
   const resolvedSnapshotUrl = snapshotState.url;
   const isSnapshotError = snapshotFailed || snapshotState.status === "error";
@@ -157,10 +359,46 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
     srcDocRetryNonce,
   ]);
 
+  // Reset local baked fallback when node source/board/live state changes
+  useEffect(() => {
+    setForceBakedLocally(false);
+  }, [boardKey, node.id, node.revision, iframeSrc, shouldMountLive]);
+
   // Reset loaded state when board, source revision, or srcDoc changes or iframe unmounts
   useEffect(() => {
     setIframeLoaded(false);
-  }, [boardKey, node.id, node.revision, iframeSrc, effectiveMountLive, activeSrcDoc]);
+  }, [boardKey, node.id, node.revision, iframeSrc, effectiveMountLive, activeSrcDoc, murRetryNonce]);
+
+  // MUR embed readiness handshake: keep baked snapshot visible until `mur:ready` arrives,
+  // and surface a non-blocking recovery pill if MUR does not become ready within 5 seconds.
+  useEffect(() => {
+    setMurReady(false);
+    setMurTimedOut(false);
+    if (!isMurEmbed || !effectiveMountLive) {
+      return;
+    }
+
+    let expectedOrigin: string | null = null;
+    try {
+      expectedOrigin = new URL(iframeSrc).origin;
+    } catch {
+      expectedOrigin = null;
+    }
+
+    return attachMurReadyHandshake({
+      targetWindow: window,
+      getIframeWindow: () => iframeRef.current?.contentWindow,
+      expectedOrigin,
+      timeoutMs: MUR_READY_TIMEOUT_MS,
+      onReady: () => {
+        setMurReady(true);
+        setMurTimedOut(false);
+      },
+      onTimeout: () => {
+        setMurTimedOut(true);
+      },
+    });
+  }, [boardKey, node.id, node.revision, iframeSrc, effectiveMountLive, isMurEmbed, murRetryNonce]);
 
   useEffect(() => {
     setSnapshotLoaded(false);
@@ -179,9 +417,30 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
     setSrcDocRetryNonce((n) => n + 1);
   };
 
+  const handleRetryMurLive = () => {
+    setMurTimedOut(false);
+    setMurReady(false);
+    setMurRetryNonce((n) => n + 1);
+  };
+
+  const handleUseBaked = () => {
+    if (onUseBaked && !isReadOnlyEditor) {
+      onUseBaked();
+      return;
+    }
+    if (!isReadOnlyEditor) {
+      updateNodeLocal(node.id, { renderMode: "baked" });
+      void persistNodePatch(node.id, { renderMode: "baked" });
+      return;
+    }
+    setForceBakedLocally(true);
+  };
+
+  const previewReady = isMurEmbed ? murReady : iframeLoaded;
+
   // Zero-reload pause/resume bridge for inline HTML/WebGL previews during pan/zoom gestures
   useEffect(() => {
-    if (!effectiveMountLive || !iframeLoaded) return;
+    if (!effectiveMountLive || !previewReady) return;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: "design-canvas:set-active", active: !isNavigating },
@@ -190,22 +449,14 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
     } catch {
       // Ignore cross-origin postMessage restrictions
     }
-  }, [effectiveMountLive, iframeLoaded, isNavigating]);
+  }, [effectiveMountLive, previewReady, isNavigating]);
 
-  const showSnapshotLayer = !effectiveMountLive || !iframeLoaded;
-
-  // Never grant allow-same-origin to any preview iframe (URL or inline HTML).
-  // URL previews can redirect or navigate to another origin after initial load,
-  // and sandbox privileges persist across in-frame navigation.
-  const iframeSandbox =
-    node.source.kind === "url"
-      ? "allow-scripts allow-forms allow-popups allow-downloads"
-      : "allow-scripts allow-forms allow-popups";
+  const showSnapshotLayer = !effectiveMountLive || !previewReady;
 
   return (
     <div
       data-preview-state={effectiveMountLive ? "live" : "baked"}
-      className="relative h-full w-full overflow-clip rounded-[11px] bg-white"
+      className={`relative h-full w-full overflow-clip rounded-[11px] ${surfaceBgClass}`}
     >
       {/* Baked Static Snapshot Layer (zero GPU/WebGL cost when sleeping, frozen, zoomed out, loading, or fallback) */}
       {showSnapshotLayer && shouldFetchSnapshot && resolvedSnapshotUrl && !isSnapshotError && (
@@ -216,7 +467,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
           decoding="async"
           onLoad={() => setSnapshotLoaded(true)}
           onError={() => setSnapshotFailed(true)}
-          className={`absolute inset-0 h-full w-full object-fill pointer-events-none select-none transition-opacity duration-150 ${
+          className={`absolute inset-0 z-[5] h-full w-full object-fill pointer-events-none select-none transition-opacity duration-150 ${
             snapshotLoaded ? "opacity-100" : "opacity-0"
           }`}
         />
@@ -336,23 +587,73 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
       {effectiveMountLive && (!isHtmlInIsolatedFrame || activeSrcDoc !== null) && (
         <iframe
           ref={iframeRef}
-          key={`${boardKey}-${node.id}-${node.revision}-${isHtmlInIsolatedFrame ? "srcdoc" : "src"}`}
+          key={`${boardKey}-${node.id}-${node.revision}-${isHtmlInIsolatedFrame ? "srcdoc" : "src"}-${murRetryNonce}`}
           title={node.title}
           src={isHtmlInIsolatedFrame ? undefined : iframeSrc}
           srcDoc={isHtmlInIsolatedFrame ? (activeSrcDoc ?? undefined) : undefined}
           onLoad={() => setIframeLoaded(true)}
-          sandbox={iframeSandbox}
-          referrerPolicy="no-referrer"
+          sandbox={iframePolicy.sandbox}
+          referrerPolicy={iframePolicy.referrerPolicy}
           style={{
             width: virtualW,
             height: virtualH,
             transform: `scale(${scaleX}, ${scaleY})`,
             transformOrigin: "0 0",
           }}
-          className={`absolute left-0 top-0 block border-0 bg-white ${
-            interactive ? "pointer-events-auto" : "pointer-events-none"
-          }`}
+          className={`absolute left-0 top-0 block border-0 ${surfaceBgClass} transition-opacity duration-150 ${
+            previewReady ? "opacity-100" : "opacity-0"
+          } ${interactive && previewReady ? "pointer-events-auto" : "pointer-events-none"}`}
         />
+      )}
+
+      {/* Non-blocking recovery pill when a live MUR embed does not emit mur:ready within 5s */}
+      {isMurEmbed && effectiveMountLive && murTimedOut && !murReady && (
+        <div
+          data-mur-fallback-pill="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-auto absolute bottom-2 right-2 z-20 flex flex-wrap items-center gap-1 rounded-full bg-slate-900/85 px-2.5 py-1 text-[10px] font-semibold text-white shadow-md backdrop-blur-xs"
+        >
+          <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" />
+          <span className="text-amber-200">Live MUR preview unavailable</span>
+          <span className="text-white/30">·</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleRetryMurLive();
+            }}
+            className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 hover:bg-white/15 cursor-pointer"
+          >
+            <RefreshCw className="h-2.5 w-2.5 text-sky-300" />
+            <span>Retry Live</span>
+          </button>
+          <span className="text-white/30">·</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleUseBaked();
+            }}
+            className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 hover:bg-white/15 cursor-pointer"
+          >
+            <Snowflake className="h-2.5 w-2.5 text-slate-300" />
+            <span>Use Baked</span>
+          </button>
+          <span className="text-white/30">·</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (node.source.kind === "url") {
+                void openExternalOrSave(node.source.url);
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-emerald-300 hover:bg-white/15 cursor-pointer"
+          >
+            <ExternalLink className="h-2.5 w-2.5" />
+            <span>Open in Browser</span>
+          </button>
+        </div>
       )}
 
       {/* Subtle notice when large assets were omitted from isolated srcDoc preview */}

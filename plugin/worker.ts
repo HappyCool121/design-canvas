@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { nanoid } from "nanoid";
+import WebSocket from "ws";
 import type { OrcaWorkerApi } from "orca/worker";
 import type {
   CanvasDocument,
@@ -125,6 +126,66 @@ const MAX_TRANSFER_CACHE_ENTRIES = 8;
 const PENDING_LAUNCH_TTL_MS = 15_000;
 const MAX_NOTIFICATION_KEYS = 200;
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 2_000;
+const MUR_REBAKE_DEBOUNCE_MS = 250;
+const MUR_WS_RECONNECT_BASE_MS = 1_000;
+const MUR_WS_RECONNECT_MAX_MS = 15_000;
+
+interface MurOriginTarget {
+  origin: string;
+  wsUrl: string;
+}
+
+interface MurOriginWatcher {
+  origin: string;
+  wsUrl: string;
+  boardIds: Set<string>;
+  ws: WebSocket | null;
+  debounceTimer: ReturnType<typeof setTimeout> | null;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  reconnectAttempt: number;
+  rebakeInFlight: boolean;
+  rebakeQueued: boolean;
+  pendingReason: string;
+  disposed: boolean;
+}
+
+function parseLoopbackMurOrigin(
+  rawUrl: string,
+  excludedPorts: ReadonlySet<string>,
+): MurOriginTarget | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const hostLower = parsed.hostname.toLowerCase();
+  if (
+    hostLower !== "127.0.0.1" &&
+    hostLower !== "localhost" &&
+    hostLower !== "::1" &&
+    hostLower !== "[::1]"
+  ) {
+    return null;
+  }
+  const effectivePort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  if (excludedPorts.has(effectivePort)) return null;
+  if (parsed.pathname !== "/embed") return null;
+  const sp = parsed.searchParams;
+  if (sp.get("source") !== "ws" && !sp.has("device") && !sp.has("screen")) {
+    return null;
+  }
+
+  const normalizedHost =
+    hostLower === "localhost" ? "127.0.0.1" : hostLower === "::1" ? "[::1]" : hostLower;
+  const portSuffix = parsed.port ? `:${parsed.port}` : "";
+  const origin = `${parsed.protocol}//${normalizedHost}${portSuffix}`;
+  const wsProto = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${wsProto}//${normalizedHost}${portSuffix}/__mur/ws`;
+  return { origin, wsUrl };
+}
 
 const READ_ONLY_CANVAS_RPC_ACTIONS = new Set<CanvasRpcAction>([
   "getCanvas",
@@ -389,6 +450,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const pendingLaunchOverrides: PendingLaunchOverride[] = [];
   const terminalScopeBindings = new Map<string, { boardId: string; focusSessionId?: string }>();
   const readOnlyClients = new Set<string>();
+  const attachedEditorClients = new Map<string, string>();
+  const murWatchers = new Map<string, MurOriginWatcher>();
+  const activeMurRebakes = new Set<Promise<unknown>>();
   const selectionByBoard = new Map<string, CanvasSelectionState>();
   const lastNotificationAt = new Map<string, number>();
   const seenActivityEventIds = new Set<string>();
@@ -1177,6 +1241,276 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
   await updateStatusBar(false);
 
+  const getExcludedCanvasPorts = (): Set<string> =>
+    new Set<string>([String(serverPort), String(settings.port), String(MANIFEST_MCP_PORT)]);
+
+  const disposeMurWatcher = (origin: string): void => {
+    const watcher = murWatchers.get(origin);
+    if (!watcher) return;
+    watcher.disposed = true;
+    murWatchers.delete(origin);
+    if (watcher.debounceTimer) {
+      clearTimeout(watcher.debounceTimer);
+      watcher.debounceTimer = null;
+    }
+    if (watcher.reconnectTimer) {
+      clearTimeout(watcher.reconnectTimer);
+      watcher.reconnectTimer = null;
+    }
+    const ws = watcher.ws;
+    watcher.ws = null;
+    if (ws) {
+      try {
+        ws.removeAllListeners();
+        ws.on("error", () => {});
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1000, "detached");
+          const forceTerminate = setTimeout(() => {
+            try {
+              if (ws.readyState !== WebSocket.CLOSED) {
+                ws.terminate();
+              }
+            } catch {
+              // Ignore
+            }
+          }, 250);
+          forceTerminate.unref?.();
+        } else if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.CLOSING) {
+          ws.terminate();
+        }
+      } catch {
+        // Best-effort close
+      }
+    }
+  };
+
+  const disposeAllMurWatchers = (): void => {
+    for (const origin of Array.from(murWatchers.keys())) {
+      disposeMurWatcher(origin);
+    }
+  };
+
+  const startMurWatcher = (origin: string, wsUrl: string, initialBoardIds: Set<string>): void => {
+    const watcher: MurOriginWatcher = {
+      origin,
+      wsUrl,
+      boardIds: new Set(initialBoardIds),
+      ws: null,
+      debounceTimer: null,
+      reconnectTimer: null,
+      reconnectAttempt: 0,
+      rebakeInFlight: false,
+      rebakeQueued: false,
+      pendingReason: "manifest",
+      disposed: false,
+    };
+    murWatchers.set(origin, watcher);
+
+    const triggerRebake = (): void => {
+      if (watcher.disposed || shuttingDown) return;
+      if (watcher.rebakeInFlight) {
+        watcher.rebakeQueued = true;
+        return;
+      }
+      watcher.rebakeInFlight = true;
+
+      const job = (async () => {
+        try {
+          while (!watcher.disposed && !shuttingDown) {
+            watcher.rebakeQueued = false;
+            const reason = watcher.pendingReason || "manifest";
+            const excludedPorts = getExcludedCanvasPorts();
+
+            for (const boardId of Array.from(watcher.boardIds)) {
+              if (watcher.disposed || shuttingDown) break;
+              const managed = boardManager.findBoard(boardId);
+              if (!managed || managed.store.isDisposed()) continue;
+
+              const doc = managed.store.getCanvas();
+              const murNodes = doc.nodes.filter((n) => {
+                if (n.type !== "web-preview" || n.source.kind !== "url") return false;
+                const parsed = parseLoopbackMurOrigin(n.source.url, excludedPorts);
+                return parsed?.origin === watcher.origin;
+              });
+
+              const updatedNodeIds: string[] = [];
+              for (const node of murNodes) {
+                if (watcher.disposed || shuttingDown || managed.store.isDisposed()) break;
+                if (node.type !== "web-preview" || node.source.kind !== "url") continue;
+                try {
+                  await managed.snapshotCache.getOrBakeSnapshot({
+                    node,
+                    targetUrl: node.source.url,
+                    forceRefresh: true,
+                  });
+                  updatedNodeIds.push(node.id);
+                } catch {
+                  // Best-effort re-bake; ignore transient screenshot errors
+                }
+              }
+
+              if (updatedNodeIds.length > 0 && !watcher.disposed && !shuttingDown) {
+                const updatedSet = new Set(updatedNodeIds);
+                for (const [transferId, entry] of transferCache.entries()) {
+                  if (
+                    entry.boardId === managed.id &&
+                    entry.kind === "snapshot" &&
+                    updatedSet.has(entry.ref)
+                  ) {
+                    transferCache.delete(transferId);
+                  }
+                }
+                try {
+                  orca.panels.post("canvas:snapshot-updated", {
+                    boardId: managed.id,
+                    nodeIds: updatedNodeIds,
+                    origin: watcher.origin,
+                    reason,
+                    updatedAt: Date.now(),
+                  });
+                } catch {
+                  // Ignore if no Custom Editor panel is open
+                }
+              }
+            }
+
+            if (!watcher.rebakeQueued) break;
+          }
+        } finally {
+          watcher.rebakeInFlight = false;
+        }
+      })();
+
+      activeMurRebakes.add(job);
+      void job.finally(() => {
+        activeMurRebakes.delete(job);
+      });
+    };
+
+    const scheduleRebake = (reason: string): void => {
+      if (watcher.disposed || shuttingDown) return;
+      watcher.pendingReason = reason;
+      if (watcher.debounceTimer) {
+        clearTimeout(watcher.debounceTimer);
+      }
+      watcher.debounceTimer = setTimeout(() => {
+        watcher.debounceTimer = null;
+        triggerRebake();
+      }, MUR_REBAKE_DEBOUNCE_MS);
+      watcher.debounceTimer.unref?.();
+    };
+
+    const scheduleReconnect = (): void => {
+      if (watcher.disposed || shuttingDown || watcher.reconnectTimer) return;
+      const delay = Math.min(
+        MUR_WS_RECONNECT_MAX_MS,
+        MUR_WS_RECONNECT_BASE_MS * Math.pow(2, watcher.reconnectAttempt),
+      );
+      watcher.reconnectAttempt = Math.min(watcher.reconnectAttempt + 1, 6);
+      watcher.reconnectTimer = setTimeout(() => {
+        watcher.reconnectTimer = null;
+        connectSocket();
+      }, delay);
+      watcher.reconnectTimer.unref?.();
+    };
+
+    const connectSocket = (): void => {
+      if (watcher.disposed || shuttingDown) return;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(watcher.wsUrl, {
+          headers: { Origin: watcher.origin },
+        });
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      watcher.ws = ws;
+
+      ws.on("open", () => {
+        if (watcher.disposed || shuttingDown) {
+          try {
+            ws.close(1000, "detached");
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        watcher.reconnectAttempt = 0;
+      });
+
+      ws.on("message", (raw) => {
+        if (watcher.disposed || shuttingDown) return;
+        try {
+          const parsed = JSON.parse(String(raw)) as { type?: unknown };
+          if (parsed && (parsed.type === "manifest" || parsed.type === "assets-changed")) {
+            scheduleRebake(parsed.type);
+          }
+        } catch {
+          // Ignore non-JSON MUR frames
+        }
+      });
+
+      ws.on("close", () => {
+        if (watcher.ws === ws) {
+          watcher.ws = null;
+        }
+        scheduleReconnect();
+      });
+
+      ws.on("error", () => {
+        // Error is followed by close; swallow to prevent unhandled error events
+      });
+    };
+
+    connectSocket();
+  };
+
+  const reconcileMurWatchers = (): void => {
+    if (shuttingDown) {
+      disposeAllMurWatchers();
+      return;
+    }
+
+    const excludedPorts = getExcludedCanvasPorts();
+    const desired = new Map<string, { wsUrl: string; boardIds: Set<string> }>();
+
+    for (const [clientKey, boardId] of Array.from(attachedEditorClients.entries())) {
+      const managed = boardManager.findBoard(boardId);
+      if (!managed || managed.store.isDisposed()) {
+        attachedEditorClients.delete(clientKey);
+        continue;
+      }
+      const doc = managed.store.getCanvas();
+      for (const node of doc.nodes) {
+        if (node.type !== "web-preview" || node.source.kind !== "url") continue;
+        const target = parseLoopbackMurOrigin(node.source.url, excludedPorts);
+        if (!target) continue;
+        let entry = desired.get(target.origin);
+        if (!entry) {
+          entry = { wsUrl: target.wsUrl, boardIds: new Set() };
+          desired.set(target.origin, entry);
+        }
+        entry.boardIds.add(managed.id);
+      }
+    }
+
+    for (const origin of Array.from(murWatchers.keys())) {
+      if (!desired.has(origin)) {
+        disposeMurWatcher(origin);
+      }
+    }
+
+    for (const [origin, info] of desired.entries()) {
+      const existing = murWatchers.get(origin);
+      if (existing && !existing.disposed) {
+        existing.boardIds = info.boardIds;
+      } else {
+        startMurWatcher(origin, info.wsUrl, info.boardIds);
+      }
+    }
+  };
+
   // Subscribe to BoardManager events -> sync Custom Editors, Sidebar Panel, Status Bar, Notifications
   const unsubBoardChange = boardManager.onChange(({ boardId, document }) => {
     if (shuttingDown) return;
@@ -1201,6 +1535,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } catch {
       // Ignore when no panels/editors are open
     }
+    reconcileMurWatchers();
     void updateStatusBar(false);
     pushSummaryEverywhere();
   });
@@ -1315,6 +1650,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const unsubRegistry = boardManager.onRegistryChanged(() => {
     if (shuttingDown) return;
+    reconcileMurWatchers();
     void updateStatusBar(false);
     pushSummaryEverywhere();
   });
@@ -1641,6 +1977,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       } else {
         readOnlyClients.delete(clientKey);
       }
+      attachedEditorClients.set(clientKey, managed.id);
+      reconcileMurWatchers();
 
       return {
         boardId: managed.id,
@@ -1653,6 +1991,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         serverUrl: getServerUrl(managed.id),
         mcpUrl: getMcpUrl(),
       };
+    }),
+  );
+
+  disposables.push(
+    orca.panels.handle("canvas.detach", async (input) => {
+      if (shuttingDown) {
+        return { ok: true as const };
+      }
+      const explicitClientId = input?.clientId?.trim();
+      if (explicitClientId) {
+        attachedEditorClients.delete(explicitClientId);
+        readOnlyClients.delete(explicitClientId);
+      } else if (input?.boardId?.trim()) {
+        const key = resolveClientKey(undefined, input.boardId.trim());
+        attachedEditorClients.delete(key);
+        readOnlyClients.delete(key);
+      }
+      reconcileMurWatchers();
+      return { ok: true as const };
     }),
   );
 
@@ -1873,6 +2230,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           }
           case "activateBoard": {
             const next = boardManager.setActiveBoard(String(p.boardId || ""), currentWorkspace?.workspaceId ?? null);
+            if (explicitClientId && attachedEditorClients.has(explicitClientId)) {
+              attachedEditorClients.set(explicitClientId, next.id);
+              reconcileMurWatchers();
+            }
             return { activeBoardId: next.id, document: next.store.getCanvas() };
           }
           case "deleteBoard": {
@@ -2480,6 +2841,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeShutdown = async () => {
     // P2-10: Close admission FIRST before taking the drain set so no new RPCs or boards can start during shutdown
     shuttingDown = true;
+    disposeAllMurWatchers();
+    attachedEditorClients.clear();
     for (const up of pendingUploads.values()) {
       up.cancelled = true;
     }
@@ -2531,10 +2894,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         // Best-effort disposal & drain
       }
 
-      // Drain active finalizations cleanly (bounded 2s timeout)
-      if (activeFinalizations.size > 0) {
+      // Drain active finalizations and MUR auto-rebakes cleanly (bounded 2s timeout)
+      const activeJobs = [...Array.from(activeFinalizations), ...Array.from(activeMurRebakes)];
+      if (activeJobs.length > 0) {
         await Promise.race([
-          Promise.allSettled(Array.from(activeFinalizations)),
+          Promise.allSettled(activeJobs),
           new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_DRAIN_TIMEOUT_MS)),
         ]);
       }
@@ -2548,6 +2912,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       pendingUploads.clear();
       activeFinalizations.clear();
+      activeMurRebakes.clear();
       transferCache.clear();
       pendingLaunchOverrides.length = 0;
       terminalScopeBindings.clear();

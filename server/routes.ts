@@ -797,7 +797,7 @@ export function createApiRouter(
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("X-Content-Type-Options", "nosniff");
         if (result.mimeType !== "image/png") {
-          res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+          res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox");
         }
         res.send(result.buffer);
       };

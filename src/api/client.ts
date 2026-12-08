@@ -397,6 +397,7 @@ export function batchMoveNodes(
 export function getNodeSnapshotUrl(
   node: Pick<WebPreviewNode, "id" | "revision" | "viewportWidth" | "viewportHeight">,
   refreshNonce?: number,
+  cacheBustNonce?: number,
 ): string {
   const params = new URLSearchParams({
     rev: String(node.revision || 1),
@@ -406,6 +407,9 @@ export function getNodeSnapshotUrl(
   if (refreshNonce) {
     params.set("refresh", "1");
     params.set("t", String(refreshNonce));
+  }
+  if (cacheBustNonce) {
+    params.set("v", String(cacheBustNonce));
   }
   return `/api/nodes/${encodeURIComponent(node.id)}/snapshot?${params.toString()}`;
 }

@@ -1324,4 +1324,158 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
     expect(surgicalRevert.isError).toBeFalsy();
     expect((boardSpec.store.getNode(noteInScope.id) as { content?: string })?.content).toBe("Original copy");
   });
+
+  it("R2: enforces blanket X-Frame-Options: DENY and frame-ancestors 'none' on all non-preview routes while keeping /previews/:id sandboxed", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-r2-framing-test-"));
+    const staticDistDir = path.join(dir, "static-dist");
+    fs.mkdirSync(path.join(staticDistDir, "assets"), { recursive: true });
+    fs.writeFileSync(
+      path.join(staticDistDir, "index.html"),
+      "<!doctype html><html><head><title>Canvas</title></head><body><div id='root'></div></body></html>",
+      "utf-8",
+    );
+    fs.writeFileSync(path.join(staticDistDir, "assets", "bundle.js"), "console.log('canvas');", "utf-8");
+
+    const boardManager = new BoardManager({ rootDir: dir });
+    const appInstance = createCanvasApp({
+      boardManager,
+      serveStaticDist: true,
+      staticDistDir,
+      orcaBridge: {
+        getContext: async () => ({
+          inOrca: true,
+          workspace: null,
+          activeBoardId: boardManager.resolveBoard().id,
+          boards: boardManager.listBoards(),
+          agents: [],
+          themeScheme: "dark",
+          themeMode: "orca",
+          defaultOpenMode: "embedded-browser",
+          defaultAgent: "claude",
+          serverPort: 4310,
+          configuredPort: 4310,
+          portConflict: false,
+          mcpUrl: "http://127.0.0.1:4310/mcp",
+          browserUseAvailable: true,
+        }),
+        getTheme: () => ({ colorScheme: "dark", themeMode: "orca" }),
+        launchAgent: async () => ({ terminalId: "t1" }),
+        sendToAgent: async () => ({ accepted: true }),
+        focusTerminal: async () => ({ focused: true }),
+        openBoardInEditor: async () => ({ opened: true }),
+        openBoardInBrowser: async () => ({ opened: true, url: "http://127.0.0.1:4310" }),
+      },
+    });
+    await new Promise<void>((resolve) => appInstance.httpServer.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(async () => {
+      await appInstance.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const addr = appInstance.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const bridgeToken = appInstance.bridgeToken!;
+    const authHeaders = { "X-Orca-Bridge-Token": bridgeToken };
+
+    const board = boardManager.resolveBoard();
+    const tinyPng = await sharp({
+      create: { width: 4, height: 4, channels: 4, background: { r: 20, g: 30, b: 40, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const imgNode = await board.store.addImageNodeFromBuffer({
+      buffer: tinyPng,
+      filename: "sample.png",
+      mimeType: "image/png",
+      title: "Sample PNG",
+    });
+    const svgNode = await board.store.addImageNodeFromBuffer({
+      buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>', "utf-8"),
+      filename: "vector.svg",
+      mimeType: "image/svg+xml",
+      title: "Sample SVG",
+    });
+    const htmlPreview = board.store.addWebPreviewNode({
+      title: "Inline Proto",
+      source: { kind: "html", html: "<h1>Hello Proto</h1>" },
+    });
+
+    const assertAntiFramed = (res: Response, label: string) => {
+      expect(res.headers.get("x-frame-options"), `${label} X-Frame-Options`).toBe("DENY");
+      expect(
+        res.headers.get("content-security-policy"),
+        `${label} CSP frame-ancestors`,
+      ).toContain("frame-ancestors 'none'");
+    };
+
+    // 1. App shell `/`
+    const rootRes = await fetch(`${baseUrl}/`);
+    expect(rootRes.status).toBe(200);
+    assertAntiFramed(rootRes, "/");
+
+    // 2. `/api/health`, `/api/boards`, `/api/orca/context`
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    expect(healthRes.status).toBe(200);
+    assertAntiFramed(healthRes, "/api/health");
+
+    const boardsRes = await fetch(`${baseUrl}/api/boards`, { headers: authHeaders });
+    expect(boardsRes.status).toBe(200);
+    assertAntiFramed(boardsRes, "/api/boards");
+
+    const orcaCtxRes = await fetch(`${baseUrl}/api/orca/context`, { headers: authHeaders });
+    expect(orcaCtxRes.status).toBe(200);
+    assertAntiFramed(orcaCtxRes, "/api/orca/context");
+
+    // 3. `/mcp` (GET 405 & POST)
+    const mcpGetRes = await fetch(`${baseUrl}/mcp`);
+    expect(mcpGetRes.status).toBe(405);
+    assertAntiFramed(mcpGetRes, "GET /mcp");
+
+    const mcpPostRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "r2-test", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(mcpPostRes.status).toBe(200);
+    assertAntiFramed(mcpPostRes, "POST /mcp");
+
+    // 4. `/assets/*`: uploaded PNG, uploaded SVG, and static Vite bundle
+    const pngRes = await fetch(`${baseUrl}${imgNode.assetUrl}?board=${encodeURIComponent(board.id)}`, {
+      headers: authHeaders,
+    });
+    expect(pngRes.status).toBe(200);
+    assertAntiFramed(pngRes, "/assets/*.png");
+
+    const svgRes = await fetch(`${baseUrl}${svgNode.assetUrl}?board=${encodeURIComponent(board.id)}`, {
+      headers: authHeaders,
+    });
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(svgRes.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; frame-ancestors 'none'; sandbox",
+    );
+
+    const staticJsRes = await fetch(`${baseUrl}/assets/bundle.js`);
+    expect(staticJsRes.status).toBe(200);
+    assertAntiFramed(staticJsRes, "/assets/bundle.js");
+
+    // 5. `/previews/:id` overrides anti-framing to allow self/loopback framing under HTTP sandbox allow-scripts (NO allow-same-origin)
+    const previewRes = await fetch(
+      `${baseUrl}/previews/${encodeURIComponent(htmlPreview.id)}?rev=${htmlPreview.revision}&board=${encodeURIComponent(board.id)}`,
+      { headers: authHeaders },
+    );
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.headers.get("x-frame-options")).toBeNull();
+    expect(previewRes.headers.get("content-security-policy")).toBe(
+      "sandbox allow-scripts; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*",
+    );
+  });
 });
