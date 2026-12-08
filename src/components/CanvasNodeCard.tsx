@@ -740,7 +740,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         }`}
       >
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-white/90 text-slate-500 shadow-xs ring-1 ring-slate-200/80">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-white/90 text-slate-500 shadow-xs ring-1 ring-slate-200/80 dark:bg-[#262830] dark:text-[#b4bac6] dark:ring-0 dark:shadow-none">
             {node.type === "image" ? (
               <ImageIcon className="h-3 w-3" />
             ) : node.type === "video" ? (
@@ -835,7 +835,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
           }`}
         >
           {node.type === "note" && (
-            <div className="mr-1 flex items-center gap-1 rounded-full bg-white/90 px-1.5 py-1 ring-1 ring-slate-200/80">
+            <div className="mr-1 flex items-center gap-1 rounded-full bg-white/90 px-1.5 py-1 ring-1 ring-slate-200/80 dark:bg-[#23252b] dark:ring-0">
               {NOTE_SWATCHES.map((swatch) => (
                 <button
                   key={swatch.color}
@@ -848,7 +848,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                   }}
                   title={`Note color: ${swatch.color}`}
                   className={`h-2.5 w-2.5 rounded-full ${swatch.dot} cursor-pointer ${
-                    node.color === swatch.color ? "ring-2 ring-slate-700 ring-offset-1" : ""
+                    node.color === swatch.color ? "ring-2 ring-slate-700 ring-offset-1 dark:ring-[#eceef2] dark:ring-offset-[#23252b]" : ""
                   }`}
                 />
               ))}
@@ -879,10 +879,10 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
               }
               className={`rounded-md p-1 shadow-xs ring-1 transition-colors cursor-pointer ${
                 effectiveCropping
-                  ? "bg-indigo-600 text-white ring-indigo-600"
+                  ? "bg-indigo-600 text-white ring-indigo-600 dark:bg-[#3d424f] dark:text-[#f5f6f8] dark:ring-0"
                   : activeImageCrop
-                    ? "bg-indigo-50 text-indigo-700 ring-indigo-200 hover:bg-indigo-100"
-                    : "bg-white/90 text-slate-500 ring-slate-200/80 hover:text-indigo-600"
+                    ? "bg-indigo-50 text-indigo-700 ring-indigo-200 hover:bg-indigo-100 dark:bg-[#31343e] dark:text-[#eceef2] dark:ring-0 dark:hover:bg-[#3c404d]"
+                    : "bg-white/90 text-slate-500 ring-slate-200/80 hover:text-indigo-600 dark:bg-[#23252b] dark:text-[#a2a8b6] dark:ring-0 dark:hover:bg-[#2f323b] dark:hover:text-[#eceef2]"
               }`}
             >
               <Crop className="h-3.5 w-3.5" />
@@ -904,7 +904,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             className={`rounded-md p-1 shadow-xs ring-1 transition-colors cursor-pointer ${
               (isActiveSessionFocused ?? isFocused)
                 ? FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].activeButton
-                : "bg-white/90 text-slate-500 ring-slate-200/80 hover:text-amber-600"
+                : "bg-white/90 text-slate-500 ring-slate-200/80 hover:text-amber-600 dark:bg-[#23252b] dark:text-[#a2a8b6] dark:ring-0 dark:hover:bg-[#2f323b] dark:hover:text-amber-300"
             }`}
           >
             <Crosshair className="h-3.5 w-3.5" />
@@ -920,7 +920,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
               onSwitchToComment();
             }}
             title="Pin a comment on this item (C)"
-            className="rounded-md bg-white/90 p-1 text-slate-500 shadow-xs ring-1 ring-slate-200/80 hover:text-indigo-600 cursor-pointer"
+            className="rounded-md bg-white/90 p-1 text-slate-500 shadow-xs ring-1 ring-slate-200/80 hover:text-indigo-600 cursor-pointer dark:bg-[#23252b] dark:text-[#a2a8b6] dark:ring-0 dark:hover:bg-[#2f323b] dark:hover:text-[#eceef2]"
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
           </button>
@@ -933,7 +933,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
               onDelete();
             }}
             title="Delete item"
-            className="rounded-md bg-white/90 p-1 text-slate-500 shadow-xs ring-1 ring-slate-200/80 hover:text-rose-600 cursor-pointer"
+            className="rounded-md bg-white/90 p-1 text-slate-500 shadow-xs ring-1 ring-slate-200/80 hover:text-rose-600 cursor-pointer dark:bg-[#23252b] dark:text-[#a2a8b6] dark:ring-0 dark:hover:bg-[#2f323b] dark:hover:text-rose-400"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -945,7 +945,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         <div
           onPointerDown={startDrag}
           data-preview-chrome={isNarrowPreview ? "compact" : "wide"}
-          className={`canvas-heavy-chrome mb-1.5 rounded-xl border border-slate-200/90 bg-white/95 shadow-xs backdrop-blur-xs ${
+          className={`canvas-heavy-chrome mb-1.5 rounded-xl border border-slate-200/90 bg-white/95 shadow-xs backdrop-blur-xs dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_4px_14px_rgba(0,0,0,0.35)] ${
             isNarrowPreview ? "flex flex-col gap-1.5 p-2" : "flex items-center justify-between gap-2 px-2 py-1.5"
           }`}
         >
@@ -954,7 +954,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             <div className="flex min-w-0 items-center gap-1.5">
               <span
                 title={node.source.kind === "url" ? node.source.url : "Inline HTML prototype"}
-                className="max-w-[150px] truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600"
+                className="max-w-[150px] truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-[#292c34] dark:text-[#d5d9e2]"
               >
                 {sourceLabel}
               </span>
@@ -1006,7 +1006,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             }`}
           >
             {/* Quick Device Presets */}
-            <div className="flex shrink-0 items-center rounded-lg bg-slate-100 p-0.5">
+            <div className="flex shrink-0 items-center rounded-lg bg-slate-100 p-0.5 dark:bg-[#15161a]">
               {QUICK_PRESETS.map((p) => {
                 const Icon = p.icon;
                 const active = node.viewportPreset === p.id;
@@ -1018,8 +1018,8 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                     title={p.label}
                     className={`rounded-md p-1 transition-colors cursor-pointer ${
                       active
-                        ? "bg-white text-indigo-600 shadow-2xs"
-                        : "text-slate-400 hover:text-slate-700"
+                        ? "bg-white text-indigo-600 shadow-2xs dark:bg-[#30333c] dark:text-[#f0f2f5] dark:shadow-none"
+                        : "text-slate-400 hover:text-slate-700 dark:text-[#7e8390] dark:hover:text-[#eceef2]"
                     }`}
                   >
                     <Icon className="h-3 w-3" />
@@ -1032,8 +1032,8 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 title="Responsive (1:1 live viewport)"
                 className={`rounded-md px-1 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
                   node.viewportPreset === "responsive"
-                    ? "bg-white text-indigo-600 shadow-2xs"
-                    : "text-slate-400 hover:text-slate-700"
+                    ? "bg-white text-indigo-600 shadow-2xs dark:bg-[#30333c] dark:text-[#f0f2f5] dark:shadow-none"
+                    : "text-slate-400 hover:text-slate-700 dark:text-[#7e8390] dark:hover:text-[#eceef2]"
                 }`}
               >
                 1:1
@@ -1053,8 +1053,8 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 }
                 className={`rounded-lg p-1 transition-colors cursor-pointer ${
                   isAspectLocked
-                    ? "bg-indigo-100 text-indigo-700"
-                    : "bg-slate-100 text-slate-500 hover:bg-slate-200/80 hover:text-slate-800"
+                    ? "bg-indigo-100 text-indigo-700 dark:bg-[#31343e] dark:text-[#eceef2]"
+                    : "bg-slate-100 text-slate-500 hover:bg-slate-200/80 hover:text-slate-800 dark:bg-[#262830] dark:text-[#8c919e] dark:hover:bg-[#31343e]"
                 }`}
               >
                 {isAspectLocked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
@@ -1074,10 +1074,10 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                 }
                 className={`rounded-lg p-1 transition-colors cursor-pointer ${
                   node.renderMode === "baked"
-                    ? "bg-sky-100 text-sky-700"
+                    ? "bg-sky-100 text-sky-700 dark:bg-[#22303c] dark:text-sky-300"
                     : shouldMountLive
-                      ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                      : "bg-slate-100 text-slate-500 hover:bg-slate-200/80"
+                      ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-[#1f312b] dark:text-emerald-300 dark:hover:bg-[#263d35]"
+                      : "bg-slate-100 text-slate-500 hover:bg-slate-200/80 dark:bg-[#262830] dark:text-[#8c919e] dark:hover:bg-[#31343e]"
                 }`}
               >
                 {node.renderMode === "baked" ? (
@@ -1111,8 +1111,8 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                   node.width >= 310 ? "px-2" : "px-1.5"
                 } ${
                   effectiveInteractive
-                    ? "bg-emerald-600 text-white shadow-xs"
-                    : "bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700"
+                    ? "bg-emerald-600 text-white shadow-xs dark:bg-[#244035] dark:text-emerald-200 dark:shadow-none"
+                    : "bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 dark:bg-[#292c34] dark:text-[#dfe2e8] dark:hover:bg-[#343843]"
                 }`}
               >
                 <MousePointerClick className="h-3 w-3" />
@@ -1185,14 +1185,14 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
         onClick={handleContentClick}
         className={`relative rounded-xl border transition-shadow ${
           effectiveInteractive
-            ? "border-emerald-500 ring-2 ring-emerald-500/30 shadow-xl shadow-emerald-950/10"
+            ? "border-emerald-500 ring-2 ring-emerald-500/30 shadow-xl shadow-emerald-950/10 dark:border-[1.5px] dark:border-emerald-400/85 dark:ring-0 dark:shadow-[0_12px_32px_rgba(0,0,0,0.48)]"
             : isFocused
-              ? `${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].borderClass} ${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].ringClass}`
+              ? `${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].borderClass} ${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].ringClass} dark:border-[1.5px]`
               : selected
-                ? "border-indigo-500 ring-2 ring-indigo-500/25 shadow-xl shadow-indigo-950/8"
+                ? "border-indigo-500 ring-2 ring-indigo-500/25 shadow-xl shadow-indigo-950/8 dark:border-[1.5px] dark:border-indigo-400/90 dark:ring-0 dark:shadow-[0_12px_32px_rgba(0,0,0,0.5)]"
                 : noteTheme
-                  ? `${noteTheme.border} shadow-md shadow-slate-900/5 hover:border-slate-300`
-                  : "border-slate-200/90 shadow-lg shadow-slate-900/6 hover:border-slate-300"
+                  ? `${noteTheme.border} shadow-md shadow-slate-900/5 hover:border-slate-300 dark:border-transparent dark:hover:border-transparent dark:shadow-[0_10px_28px_rgba(0,0,0,0.4)]`
+                  : "border-slate-200/90 shadow-lg shadow-slate-900/6 hover:border-slate-300 dark:border-transparent dark:hover:border-transparent dark:shadow-[0_10px_28px_rgba(0,0,0,0.4)]"
         } ${
           effectiveInteractive
             ? "cursor-auto"
@@ -1410,7 +1410,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                   key={corner}
                   data-resize-handle={corner}
                   onPointerDown={(e) => startResize(corner, e)}
-                  className={`absolute z-20 h-3 w-3 rounded-full border-2 border-indigo-600 bg-white shadow-sm ${posClass}`}
+                  className={`absolute z-20 h-3 w-3 rounded-full border-2 border-indigo-600 bg-white shadow-sm dark:border-[#93a0ff] dark:bg-[#1c1d21] ${posClass}`}
                 />
               );
             })}
@@ -1422,25 +1422,25 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                   data-resize-handle="e"
                   onPointerDown={(e) => startResize("e", e)}
                   title={isAspectLocked ? "Resize proportionally" : "Drag to resize width & reflow"}
-                  className="absolute -right-1.5 top-1/2 z-20 h-9 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ew-resize"
+                  className="absolute -right-1.5 top-1/2 z-20 h-9 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ew-resize dark:border-[#93a0ff] dark:bg-[#1c1d21] dark:hover:bg-[#2a2d36]"
                 />
                 <div
                   data-resize-handle="w"
                   onPointerDown={(e) => startResize("w", e)}
                   title={isAspectLocked ? "Resize proportionally" : "Drag to resize width & reflow"}
-                  className="absolute -left-1.5 top-1/2 z-20 h-9 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ew-resize"
+                  className="absolute -left-1.5 top-1/2 z-20 h-9 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ew-resize dark:border-[#93a0ff] dark:bg-[#1c1d21] dark:hover:bg-[#2a2d36]"
                 />
                 <div
                   data-resize-handle="s"
                   onPointerDown={(e) => startResize("s", e)}
                   title={isAspectLocked ? "Resize proportionally" : "Drag to resize height"}
-                  className="absolute -bottom-1.5 left-1/2 z-20 h-2.5 w-9 -translate-x-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ns-resize"
+                  className="absolute -bottom-1.5 left-1/2 z-20 h-2.5 w-9 -translate-x-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ns-resize dark:border-[#93a0ff] dark:bg-[#1c1d21] dark:hover:bg-[#2a2d36]"
                 />
                 <div
                   data-resize-handle="n"
                   onPointerDown={(e) => startResize("n", e)}
                   title={isAspectLocked ? "Resize proportionally" : "Drag to resize height"}
-                  className="absolute -top-1.5 left-1/2 z-20 h-2.5 w-9 -translate-x-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ns-resize"
+                  className="absolute -top-1.5 left-1/2 z-20 h-2.5 w-9 -translate-x-1/2 rounded-full border border-indigo-500 bg-white/95 shadow-xs hover:bg-indigo-50 cursor-ns-resize dark:border-[#93a0ff] dark:bg-[#1c1d21] dark:hover:bg-[#2a2d36]"
                 />
               </>
             )}
@@ -1481,9 +1481,9 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             onWheel={(e) => {
               if (contextExpanded) e.stopPropagation();
             }}
-            className={`canvas-heavy-chrome mt-2 rounded-xl border bg-white/95 px-3 py-2 shadow-sm backdrop-blur-sm transition-all ${
+            className={`canvas-heavy-chrome mt-2 rounded-xl border bg-white/95 px-3 py-2 shadow-sm backdrop-blur-sm transition-all dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_6px_18px_rgba(0,0,0,0.38)] ${
               contextExpanded
-                ? "border-indigo-300 shadow-md ring-2 ring-indigo-100"
+                ? "border-indigo-300 shadow-md ring-2 ring-indigo-100 dark:bg-[#24272f] dark:ring-0"
                 : "border-slate-200/90"
             }`}
           >

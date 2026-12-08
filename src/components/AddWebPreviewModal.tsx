@@ -115,12 +115,12 @@ export function AddWebPreviewModal({ containerRef }: AddWebPreviewModalProps) {
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl"
+        className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl dark:border-transparent dark:bg-[#1c1d21] dark:shadow-[0_24px_60px_rgba(0,0,0,0.65)]"
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
+        <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4 dark:border-white/[0.06]">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-indigo-600 text-white">
+            <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-indigo-600 text-white dark:bg-[#2d3039] dark:text-[#eceef2]">
               <Globe className="h-5 w-5" />
             </div>
             <div>
@@ -140,17 +140,17 @@ export function AddWebPreviewModal({ containerRef }: AddWebPreviewModalProps) {
         </div>
 
         {/* Source Tabs */}
-        <div className="flex gap-2 border-b border-slate-100 bg-slate-50/70 px-6 py-2.5">
+        <div className="flex gap-2 border-b border-slate-100 bg-slate-50/70 px-6 py-2.5 dark:border-white/[0.06] dark:bg-[#18191d]">
           <button
             type="button"
             onClick={() => setMode("url")}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
               mode === "url"
-                ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200"
-                : "text-slate-500 hover:text-slate-800"
+                ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200 dark:bg-[#2f323c] dark:text-[#f5f6f8] dark:ring-0 dark:shadow-none"
+                : "text-slate-500 hover:text-slate-800 dark:text-[#8e93a0] dark:hover:text-[#eceef2]"
             }`}
           >
-            <Globe className="h-3.5 w-3.5 text-indigo-600" />
+            <Globe className="h-3.5 w-3.5 text-indigo-600 dark:text-[#b4bac6]" />
             Live URL (localhost / web)
           </button>
           <button
@@ -158,11 +158,11 @@ export function AddWebPreviewModal({ containerRef }: AddWebPreviewModalProps) {
             onClick={() => setMode("html")}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
               mode === "html"
-                ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200"
-                : "text-slate-500 hover:text-slate-800"
+                ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200 dark:bg-[#2f323c] dark:text-[#f5f6f8] dark:ring-0 dark:shadow-none"
+                : "text-slate-500 hover:text-slate-800 dark:text-[#8e93a0] dark:hover:text-[#eceef2]"
             }`}
           >
-            <Code2 className="h-3.5 w-3.5 text-emerald-600" />
+            <Code2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
             HTML / CSS Prototype
           </button>
         </div>
@@ -226,11 +226,11 @@ export function AddWebPreviewModal({ containerRef }: AddWebPreviewModalProps) {
                     onClick={() => handleSelectPreset(opt.id)}
                     className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-left transition-all cursor-pointer ${
                       active
-                        ? "border-indigo-500 bg-indigo-50/70 text-indigo-900 ring-2 ring-indigo-100"
-                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                        ? "border-indigo-500 bg-indigo-50/70 text-indigo-900 ring-2 ring-indigo-100 dark:border-transparent dark:bg-[#323540] dark:text-[#f5f6f8] dark:ring-0"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-transparent dark:bg-[#23252b] dark:text-[#b4bac6] dark:hover:bg-[#2b2e36]"
                     }`}
                   >
-                    <Icon className={`h-4 w-4 shrink-0 ${active ? "text-indigo-600" : "text-slate-400"}`} />
+                    <Icon className={`h-4 w-4 shrink-0 ${active ? "text-indigo-600 dark:text-[#f5f6f8]" : "text-slate-400"}`} />
                     <div className="min-w-0">
                       <div className="truncate text-xs font-semibold">{opt.label}</div>
                       {opt.dim && <div className="text-[10px] text-slate-400">{opt.dim}</div>}
@@ -300,18 +300,18 @@ export function AddWebPreviewModal({ containerRef }: AddWebPreviewModalProps) {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-slate-100 bg-slate-50/70 px-6 py-3.5">
+        <div className="flex items-center justify-end gap-2 border-t border-slate-100 bg-slate-50/70 px-6 py-3.5 dark:border-white/[0.06] dark:bg-[#18191d]">
           <button
             type="button"
             onClick={() => setWebPreviewModalOpen(false)}
-            className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-200/70 cursor-pointer"
+            className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-200/70 cursor-pointer dark:text-[#a1a6b2] dark:hover:bg-[#282b33] dark:hover:text-[#eceef2]"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={submitting}
-            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:hover:bg-[#424754] dark:shadow-none"
           >
             {submitting ? "Adding…" : "Add to Canvas"}
           </button>

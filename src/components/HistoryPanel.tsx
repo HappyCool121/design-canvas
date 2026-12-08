@@ -54,7 +54,7 @@ function ChangeDiffBlock({
   const entityKey = `${version}-${change.entityKind}-${change.entityId}`;
 
   return (
-    <div className="rounded-xl border border-slate-200/80 bg-white p-2 space-y-1.5">
+    <div className="rounded-xl border border-slate-200/80 bg-white p-2 space-y-1.5 dark:border-transparent dark:bg-[#1b1c21]">
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={`shrink-0 rounded px-1.5 py-0.2 text-[9px] font-bold uppercase ${opBadge}`}>
@@ -239,14 +239,14 @@ export function HistoryPanel() {
   return (
     <div data-testid="history-panel-content" className="flex flex-1 flex-col overflow-hidden">
       {/* Top Action Strip */}
-      <div className="space-y-2 border-b border-slate-100 px-3.5 py-2.5">
+      <div className="space-y-2 border-b border-slate-100 px-3.5 py-2.5 dark:border-white/[0.06]">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <History className="h-3.5 w-3.5 text-indigo-600" />
+            <History className="h-3.5 w-3.5 text-indigo-600 dark:text-[#aeb3be]" />
             <span className="text-xs font-semibold text-slate-900">
               Version History
             </span>
-            <span className="rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] font-bold text-slate-600">
+            <span className="rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] font-bold text-slate-600 dark:bg-[#2a2d35] dark:text-[#cfd3dc]">
               v{document?.currentVersion ?? 1}
             </span>
           </div>
@@ -258,8 +258,8 @@ export function HistoryPanel() {
               title="Compare any two versions"
               className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
                 compareOpen
-                  ? "bg-indigo-600 text-white"
-                  : "bg-slate-100 text-slate-700 hover:bg-slate-200/80"
+                  ? "bg-indigo-600 text-white dark:bg-[#383c48] dark:text-[#f5f6f8]"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200/80 dark:bg-[#272a32] dark:text-[#d5d9e2] dark:hover:bg-[#323640]"
               }`}
             >
               <GitCompare className="h-3 w-3" />
@@ -272,7 +272,7 @@ export function HistoryPanel() {
                 if (!isReadOnlyEditor) setCreatingCheckpoint((v) => !v);
               }}
               title={isReadOnlyEditor ? "Read-only canvas" : "Save a named checkpoint"}
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer dark:bg-[#31343e] dark:text-[#f0f2f5] dark:hover:bg-[#3c404d]"
             >
               <Bookmark className="h-3 w-3 text-amber-400" />
               <span>Checkpoint</span>
@@ -284,33 +284,33 @@ export function HistoryPanel() {
         {creatingCheckpoint && (
           <form
             onSubmit={(e) => void handleSaveCheckpoint(e)}
-            className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/70 p-2.5"
+            className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 dark:border-transparent dark:bg-[#272219]"
           >
             <input
               autoFocus
               value={cpLabel}
               onChange={(e) => setCpLabel(e.target.value)}
               placeholder="Checkpoint label (e.g. Before Agent B pass)"
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-amber-400 focus:outline-none"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-amber-400 focus:outline-none dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
             />
             <input
               value={cpNote}
               onChange={(e) => setCpNote(e.target.value)}
               placeholder="Optional note…"
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-700 focus:border-amber-400 focus:outline-none"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-700 focus:border-amber-400 focus:outline-none dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
             />
             <div className="flex justify-end gap-1.5">
               <button
                 type="button"
                 onClick={() => setCreatingCheckpoint(false)}
-                className="rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-white cursor-pointer"
+                className="rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-white cursor-pointer dark:text-[#9ea4b2] dark:hover:bg-[#352e22] dark:hover:text-[#eceef2]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={isReadOnlyEditor || !cpLabel.trim()}
-                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-600 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-600 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer dark:bg-[#4c3f28] dark:text-[#fde68a] dark:hover:bg-[#5c4c30]"
               >
                 Save Checkpoint
               </button>
@@ -320,31 +320,31 @@ export function HistoryPanel() {
 
         {/* Compare Versions Drawer */}
         {compareOpen && (
-          <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/50 p-2.5">
+          <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/50 p-2.5 dark:border-transparent dark:bg-[#23252b]">
             <div className="flex items-center gap-1.5 text-[11px]">
-              <span className="font-semibold text-indigo-900">From v</span>
+              <span className="font-semibold text-indigo-900 dark:text-[#c7ccd6]">From v</span>
               <input
                 type="number"
                 min={1}
                 max={document?.currentVersion ?? 1}
                 value={compareFrom}
                 onChange={(e) => setCompareFrom(Number(e.target.value))}
-                className="w-14 rounded-lg border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-800"
+                className="w-14 rounded-lg border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-800 dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
               />
-              <span className="font-semibold text-indigo-900">→ v</span>
+              <span className="font-semibold text-indigo-900 dark:text-[#c7ccd6]">→ v</span>
               <input
                 type="number"
                 min={1}
                 max={document?.currentVersion ?? 1}
                 value={compareTo}
                 onChange={(e) => setCompareTo(Number(e.target.value))}
-                className="w-14 rounded-lg border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-800"
+                className="w-14 rounded-lg border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-800 dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
               />
               <button
                 type="button"
                 onClick={() => void handleRunCompare()}
                 disabled={compareLoading}
-                className="ml-auto rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                className="ml-auto rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:hover:bg-[#434856]"
               >
                 {compareLoading ? "…" : "Compare"}
               </button>
@@ -372,14 +372,16 @@ export function HistoryPanel() {
 
         {/* Filter Row */}
         <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center rounded-lg bg-slate-100 p-0.5 text-[10px] font-semibold">
+          <div className="flex items-center rounded-lg bg-slate-100 p-0.5 text-[10px] font-semibold dark:bg-[#141519]">
             {(["all", "agent", "human"] as const).map((r) => (
               <button
                 key={r}
                 type="button"
                 onClick={() => setRoleFilter(r)}
                 className={`rounded-md px-2 py-0.5 capitalize cursor-pointer ${
-                  roleFilter === r ? "bg-white text-slate-900 shadow-2xs" : "text-slate-500"
+                  roleFilter === r
+                    ? "bg-white text-slate-900 shadow-2xs dark:bg-[#30333d] dark:text-[#f5f6f8] dark:shadow-none"
+                    : "text-slate-500 dark:text-[#8e93a0] dark:hover:text-[#eceef2]"
                 }`}
               >
                 {r}
@@ -391,7 +393,7 @@ export function HistoryPanel() {
             <select
               value={sessionFilter}
               onChange={(e) => setSessionFilter(e.target.value)}
-              className="max-w-28 rounded-lg border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700"
+              className="max-w-28 rounded-lg border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:border-transparent dark:bg-[#262930] dark:text-[#dfe2e8]"
             >
               <option value="all">All Sessions</option>
               {sessions.map((s) => (
@@ -407,8 +409,8 @@ export function HistoryPanel() {
             onClick={() => setCheckpointsOnly((v) => !v)}
             className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
               checkpointsOnly
-                ? "bg-amber-500 text-white"
-                : "bg-slate-100 text-slate-600 hover:bg-slate-200/70"
+                ? "bg-amber-500 text-white dark:bg-[#3a3020] dark:text-[#f2cf94]"
+                : "bg-slate-100 text-slate-600 hover:bg-slate-200/70 dark:bg-[#262930] dark:text-[#a1a6b2] dark:hover:bg-[#31343e] dark:hover:text-[#eceef2]"
             }`}
           >
             Checkpoints
@@ -444,24 +446,24 @@ export function HistoryPanel() {
 
       {/* Multi-Agent Conflict Alert Banner */}
       {historyConflicts.length > 0 && !historyEntityFilterId && (
-        <div className="border-b border-amber-200 bg-amber-50/80 px-3.5 py-2 space-y-1.5">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+        <div className="border-b border-amber-200 bg-amber-50/80 px-3.5 py-2.5 space-y-1.5 dark:border-white/[0.06] dark:bg-[#272219]">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900 dark:text-[#e8c68e]">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <span>
               {historyConflicts.length} multi-actor edit{historyConflicts.length === 1 ? "" : "s"} detected
             </span>
           </div>
-          <div className="flex flex-wrap gap-1">
+          <div className="flex flex-wrap gap-1.5">
             {historyConflicts.slice(0, 4).map((c) => (
               <button
                 key={`${c.entityKind}-${c.entityId}`}
                 type="button"
                 onClick={() => setHistoryEntityFilterId(c.entityId)}
                 title={`Edited by: ${c.actors.join(", ")} (versions ${c.versions.map((v) => `v${v}`).join(", ")})`}
-                className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer dark:border-transparent dark:bg-[#352e22] dark:text-[#f2d6a6] dark:hover:bg-[#433a2b]"
               >
                 <span className="max-w-28 truncate">{c.entityTitle}</span>
-                <span className="text-amber-600">({c.actors.length} actors)</span>
+                <span className="text-amber-600 dark:text-[#c9a870]">({c.actors.length} actors)</span>
               </button>
             ))}
           </div>
@@ -492,8 +494,8 @@ export function HistoryPanel() {
                 data-version-number={entry.version}
                 className={`rounded-xl border transition-all ${
                   isExpanded
-                    ? "border-indigo-300 bg-indigo-50/35 ring-1 ring-indigo-100"
-                    : "border-slate-200/85 bg-white hover:border-slate-300"
+                    ? "border-indigo-300 bg-indigo-50/35 ring-1 ring-indigo-100 dark:border-transparent dark:bg-[#2b2e37] dark:ring-0"
+                    : "border-slate-200/85 bg-white hover:border-slate-300 dark:border-transparent dark:bg-[#23252b] dark:hover:bg-[#292c34]"
                 }`}
               >
                 {/* Header Row */}
@@ -515,8 +517,8 @@ export function HistoryPanel() {
                       <span
                         className={`rounded-md px-1.5 py-0.2 font-mono text-[10px] font-bold ${
                           isCurrent
-                            ? "bg-indigo-600 text-white"
-                            : "bg-slate-100 text-slate-700"
+                            ? "bg-indigo-600 text-white dark:bg-[#e5e7eb] dark:text-[#141518]"
+                            : "bg-slate-100 text-slate-700 dark:bg-[#31343e] dark:text-[#cfd3dc]"
                         }`}
                       >
                         v{entry.version}
@@ -525,8 +527,8 @@ export function HistoryPanel() {
                       <span
                         className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
                           isAgent
-                            ? "bg-emerald-100 text-emerald-800"
-                            : "bg-slate-100 text-slate-700"
+                            ? "bg-emerald-100 text-emerald-800 dark:bg-[#21332c] dark:text-[#8ce0ba]"
+                            : "bg-slate-100 text-slate-700 dark:bg-[#2d3038] dark:text-[#b7bcc8]"
                         }`}
                       >
                         {isAgent ? <Bot className="h-2.5 w-2.5" /> : <User className="h-2.5 w-2.5" />}
@@ -566,7 +568,7 @@ export function HistoryPanel() {
 
                 {/* Expanded Diff Documentation & Revert Controls */}
                 {isExpanded && (
-                  <div className="space-y-2.5 border-t border-slate-200/70 px-3 py-2.5">
+                  <div className="space-y-2.5 border-t border-slate-200/70 px-3 py-2.5 dark:border-white/[0.06]">
                     {!detail ? (
                       <div className="text-[11px] text-slate-400">Loading exact diff…</div>
                     ) : (
@@ -623,7 +625,7 @@ export function HistoryPanel() {
                                 await revertChange(entry.version, { restoreMode: "undo-change" });
                                 setBusyKey(null);
                               }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer dark:border-transparent dark:bg-[#352e22] dark:text-[#f2d6a6] dark:hover:bg-[#433a2b]"
                             >
                               <Undo2 className="h-3 w-3" />
                               <span>Undo This Change</span>

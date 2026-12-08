@@ -101,56 +101,56 @@ const GROUP_THEMES: Record<
   }
 > = {
   indigo: {
-    fill: "bg-indigo-500/[0.045]",
-    border: "border-indigo-300/80",
-    borderSelected: "border-indigo-500 ring-2 ring-indigo-500/20",
+    fill: "bg-indigo-500/[0.045] dark:bg-white/[0.03]",
+    border: "border-indigo-300/80 dark:border-transparent",
+    borderSelected: "border-indigo-500 ring-2 ring-indigo-500/20 dark:border-[1.5px] dark:border-indigo-400/85 dark:ring-0",
     headerBg: "bg-indigo-600 text-white",
-    headerText: "text-indigo-900",
+    headerText: "text-indigo-900 dark:text-[#eceef2]",
     dot: "bg-indigo-500",
     accentBar: "bg-indigo-500",
   },
   emerald: {
-    fill: "bg-emerald-500/[0.045]",
-    border: "border-emerald-300/80",
-    borderSelected: "border-emerald-500 ring-2 ring-emerald-500/20",
+    fill: "bg-emerald-500/[0.045] dark:bg-white/[0.03]",
+    border: "border-emerald-300/80 dark:border-transparent",
+    borderSelected: "border-emerald-500 ring-2 ring-emerald-500/20 dark:border-[1.5px] dark:border-emerald-400/85 dark:ring-0",
     headerBg: "bg-emerald-600 text-white",
-    headerText: "text-emerald-900",
+    headerText: "text-emerald-900 dark:text-[#eceef2]",
     dot: "bg-emerald-500",
     accentBar: "bg-emerald-500",
   },
   amber: {
-    fill: "bg-amber-500/[0.05]",
-    border: "border-amber-300/85",
-    borderSelected: "border-amber-500 ring-2 ring-amber-500/20",
+    fill: "bg-amber-500/[0.05] dark:bg-white/[0.03]",
+    border: "border-amber-300/85 dark:border-transparent",
+    borderSelected: "border-amber-500 ring-2 ring-amber-500/20 dark:border-[1.5px] dark:border-amber-400/85 dark:ring-0",
     headerBg: "bg-amber-500 text-white",
-    headerText: "text-amber-900",
+    headerText: "text-amber-900 dark:text-[#eceef2]",
     dot: "bg-amber-400",
     accentBar: "bg-amber-400",
   },
   violet: {
-    fill: "bg-violet-500/[0.045]",
-    border: "border-violet-300/80",
-    borderSelected: "border-violet-500 ring-2 ring-violet-500/20",
+    fill: "bg-violet-500/[0.045] dark:bg-white/[0.03]",
+    border: "border-violet-300/80 dark:border-transparent",
+    borderSelected: "border-violet-500 ring-2 ring-violet-500/20 dark:border-[1.5px] dark:border-violet-400/85 dark:ring-0",
     headerBg: "bg-violet-600 text-white",
-    headerText: "text-violet-900",
+    headerText: "text-violet-900 dark:text-[#eceef2]",
     dot: "bg-violet-500",
     accentBar: "bg-violet-500",
   },
   rose: {
-    fill: "bg-rose-500/[0.045]",
-    border: "border-rose-300/80",
-    borderSelected: "border-rose-500 ring-2 ring-rose-500/20",
+    fill: "bg-rose-500/[0.045] dark:bg-white/[0.03]",
+    border: "border-rose-300/80 dark:border-transparent",
+    borderSelected: "border-rose-500 ring-2 ring-rose-500/20 dark:border-[1.5px] dark:border-rose-400/85 dark:ring-0",
     headerBg: "bg-rose-600 text-white",
-    headerText: "text-rose-900",
+    headerText: "text-rose-900 dark:text-[#eceef2]",
     dot: "bg-rose-500",
     accentBar: "bg-rose-500",
   },
   slate: {
-    fill: "bg-slate-500/[0.045]",
-    border: "border-slate-300/90",
-    borderSelected: "border-slate-600 ring-2 ring-slate-500/20",
+    fill: "bg-slate-500/[0.045] dark:bg-white/[0.03]",
+    border: "border-slate-300/90 dark:border-transparent",
+    borderSelected: "border-slate-600 ring-2 ring-slate-500/20 dark:border-[1.5px] dark:border-[#8e95a5] dark:ring-0",
     headerBg: "bg-slate-700 text-white",
-    headerText: "text-slate-800",
+    headerText: "text-slate-800 dark:text-[#eceef2]",
     dot: "bg-slate-500",
     accentBar: "bg-slate-500",
   },
@@ -487,12 +487,12 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
       >
         <div
           onPointerDown={startDrag}
-          className={`overflow-hidden rounded-2xl border bg-white shadow-lg shadow-slate-900/8 transition-shadow ${
+          className={`overflow-hidden rounded-2xl border bg-white shadow-lg shadow-slate-900/8 transition-shadow dark:bg-[#1e2025] dark:shadow-[0_12px_32px_rgba(0,0,0,0.48)] ${
             isFocused
-              ? `${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].borderClass} ${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].ringClass}`
+              ? `${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].borderClass} ${FOCUS_COLOR_THEMES[focusBadges[0]?.color ?? "amber"].ringClass} dark:border-[1.5px]`
               : selected
-                ? theme.borderSelected
-                : "border-slate-200/90 hover:border-slate-300"
+                ? `${theme.borderSelected} dark:border-[1.5px] dark:ring-0`
+                : "border-slate-200/90 hover:border-slate-300 dark:border-transparent dark:hover:border-transparent"
           } ${tool === "hand" ? "cursor-grab" : "cursor-move"}`}
         >
           {/* Colored Top Accent */}
@@ -605,8 +605,8 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                   title={isFocused ? "Remove group from Agent Focus" : "Highlight group for Agent Focus (F)"}
                   className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
                     isFocused
-                      ? "bg-amber-100 text-amber-700"
-                      : "bg-slate-100 text-slate-500 hover:bg-amber-50 hover:text-amber-700"
+                      ? "bg-amber-100 text-amber-700 dark:bg-[#352e22] dark:text-amber-300"
+                      : "bg-slate-100 text-slate-500 hover:bg-amber-50 hover:text-amber-700 dark:bg-[#292c34] dark:text-[#9ea4b2] dark:hover:bg-[#333640] dark:hover:text-amber-300"
                   }`}
                 >
                   <Crosshair className="h-3.5 w-3.5" />
@@ -618,7 +618,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                     onToggleCollapse();
                   }}
                   title="Expand group"
-                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 transition-colors cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:shadow-none dark:hover:bg-[#434856]"
                 >
                   <ChevronDown className="h-3.5 w-3.5" />
                   <span>Expand</span>
@@ -628,29 +628,29 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
 
             {/* Member Summary Pills & Mini Thumbnails */}
             {members.length > 0 && (
-              <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-2.5 py-2">
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-600">
+              <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-2.5 py-2 dark:bg-[#262830]">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-[#d5d9e2]">
                   {previewCount > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
-                      <Globe className="h-3 w-3 text-emerald-600" />
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80 dark:bg-[#1e2025] dark:ring-0">
+                      <Globe className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                       {previewCount}
                     </span>
                   )}
                   {imageCount > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
-                      <ImageIcon className="h-3 w-3 text-indigo-600" />
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80 dark:bg-[#1e2025] dark:ring-0">
+                      <ImageIcon className="h-3 w-3 text-indigo-600 dark:text-[#a8aebc]" />
                       {imageCount}
                     </span>
                   )}
                   {videoCount > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
-                      <Film className="h-3 w-3 text-rose-600" />
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80 dark:bg-[#1e2025] dark:ring-0">
+                      <Film className="h-3 w-3 text-rose-600 dark:text-rose-400" />
                       {videoCount}
                     </span>
                   )}
                   {noteCount > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80">
-                      <StickyNote className="h-3 w-3 text-amber-500" />
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-slate-200/80 dark:bg-[#1e2025] dark:ring-0">
+                      <StickyNote className="h-3 w-3 text-amber-500 dark:text-amber-400" />
                       {noteCount}
                     </span>
                   )}
@@ -661,7 +661,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                     {previewThumbnails.map((thumb) => (
                       <div
                         key={thumb.id}
-                        className="relative h-6 w-6 overflow-hidden rounded-md bg-slate-100 ring-2 ring-white"
+                        className="relative h-6 w-6 overflow-hidden rounded-md bg-slate-100 ring-2 ring-white dark:bg-[#1c1d21] dark:ring-[#262830]"
                       >
                         <ResolvedThumbImg src={thumb.src} alt={thumb.title} crop={thumb.crop} />
                       </div>
@@ -674,7 +674,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
             {/* Shared Group Context Snippet */}
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              className="mt-2.5 flex items-start justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-2.5 py-2"
+              className="mt-2.5 flex items-start justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-2.5 py-2 dark:border-transparent dark:bg-[#262830]"
             >
               <button
                 type="button"
@@ -716,18 +716,18 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
         zIndex: group.zIndex,
       }}
       onPointerDown={startDrag}
-      className={`canvas-node-contain group/groupbox absolute rounded-3xl border-2 transition-shadow select-none ${
+      className={`canvas-node-contain group/groupbox absolute rounded-3xl border-2 transition-shadow select-none dark:border-[1.5px] ${
         theme.fill
       } ${
         isDropTarget
-          ? "border-indigo-500 border-dashed bg-indigo-500/10 ring-4 ring-indigo-400/25"
+          ? "border-indigo-500 border-dashed bg-indigo-500/10 ring-4 ring-indigo-400/25 dark:ring-0"
           : isDetachSource
-            ? "border-amber-400 border-dashed bg-amber-500/[0.06] ring-2 ring-amber-400/25"
+            ? "border-amber-400 border-dashed bg-amber-500/[0.06] ring-2 ring-amber-400/25 dark:ring-0"
             : isFocused
-              ? "border-amber-500 focus-spotlight-ring"
+              ? "border-amber-500 focus-spotlight-ring dark:border-amber-400/85"
               : selected
-                ? theme.borderSelected
-                : `${theme.border} border-dashed hover:border-solid`
+                ? `${theme.borderSelected} dark:ring-0`
+                : `${theme.border} border-dashed hover:border-solid dark:border-transparent dark:hover:border-transparent`
       } ${isDimmed ? "opacity-35" : "opacity-100"} ${
         tool === "hand" ? "cursor-grab" : "cursor-move"
       }`}
@@ -737,7 +737,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
         onPointerDown={startDrag}
         className="absolute -top-10 left-0 right-0 flex items-center justify-between gap-2 px-1"
       >
-        <div className="flex min-w-0 items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/95 px-2.5 py-1 shadow-xs">
+        <div className="flex min-w-0 items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/95 px-2.5 py-1 shadow-xs dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_4px_14px_rgba(0,0,0,0.38)]">
           <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${theme.dot}`} />
           {editingTitle ? (
             <input
@@ -845,7 +845,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
         {/* Group Actions */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="flex shrink-0 items-center gap-1 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xs"
+          className="flex shrink-0 items-center gap-1 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xs dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_4px_14px_rgba(0,0,0,0.38)]"
         >
           {/* Color Swatches when selected */}
           {selected && (
@@ -937,7 +937,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
       {/* Shared Group Context Bar (bottom edge of bounding box) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="absolute bottom-2.5 left-3 right-3 rounded-xl border border-slate-200/90 bg-white/92 px-2.5 py-1.5 shadow-xs"
+        className="absolute bottom-2.5 left-3 right-3 rounded-xl border border-slate-200/90 bg-white/92 px-2.5 py-1.5 shadow-xs dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_4px_14px_rgba(0,0,0,0.38)]"
       >
         <div className="flex items-start gap-2">
           <span className="mt-0.5 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -1009,25 +1009,25 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
               <div
                 key={corner}
                 onPointerDown={(e) => startResize(corner, e)}
-                className={`absolute z-20 h-3 w-3 rounded-full border-2 border-indigo-600 bg-white shadow-sm ${posClass}`}
+                className={`absolute z-20 h-3 w-3 rounded-full border-2 border-indigo-600 bg-white shadow-sm dark:border-[#93a0ff] dark:bg-[#1c1d21] ${posClass}`}
               />
             );
           })}
           <div
             onPointerDown={(e) => startResize("e", e)}
-            className="absolute -right-1.5 top-1/2 z-20 h-10 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ew-resize"
+            className="absolute -right-1.5 top-1/2 z-20 h-10 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ew-resize dark:border-[#93a0ff] dark:bg-[#1c1d21]"
           />
           <div
             onPointerDown={(e) => startResize("w", e)}
-            className="absolute -left-1.5 top-1/2 z-20 h-10 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ew-resize"
+            className="absolute -left-1.5 top-1/2 z-20 h-10 w-2.5 -translate-y-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ew-resize dark:border-[#93a0ff] dark:bg-[#1c1d21]"
           />
           <div
             onPointerDown={(e) => startResize("s", e)}
-            className="absolute -bottom-1.5 left-1/2 z-20 h-2.5 w-10 -translate-x-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ns-resize"
+            className="absolute -bottom-1.5 left-1/2 z-20 h-2.5 w-10 -translate-x-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ns-resize dark:border-[#93a0ff] dark:bg-[#1c1d21]"
           />
           <div
             onPointerDown={(e) => startResize("n", e)}
-            className="absolute -top-1.5 left-1/2 z-20 h-2.5 w-10 -translate-x-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ns-resize"
+            className="absolute -top-1.5 left-1/2 z-20 h-2.5 w-10 -translate-x-1/2 rounded-full border border-indigo-500 bg-white shadow-xs cursor-ns-resize dark:border-[#93a0ff] dark:bg-[#1c1d21]"
           />
         </>
       )}

@@ -123,13 +123,13 @@ export function App() {
       <ContextEditorModal />
 
       {errorMessage && (
-        <div className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-800 shadow-lg dark:border-rose-800/70 dark:bg-rose-950/90 dark:text-rose-200">
+        <div className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-800 shadow-lg dark:border-transparent dark:bg-[#2c2125] dark:text-rose-200">
           <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
           <span>{errorMessage}</span>
           <button
             type="button"
             onClick={clearError}
-            className="ml-1 rounded-md p-0.5 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/60 cursor-pointer"
+            className="ml-1 rounded-md p-0.5 text-rose-500 hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-[#3a2a30] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>

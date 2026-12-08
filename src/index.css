@@ -5,7 +5,11 @@
   --dc-bg: var(--orca-background, #f5f6f8);
   --dc-dot: var(--orca-border, #cbd5e1);
   --dc-surface: var(--orca-card, #ffffff);
-  --dc-surface-glass: color-mix(in srgb, var(--orca-card, #ffffff) 92%, transparent);
+  --dc-surface-elevated: #f8fafc;
+  --dc-surface-hover: #f1f5f9;
+  --dc-surface-active: #e2e8f0;
+  --dc-surface-well: #f1f5f9;
+  --dc-surface-glass: color-mix(in srgb, var(--orca-card, #ffffff) 94%, transparent);
   --dc-surface-muted: var(--orca-muted, #f1f5f9);
   --dc-border: var(--orca-border, #e2e8f0);
   --dc-text: var(--orca-foreground, #0f172a);
@@ -19,7 +23,11 @@ html[data-canvas-theme="light"][data-canvas-theme-mode="light"] {
   --dc-bg: #f5f6f8;
   --dc-dot: #cbd5e1;
   --dc-surface: #ffffff;
-  --dc-surface-glass: rgba(255, 255, 255, 0.92);
+  --dc-surface-elevated: #f8fafc;
+  --dc-surface-hover: #f1f5f9;
+  --dc-surface-active: #e2e8f0;
+  --dc-surface-well: #f1f5f9;
+  --dc-surface-glass: rgba(255, 255, 255, 0.94);
   --dc-surface-muted: #f1f5f9;
   --dc-border: #e2e8f0;
   --dc-text: #0f172a;
@@ -28,33 +36,41 @@ html[data-canvas-theme="light"][data-canvas-theme-mode="light"] {
   color-scheme: light;
 }
 
-/* Dark theme: active when data-canvas-theme="dark", or before JS boot when Orca sets html.dark */
+/* Dark theme: Orca-native neutral charcoal/zinc ramp — solid surface elevation steps instead of harsh outlines */
 html.dark:not([data-canvas-theme="light"]),
 html[data-canvas-theme="dark"] {
-  --dc-bg: var(--orca-background, #0d1016);
-  --dc-dot: var(--orca-border, #252c38);
-  --dc-surface: var(--orca-card, #151922);
-  --dc-surface-glass: color-mix(in srgb, var(--orca-card, #151922) 92%, transparent);
-  --dc-surface-muted: var(--orca-muted, #1e2430);
-  --dc-border: var(--orca-border, #2a3140);
-  --dc-text: var(--orca-foreground, #e8edf5);
-  --dc-text-muted: var(--orca-muted-foreground, #94a3b8);
-  --dc-accent: var(--orca-primary, #6366f1);
+  --dc-bg: var(--orca-background, #141518);
+  --dc-dot: rgba(255, 255, 255, 0.08);
+  --dc-surface: var(--orca-card, #1c1d21);
+  --dc-surface-elevated: color-mix(in srgb, var(--orca-card, #1c1d21) 89%, #ffffff 11%);
+  --dc-surface-hover: color-mix(in srgb, var(--orca-card, #1c1d21) 82%, #ffffff 18%);
+  --dc-surface-active: color-mix(in srgb, var(--orca-card, #1c1d21) 74%, #ffffff 26%);
+  --dc-surface-well: color-mix(in srgb, var(--orca-background, #141518) 88%, #000000 12%);
+  --dc-surface-glass: color-mix(in srgb, var(--orca-card, #1c1d21) 96%, transparent);
+  --dc-surface-muted: var(--orca-muted, #24262c);
+  --dc-border: rgba(255, 255, 255, 0.065);
+  --dc-text: var(--orca-foreground, #eceef2);
+  --dc-text-muted: var(--orca-muted-foreground, #969ba6);
+  --dc-accent: var(--orca-primary, #e4e6eb);
   color-scheme: dark;
 }
 
 /* Explicit dark override inside a light Orca host frame (avoid inheriting light --orca-* tokens) */
 html.light[data-canvas-theme="dark"],
 html[data-canvas-theme="dark"][data-canvas-theme-mode="dark"] {
-  --dc-bg: #0d1016;
-  --dc-dot: #252c38;
-  --dc-surface: #151922;
-  --dc-surface-glass: rgba(21, 25, 34, 0.92);
-  --dc-surface-muted: #1e2430;
-  --dc-border: #2a3140;
-  --dc-text: #e8edf5;
-  --dc-text-muted: #94a3b8;
-  --dc-accent: #6366f1;
+  --dc-bg: #141518;
+  --dc-dot: rgba(255, 255, 255, 0.08);
+  --dc-surface: #1c1d21;
+  --dc-surface-elevated: #25272d;
+  --dc-surface-hover: #2e3139;
+  --dc-surface-active: #383b45;
+  --dc-surface-well: #15161a;
+  --dc-surface-glass: rgba(28, 29, 33, 0.96);
+  --dc-surface-muted: #24262c;
+  --dc-border: rgba(255, 255, 255, 0.065);
+  --dc-text: #eceef2;
+  --dc-text-muted: #969ba6;
+  --dc-accent: #e4e6eb;
   color-scheme: dark;
 }
 
@@ -77,243 +93,207 @@ html[data-canvas-theme="dark"][data-canvas-theme-mode="dark"] {
   background-image: radial-gradient(circle, var(--dc-dot) 1.15px, transparent 1.15px);
 }
 
-/* Native Orca dark-mode adaptation for floating chrome, drawers, modals, notes, badges, and inputs */
-html.dark:not([data-canvas-theme="light"]) header .bg-white\/92,
-html[data-canvas-theme="dark"] header .bg-white\/92,
-html.dark:not([data-canvas-theme="light"]) aside .bg-white\/95,
-html[data-canvas-theme="dark"] aside .bg-white\/95,
-html.dark:not([data-canvas-theme="light"]) .bg-white\/92,
-html[data-canvas-theme="dark"] .bg-white\/92,
-html.dark:not([data-canvas-theme="light"]) .bg-white\/95,
-html[data-canvas-theme="dark"] .bg-white\/95 {
-  background-color: var(--dc-surface-glass) !important;
-  border-color: var(--dc-border) !important;
-  color: var(--dc-text) !important;
-}
-
-html.dark:not([data-canvas-theme="light"]) aside,
-html[data-canvas-theme="dark"] aside,
-html.dark:not([data-canvas-theme="light"]) [role="dialog"],
-html[data-canvas-theme="dark"] [role="dialog"] {
-  color: var(--dc-text);
-}
-
-html.dark:not([data-canvas-theme="light"]) .bg-white,
-html[data-canvas-theme="dark"] .bg-white {
-  background-color: var(--dc-surface);
-}
-
-html.dark:not([data-canvas-theme="light"]) .bg-slate-50,
-html[data-canvas-theme="dark"] .bg-slate-50,
-html.dark:not([data-canvas-theme="light"]) .bg-slate-50\/70,
-html[data-canvas-theme="dark"] .bg-slate-50\/70,
-html.dark:not([data-canvas-theme="light"]) .bg-slate-50\/80,
-html[data-canvas-theme="dark"] .bg-slate-50\/80,
-html.dark:not([data-canvas-theme="light"]) .bg-slate-100,
-html[data-canvas-theme="dark"] .bg-slate-100,
-html.dark:not([data-canvas-theme="light"]) .bg-slate-100\/90,
-html[data-canvas-theme="dark"] .bg-slate-100\/90,
-html.dark:not([data-canvas-theme="light"]) .bg-slate-200\/60,
-html[data-canvas-theme="dark"] .bg-slate-200\/60 {
-  background-color: var(--dc-surface-muted);
-}
-
-html.dark:not([data-canvas-theme="light"]) .ring-slate-200,
-html[data-canvas-theme="dark"] .ring-slate-200,
-html.dark:not([data-canvas-theme="light"]) .ring-slate-200\/80,
-html[data-canvas-theme="dark"] .ring-slate-200\/80 {
-  --tw-ring-color: var(--dc-border);
-}
-
-/* Native Orca right-sidebar panel surface polish */
+/* Native Orca right-sidebar panel surface */
 [data-testid="orca-native-sidebar"] {
   background-color: var(--dc-surface);
   color: var(--dc-text);
 }
 
-html.dark:not([data-canvas-theme="light"]) .border-slate-100,
-html[data-canvas-theme="dark"] .border-slate-100,
-html.dark:not([data-canvas-theme="light"]) .border-slate-200,
-html[data-canvas-theme="dark"] .border-slate-200,
-html.dark:not([data-canvas-theme="light"]) .border-slate-200\/90,
-html[data-canvas-theme="dark"] .border-slate-200\/90,
-html.dark:not([data-canvas-theme="light"]) .border-slate-200\/80,
-html[data-canvas-theme="dark"] .border-slate-200\/80 {
-  border-color: var(--dc-border);
+/* ============================================================================
+   Orca-Native Dark Mode Adaptation (Browser, Native Sidebar, Custom Editor)
+   Solid stepped charcoal fills replace bright outlines & light-mode tints.
+   Each fallback guards against explicit `dark:*` utility overrides so
+   component-level stepped charcoal fills always win cleanly.
+   ============================================================================ */
+
+/* Floating glass chrome, drawers, modals */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-white\/90, .bg-white\/92, .bg-white\/95):not([class*="dark:bg-"]) {
+  background-color: var(--dc-surface-glass);
 }
 
-html.dark:not([data-canvas-theme="light"]) .text-slate-900,
-html[data-canvas-theme="dark"] .text-slate-900,
-html.dark:not([data-canvas-theme="light"]) .text-slate-800,
-html[data-canvas-theme="dark"] .text-slate-800 {
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(aside, [role="dialog"]):not([class*="dark:text-"]) {
   color: var(--dc-text);
 }
 
-html.dark:not([data-canvas-theme="light"]) .text-slate-700,
-html[data-canvas-theme="dark"] .text-slate-700,
-html.dark:not([data-canvas-theme="light"]) .text-slate-600,
-html[data-canvas-theme="dark"] .text-slate-600,
-html.dark:not([data-canvas-theme="light"]) .text-slate-500,
-html[data-canvas-theme="dark"] .text-slate-500 {
+/* Base & muted neutral surfaces */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .bg-white:not([class*="dark:bg-"]) {
+  background-color: var(--dc-surface);
+}
+
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-slate-50, .bg-slate-50\/60, .bg-slate-50\/70, .bg-slate-50\/80, .bg-slate-100, .bg-slate-100\/90, .bg-slate-200\/60, .bg-slate-200\/70, .bg-slate-200\/80):not([class*="dark:bg-"]) {
+  background-color: var(--dc-surface-muted);
+}
+
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .bg-slate-200:not([class*="dark:bg-"]) {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+/* Drop harsh outlines/rings globally in dark mode — use solid fills for contrast.
+   Section dividers (border-t / border-b / border-l / border-r) retain a whisper hairline. */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(
+    .border-slate-100,
+    .border-slate-200,
+    .border-slate-200\/80,
+    .border-slate-200\/85,
+    .border-slate-200\/90,
+    .border-slate-300,
+    .border-slate-300\/80,
+    .border-slate-300\/90
+  ):not([class*="dark:border-"]) {
+  border-color: transparent;
+}
+
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.border-t, .border-b, .border-l, .border-r):not(.border):not([class*="dark:border-"]) {
+  border-color: var(--dc-border);
+}
+
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.ring-slate-200, .ring-slate-200\/80, .ring-indigo-100, .ring-indigo-200, .ring-amber-200):not([class*="dark:ring-"]) {
+  --tw-ring-color: transparent;
+}
+
+/* Text hierarchy */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.text-slate-900, .text-slate-800):not([class*="dark:text-"]) {
+  color: var(--dc-text);
+}
+
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.text-slate-700, .text-slate-600, .text-slate-500):not([class*="dark:text-"]) {
   color: var(--dc-text-muted);
 }
 
-/* Dark-mode adaptation for tinted sticky notes, Focus cards, and accent pills */
-html.dark:not([data-canvas-theme="light"]) .bg-amber-50,
-html[data-canvas-theme="dark"] .bg-amber-50,
-html.dark:not([data-canvas-theme="light"]) .bg-amber-50\/70,
-html[data-canvas-theme="dark"] .bg-amber-50\/70,
-html.dark:not([data-canvas-theme="light"]) .bg-amber-50\/95,
-html[data-canvas-theme="dark"] .bg-amber-50\/95 {
-  background-color: rgba(120, 53, 15, 0.28);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .text-slate-400:not([class*="dark:text-"]) {
+  color: #7c828f;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-indigo-50,
-html[data-canvas-theme="dark"] .bg-indigo-50,
-html.dark:not([data-canvas-theme="light"]) .bg-indigo-50\/50,
-html[data-canvas-theme="dark"] .bg-indigo-50\/50,
-html.dark:not([data-canvas-theme="light"]) .bg-indigo-50\/70,
-html[data-canvas-theme="dark"] .bg-indigo-50\/70,
-html.dark:not([data-canvas-theme="light"]) .bg-indigo-50\/95,
-html[data-canvas-theme="dark"] .bg-indigo-50\/95 {
-  background-color: rgba(49, 46, 129, 0.34);
+/* Dark-mode adaptation for ALL light-tinted sticky notes, callouts, banners & pills (including /35, /80, /85, /98) */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-amber-50, .bg-amber-50\/70, .bg-amber-50\/80, .bg-amber-50\/85, .bg-amber-50\/95, .bg-amber-50\/98):not([class*="dark:bg-"]) {
+  background-color: #2a241b;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-emerald-50,
-html[data-canvas-theme="dark"] .bg-emerald-50,
-html.dark:not([data-canvas-theme="light"]) .bg-emerald-50\/40,
-html[data-canvas-theme="dark"] .bg-emerald-50\/40,
-html.dark:not([data-canvas-theme="light"]) .bg-emerald-50\/70,
-html[data-canvas-theme="dark"] .bg-emerald-50\/70,
-html.dark:not([data-canvas-theme="light"]) .bg-emerald-50\/95,
-html[data-canvas-theme="dark"] .bg-emerald-50\/95 {
-  background-color: rgba(6, 78, 59, 0.32);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-indigo-50, .bg-indigo-50\/35, .bg-indigo-50\/50, .bg-indigo-50\/70, .bg-indigo-50\/80, .bg-indigo-50\/95):not([class*="dark:bg-"]) {
+  background-color: var(--dc-surface-elevated);
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-rose-50,
-html[data-canvas-theme="dark"] .bg-rose-50,
-html.dark:not([data-canvas-theme="light"]) .bg-rose-50\/70,
-html[data-canvas-theme="dark"] .bg-rose-50\/70 {
-  background-color: rgba(136, 19, 55, 0.3);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-emerald-50, .bg-emerald-50\/40, .bg-emerald-50\/70, .bg-emerald-50\/95):not([class*="dark:bg-"]) {
+  background-color: var(--dc-surface-elevated);
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-violet-50\/70,
-html[data-canvas-theme="dark"] .bg-violet-50\/70 {
-  background-color: rgba(76, 29, 149, 0.32);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-rose-50, .bg-rose-50\/70):not([class*="dark:bg-"]) {
+  background-color: #2d2025;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-sky-50\/70,
-html[data-canvas-theme="dark"] .bg-sky-50\/70 {
-  background-color: rgba(12, 74, 110, 0.32);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-violet-50, .bg-violet-50\/70):not([class*="dark:bg-"]) {
+  background-color: #252230;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-amber-100,
-html[data-canvas-theme="dark"] .bg-amber-100 {
-  background-color: rgba(146, 64, 14, 0.42);
-  color: #fde68a;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-sky-50, .bg-sky-50\/70):not([class*="dark:bg-"]) {
+  background-color: #1f2730;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-indigo-100,
-html[data-canvas-theme="dark"] .bg-indigo-100 {
-  background-color: rgba(67, 56, 202, 0.42);
-  color: #c7d2fe;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .bg-amber-100:not([class*="dark:bg-"]) {
+  background-color: #362d1f;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-emerald-100,
-html[data-canvas-theme="dark"] .bg-emerald-100 {
-  background-color: rgba(4, 120, 87, 0.42);
-  color: #a7f3d0;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.bg-indigo-100, .bg-indigo-100\/70):not([class*="dark:bg-"]) {
+  background-color: var(--dc-surface-active);
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-violet-100,
-html[data-canvas-theme="dark"] .bg-violet-100 {
-  background-color: rgba(109, 40, 217, 0.42);
-  color: #ddd6fe;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .bg-emerald-100:not([class*="dark:bg-"]) {
+  background-color: #1f332c;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-rose-100,
-html[data-canvas-theme="dark"] .bg-rose-100 {
-  background-color: rgba(190, 18, 60, 0.42);
-  color: #fecdd3;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .bg-violet-100:not([class*="dark:bg-"]) {
+  background-color: #2f2842;
 }
 
-html.dark:not([data-canvas-theme="light"]) .bg-sky-100,
-html[data-canvas-theme="dark"] .bg-sky-100 {
-  background-color: rgba(3, 105, 161, 0.42);
-  color: #bae6fd;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .bg-rose-100:not([class*="dark:bg-"]) {
+  background-color: #3a232b;
 }
 
-html.dark:not([data-canvas-theme="light"]) .border-amber-200,
-html[data-canvas-theme="dark"] .border-amber-200,
-html.dark:not([data-canvas-theme="light"]) .border-amber-200\/80,
-html[data-canvas-theme="dark"] .border-amber-200\/80,
-html.dark:not([data-canvas-theme="light"]) .border-amber-200\/90,
-html[data-canvas-theme="dark"] .border-amber-200\/90 {
-  border-color: rgba(245, 158, 11, 0.35);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  .bg-sky-100:not([class*="dark:bg-"]) {
+  background-color: #21303d;
 }
 
-html.dark:not([data-canvas-theme="light"]) .border-indigo-200,
-html[data-canvas-theme="dark"] .border-indigo-200,
-html.dark:not([data-canvas-theme="light"]) .border-indigo-200\/80,
-html[data-canvas-theme="dark"] .border-indigo-200\/80,
-html.dark:not([data-canvas-theme="light"]) .border-indigo-200\/90,
-html[data-canvas-theme="dark"] .border-indigo-200\/90 {
-  border-color: rgba(99, 102, 241, 0.4);
+/* Remove colored outlines in dark mode across cards, banners, and pills */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(
+    .border-amber-200,
+    .border-amber-200\/80,
+    .border-amber-200\/90,
+    .border-amber-300,
+    .border-amber-300\/80,
+    .border-amber-300\/85,
+    .border-indigo-200,
+    .border-indigo-200\/80,
+    .border-indigo-200\/90,
+    .border-indigo-300,
+    .border-indigo-300\/80,
+    .border-emerald-200,
+    .border-emerald-200\/80,
+    .border-emerald-200\/90,
+    .border-emerald-300,
+    .border-emerald-300\/80,
+    .border-rose-200,
+    .border-rose-200\/80,
+    .border-rose-200\/90,
+    .border-rose-300,
+    .border-rose-300\/80,
+    .border-violet-200,
+    .border-violet-200\/80,
+    .border-violet-200\/90,
+    .border-violet-300\/80,
+    .border-sky-200,
+    .border-sky-200\/80,
+    .border-sky-200\/90
+  ):not([class*="dark:border-"]) {
+  border-color: transparent;
 }
 
-html.dark:not([data-canvas-theme="light"]) .border-emerald-200,
-html[data-canvas-theme="dark"] .border-emerald-200,
-html.dark:not([data-canvas-theme="light"]) .border-emerald-200\/80,
-html[data-canvas-theme="dark"] .border-emerald-200\/80,
-html.dark:not([data-canvas-theme="light"]) .border-emerald-200\/90,
-html[data-canvas-theme="dark"] .border-emerald-200\/90 {
-  border-color: rgba(16, 185, 129, 0.38);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.text-amber-900, .text-amber-800):not([class*="dark:text-"]) {
+  color: #f0cf93;
 }
 
-html.dark:not([data-canvas-theme="light"]) .border-rose-200,
-html[data-canvas-theme="dark"] .border-rose-200,
-html.dark:not([data-canvas-theme="light"]) .border-rose-200\/80,
-html[data-canvas-theme="dark"] .border-rose-200\/80,
-html.dark:not([data-canvas-theme="light"]) .border-rose-200\/90,
-html[data-canvas-theme="dark"] .border-rose-200\/90 {
-  border-color: rgba(244, 63, 94, 0.38);
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.text-indigo-900, .text-indigo-800, .text-indigo-700):not([class*="dark:text-"]) {
+  color: #d6dae4;
 }
 
-html.dark:not([data-canvas-theme="light"]) .text-amber-900,
-html[data-canvas-theme="dark"] .text-amber-900,
-html.dark:not([data-canvas-theme="light"]) .text-amber-800,
-html[data-canvas-theme="dark"] .text-amber-800 {
-  color: #fde68a;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.text-emerald-900, .text-emerald-800, .text-emerald-700):not([class*="dark:text-"]) {
+  color: #8ce0ba;
 }
 
-html.dark:not([data-canvas-theme="light"]) .text-indigo-900,
-html[data-canvas-theme="dark"] .text-indigo-900,
-html.dark:not([data-canvas-theme="light"]) .text-indigo-800,
-html[data-canvas-theme="dark"] .text-indigo-800,
-html.dark:not([data-canvas-theme="light"]) .text-indigo-700,
-html[data-canvas-theme="dark"] .text-indigo-700 {
-  color: #c7d2fe;
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(.text-rose-800, .text-rose-700):not([class*="dark:text-"]) {
+  color: #f5b4c0;
 }
 
-html.dark:not([data-canvas-theme="light"]) .text-emerald-900,
-html[data-canvas-theme="dark"] .text-emerald-900,
-html.dark:not([data-canvas-theme="light"]) .text-emerald-800,
-html[data-canvas-theme="dark"] .text-emerald-800,
-html.dark:not([data-canvas-theme="light"]) .text-emerald-700,
-html[data-canvas-theme="dark"] .text-emerald-700 {
-  color: #a7f3d0;
-}
-
-html.dark:not([data-canvas-theme="light"]) .text-rose-800,
-html[data-canvas-theme="dark"] .text-rose-800,
-html.dark:not([data-canvas-theme="light"]) .text-rose-700,
-html[data-canvas-theme="dark"] .text-rose-700 {
-  color: #fecdd3;
-}
-
-/* Keep website preview iframes & canvas whiteboards clean on white unless styled by page */
-html.dark:not([data-canvas-theme="light"]) [data-preview-state],
-html[data-canvas-theme="dark"] [data-preview-state] {
+/* Keep non-transparent website preview iframes clean on white; NEVER override bg-transparent (e.g. MUR bg=transparent) */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  [data-preview-state]:not(.bg-transparent) {
   background-color: #ffffff;
 }
 
@@ -336,47 +316,56 @@ html[data-canvas-theme="dark"] [data-preview-state] {
   display: none;
 }
 
+/* Light-mode focus spotlight rings */
 .focus-spotlight-ring,
 .focus-spotlight-ring-amber {
   box-shadow:
-    0 0 0 2.5px rgba(245, 158, 11, 0.92),
-    0 0 0 7px rgba(245, 158, 11, 0.18),
-    0 14px 32px -12px rgba(217, 119, 6, 0.28);
+    0 0 0 2px rgba(245, 158, 11, 0.88),
+    0 0 0 6px rgba(245, 158, 11, 0.14);
 }
 
 .focus-spotlight-ring-indigo {
   box-shadow:
-    0 0 0 2.5px rgba(99, 102, 241, 0.92),
-    0 0 0 7px rgba(99, 102, 241, 0.18),
-    0 14px 32px -12px rgba(79, 70, 229, 0.28);
+    0 0 0 2px rgba(99, 102, 241, 0.88),
+    0 0 0 6px rgba(99, 102, 241, 0.14);
 }
 
 .focus-spotlight-ring-emerald {
   box-shadow:
-    0 0 0 2.5px rgba(16, 185, 129, 0.92),
-    0 0 0 7px rgba(16, 185, 129, 0.18),
-    0 14px 32px -12px rgba(5, 150, 105, 0.28);
+    0 0 0 2px rgba(16, 185, 129, 0.88),
+    0 0 0 6px rgba(16, 185, 129, 0.14);
 }
 
 .focus-spotlight-ring-rose {
   box-shadow:
-    0 0 0 2.5px rgba(244, 63, 94, 0.92),
-    0 0 0 7px rgba(244, 63, 94, 0.18),
-    0 14px 32px -12px rgba(225, 29, 72, 0.28);
+    0 0 0 2px rgba(244, 63, 94, 0.88),
+    0 0 0 6px rgba(244, 63, 94, 0.14);
 }
 
 .focus-spotlight-ring-violet {
   box-shadow:
-    0 0 0 2.5px rgba(139, 92, 246, 0.92),
-    0 0 0 7px rgba(139, 92, 246, 0.18),
-    0 14px 32px -12px rgba(124, 58, 237, 0.28);
+    0 0 0 2px rgba(139, 92, 246, 0.88),
+    0 0 0 6px rgba(139, 92, 246, 0.14);
 }
 
 .focus-spotlight-ring-sky {
   box-shadow:
-    0 0 0 2.5px rgba(14, 165, 233, 0.92),
-    0 0 0 7px rgba(14, 165, 233, 0.18),
-    0 14px 32px -12px rgba(2, 132, 199, 0.28);
+    0 0 0 2px rgba(14, 165, 233, 0.88),
+    0 0 0 6px rgba(14, 165, 233, 0.14);
+}
+
+/* Dark-mode focus spotlight: clean thin solid accent border ONLY — no neon multi-layer halo */
+:is(html.dark:not([data-canvas-theme="light"]), html[data-canvas-theme="dark"])
+  :is(
+    .focus-spotlight-ring,
+    .focus-spotlight-ring-amber,
+    .focus-spotlight-ring-indigo,
+    .focus-spotlight-ring-emerald,
+    .focus-spotlight-ring-rose,
+    .focus-spotlight-ring-violet,
+    .focus-spotlight-ring-sky
+  ) {
+  box-shadow: 0 10px 28px -10px rgba(0, 0, 0, 0.55);
 }
 
 @keyframes pinPop {

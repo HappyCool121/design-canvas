@@ -385,10 +385,10 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
       <div
         role="alert"
         data-focus-field-conflict={field}
-        className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[10px] text-amber-900"
+        className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[10px] text-amber-900 dark:border-transparent dark:bg-[#272219] dark:text-[#f2d399]"
       >
         <div className="flex items-start gap-1.5">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600" />
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
           <span className="min-w-0 flex-1 leading-snug">{message}</span>
         </div>
         <div className="mt-1.5 flex items-center justify-end gap-1.5">
@@ -396,7 +396,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => reloadSessionField(field)}
-            className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/60 cursor-pointer"
+            className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/60 cursor-pointer dark:border-transparent dark:bg-[#352e22] dark:text-[#f5dba7] dark:hover:bg-[#413829]"
           >
             Reload Latest
           </button>
@@ -404,7 +404,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={onSaveAnyway}
-            className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700 cursor-pointer"
+            className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700 cursor-pointer dark:bg-[#4c3f28] dark:text-[#fde68a] dark:hover:bg-[#5c4c30]"
           >
             Save Anyway
           </button>
@@ -466,7 +466,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
             const nextColor = FOCUS_COLOR_LIST.find((c) => !used.has(c)) ?? "indigo";
             setNewColor(nextColor);
           }}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer dark:bg-[#31343e] dark:text-[#f0f2f5] dark:hover:bg-[#3c404d]"
         >
           <Plus className="h-3 w-3" />
           <span>New</span>
@@ -477,14 +477,14 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
       {creating && (
         <form
           onSubmit={(e) => void handleCreateSession(e)}
-          className="space-y-2.5 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-3"
+          className="space-y-2.5 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-3 dark:border-transparent dark:bg-[#23252b]"
         >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-indigo-900">New Focus Session</span>
+            <span className="text-[11px] font-semibold text-indigo-900 dark:text-[#eceef2]">New Focus Session</span>
             <button
               type="button"
               onClick={() => setCreating(false)}
-              className="rounded p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+              className="rounded p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer dark:text-[#8e93a0] dark:hover:text-[#eceef2]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -494,13 +494,13 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder="Session name (e.g. Hero Redesign, Auth Flow)"
-            className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-400 focus:outline-none"
+            className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-400 focus:outline-none dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
           />
           <input
             value={newAgent}
             onChange={(e) => setNewAgent(e.target.value)}
             placeholder="Optional agent name (e.g. claude-hero)"
-            className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-400 focus:outline-none"
+            className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-400 focus:outline-none dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
           />
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Color</span>
@@ -511,13 +511,13 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                   type="button"
                   onClick={() => setNewColor(c)}
                   className={`h-4 w-4 rounded-full ${FOCUS_COLOR_THEMES[c].dot} cursor-pointer ${
-                    newColor === c ? "ring-2 ring-slate-800 ring-offset-1" : ""
+                    newColor === c ? "ring-2 ring-slate-800 ring-offset-1 dark:ring-[#eceef2] dark:ring-offset-[#23252b]" : ""
                   }`}
                 />
               ))}
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-1">
+          <div className="grid grid-cols-3 gap-1 rounded-xl dark:bg-[#15161a] dark:p-0.5">
             {RESTRICTION_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
@@ -525,27 +525,27 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 onClick={() => setNewRestriction(opt.id)}
                 className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
                   newRestriction === opt.id
-                    ? "bg-slate-900 text-white"
-                    : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"
+                    ? "bg-slate-900 text-white dark:bg-[#333640] dark:text-[#f5f6f8]"
+                    : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100 dark:bg-transparent dark:text-[#8e93a0] dark:ring-0 dark:hover:bg-[#25272e] dark:hover:text-[#eceef2]"
                 }`}
               >
                 {opt.label}
               </button>
             ))}
           </div>
-          <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer">
+          <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer dark:text-[#d5d9e2]">
             <input
               type="checkbox"
               checked={newLock}
               onChange={(e) => setNewLock(e.target.checked)}
-              className="rounded border-slate-300 accent-indigo-600"
+              className="rounded border-slate-300 accent-indigo-600 dark:accent-[#a8aebc]"
             />
             <span>Exclusive write-lock (block other agents)</span>
           </label>
           <button
             type="submit"
             disabled={!newName.trim()}
-            className="w-full rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-45 cursor-pointer"
+            className="w-full rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-45 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:hover:bg-[#434856]"
           >
             Create Session{hasSelection ? " with Selection" : ""}
           </button>
@@ -570,8 +570,8 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 onClick={() => void selectActiveFocusSession(session.id)}
                 className={`flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition-all cursor-pointer ${
                   isActive
-                    ? `${sTheme.cardBorder} ${sTheme.cardBg} shadow-2xs`
-                    : "border-slate-200/80 bg-white hover:border-slate-300 hover:bg-slate-50/60"
+                    ? `${sTheme.cardBorder} ${sTheme.cardBg} shadow-2xs dark:shadow-none`
+                    : "border-slate-200/80 bg-white hover:border-slate-300 hover:bg-slate-50/60 dark:border-transparent dark:bg-[#23252b] dark:hover:bg-[#2a2d35]"
                 }`}
               >
                 <div className="flex min-w-0 items-center gap-2">
@@ -598,7 +598,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                     )}
                   </div>
                 </div>
-                <span className="shrink-0 rounded-full bg-white/90 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 ring-1 ring-slate-200/80">
+                <span className="shrink-0 rounded-full bg-white/90 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 ring-1 ring-slate-200/80 dark:bg-[#1c1e24] dark:text-[#cfd3dc] dark:ring-0">
                   {itemCount}
                 </span>
               </button>
@@ -609,7 +609,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
 
       {/* Active Session Configuration */}
       {activeSession && (
-        <div className="space-y-3 border-t border-slate-100 pt-3">
+        <div className="space-y-3 border-t border-slate-100 pt-3 dark:border-white/[0.06]">
           {/* Name + Color + Delete */}
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -649,7 +649,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 onBlur={() => void commitSessionName()}
                 onKeyDown={(e) => e.key === "Enter" && void commitSessionName()}
                 placeholder="Focus session name"
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-transparent dark:bg-[#15161a] dark:text-[#eceef2] dark:focus:bg-[#111216]"
               />
               {renderFieldConflict("name", () => void commitSessionName({ forceLatest: true }))}
             </div>
@@ -664,13 +664,15 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                       onClick={() => void updateFocusSession(activeSession.id, { color: c })}
                       title={`Color: ${c}`}
                       className={`h-3.5 w-3.5 rounded-full ${FOCUS_COLOR_THEMES[c].dot} cursor-pointer ${
-                        activeSession.color === c ? "ring-2 ring-slate-700 ring-offset-1" : ""
+                        activeSession.color === c
+                          ? "ring-2 ring-slate-700 ring-offset-1 dark:ring-white/80 dark:ring-offset-[#1c1d21]"
+                          : ""
                       }`}
                     />
                   ))}
                 </div>
-                <div className="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
-                  <Bot className="h-3 w-3 shrink-0 text-emerald-600" />
+                <div className="flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 dark:border-transparent dark:bg-[#15161a]">
+                  <Bot className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   <input
                     value={agentDraft}
                     onChange={(e) => {
@@ -680,7 +682,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                     onBlur={() => void commitAssignedAgent()}
                     onKeyDown={(e) => e.key === "Enter" && void commitAssignedAgent()}
                     placeholder="Assign agent…"
-                    className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder:text-slate-400 focus:outline-none"
+                    className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder:text-slate-400 focus:outline-none dark:text-[#eceef2] dark:placeholder:text-[#6e737f]"
                   />
                 </div>
               </div>
@@ -689,21 +691,21 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
           </div>
 
           {/* Sandbox & Restrictions Card */}
-          <div className="space-y-2.5 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-2.5">
+          <div className="space-y-2.5 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-2.5 dark:border-transparent dark:bg-[#23252b]">
             <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                <ShieldCheck className="h-3 w-3 text-indigo-600" />
+              <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#969ba6]">
+                <ShieldCheck className="h-3 w-3 text-indigo-600 dark:text-[#b4bac6]" />
                 Agent Sandbox
               </span>
               <button
                 type="button"
                 onClick={() => void copyScopedMcp()}
                 title="Copy scoped MCP config bound to this focus session"
-                className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100 cursor-pointer dark:bg-[#2f323b] dark:text-[#e4e6eb] dark:ring-0 dark:hover:bg-[#3a3e4a]"
               >
                 {copiedMcp ? (
                   <>
-                    <Check className="h-2.5 w-2.5 text-emerald-600" />
+                    <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
                     <span>Copied MCP</span>
                   </>
                 ) : (
@@ -719,7 +721,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
               Write &amp; isolation rules are enforced on scoped MCP and WebSocket agent connections; the human canvas UI remains unrestricted.
             </p>
 
-            <div className="grid grid-cols-3 gap-1">
+            <div className="grid grid-cols-3 gap-1 rounded-xl dark:bg-[#15161a] dark:p-0.5">
               {RESTRICTION_OPTIONS.map((opt) => {
                 const Icon = opt.icon;
                 const active = activeSession.restrictionMode === opt.id;
@@ -733,8 +735,8 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                     }
                     className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[10px] font-semibold transition-colors cursor-pointer ${
                       active
-                        ? "bg-slate-900 text-white shadow-2xs"
-                        : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                        ? "bg-slate-900 text-white shadow-2xs dark:bg-[#333640] dark:text-[#f5f6f8] dark:shadow-none"
+                        : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100 dark:bg-transparent dark:text-[#8e93a0] dark:ring-0 dark:hover:bg-[#25272e] dark:hover:text-[#eceef2]"
                     }`}
                   >
                     <Icon className="h-3 w-3 shrink-0" />
@@ -758,13 +760,13 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 }
                 className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition-colors cursor-pointer ${
                   activeSession.exclusiveWriteLock
-                    ? "border-amber-300 bg-amber-50 text-amber-900"
-                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                    ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-transparent dark:bg-[#332a1d] dark:text-[#f2d096]"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-transparent dark:bg-[#1a1c21] dark:text-[#c7cbd4] dark:hover:bg-[#2b2e37]"
                 }`}
               >
                 <span className="inline-flex items-center gap-1.5 font-semibold">
                   {activeSession.exclusiveWriteLock ? (
-                    <Lock className="h-3.5 w-3.5 text-amber-600" />
+                    <Lock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
                   ) : (
                     <Unlock className="h-3.5 w-3.5 text-slate-400" />
                   )}
@@ -773,8 +775,8 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 <span
                   className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold ${
                     activeSession.exclusiveWriteLock
-                      ? "bg-amber-500 text-white"
-                      : "bg-slate-100 text-slate-500"
+                      ? "bg-amber-500 text-white dark:bg-amber-400/90 dark:text-[#141518]"
+                      : "bg-slate-100 text-slate-500 dark:bg-[#2c2f37] dark:text-[#969ba6]"
                   }`}
                 >
                   {activeSession.exclusiveWriteLock ? "LOCKED" : "OFF"}
@@ -789,14 +791,14 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                       allowCreate: !activeSession.allowCreate,
                     })
                   }
-                  className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-left text-[11px] text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-left text-[11px] text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-transparent dark:bg-[#1a1c21] dark:text-[#c7cbd4] dark:hover:bg-[#2b2e37]"
                 >
                   <span className="font-medium">Allow creating items (auto-join)</span>
                   <span
                     className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold ${
                       activeSession.allowCreate
-                        ? "bg-emerald-600 text-white"
-                        : "bg-slate-100 text-slate-500"
+                        ? "bg-emerald-600 text-white dark:bg-[#234034] dark:text-emerald-300"
+                        : "bg-slate-100 text-slate-500 dark:bg-[#2c2f37] dark:text-[#969ba6]"
                     }`}
                   >
                     {activeSession.allowCreate ? "ON" : "OFF"}
@@ -808,14 +810,14 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
 
           {/* Direct Orca Agent Launch / Dispatch for this Focus Session */}
           {inOrca && (
-            <div className="space-y-2 rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-2.5 dark:border-emerald-800/50 dark:bg-emerald-950/20">
+            <div className="space-y-2 rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-2.5 dark:border-transparent dark:bg-[#23252b]">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
-                  <Bot className="h-3 w-3" />
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-[#969ba6]">
+                  <Bot className="h-3 w-3 dark:text-emerald-400" />
                   Orca Agent Handoff
                 </span>
                 {orcaStatus && (
-                  <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
                     {orcaStatus}
                   </span>
                 )}
@@ -826,7 +828,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                   value={launchAgentKind}
                   onChange={(e) => setLaunchAgentKind(e.target.value)}
                   aria-label="Orca agent type"
-                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none dark:border-transparent dark:bg-[#15161a] dark:text-[#e4e6eb]"
                 >
                   {ORCA_AGENT_CHOICES.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -855,7 +857,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                       setOrcaBusy(false);
                     }
                   }}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#32353f] dark:text-[#f5f6f8] dark:hover:bg-[#3d414e]"
                 >
                   <Rocket className="h-3 w-3 text-emerald-400" />
                   <span>Launch</span>
@@ -866,7 +868,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 value={orcaInstruction}
                 onChange={(e) => setOrcaInstruction(e.target.value)}
                 placeholder="Optional instruction for this focus…"
-                className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none dark:border-transparent dark:bg-[#15161a] dark:text-[#eceef2] dark:placeholder:text-[#6e737f]"
               />
 
               {(() => {
@@ -926,11 +928,11 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                             title={`Send "${activeSession.name}" focus brief${orcaInstruction.trim() ? " + instruction" : ""} to ${label}`}
                             className={`inline-flex max-w-full items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold disabled:opacity-50 cursor-pointer ${
                               isAssigned
-                                ? "bg-indigo-600 text-white hover:bg-indigo-700"
-                                : "bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-indigo-50 hover:text-indigo-700"
+                                ? "bg-indigo-600 text-white hover:bg-indigo-700 dark:bg-[#353944] dark:text-[#f5f6f8] dark:hover:bg-[#414654]"
+                                : "bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-indigo-50 hover:text-indigo-700 dark:bg-[#2d3039] dark:text-[#dfe2e8] dark:ring-0 dark:hover:bg-[#383c48]"
                             }`}
                           >
-                            <Send className={`h-2.5 w-2.5 shrink-0 ${isAssigned ? "text-emerald-300" : "text-indigo-600"}`} />
+                            <Send className={`h-2.5 w-2.5 shrink-0 ${isAssigned ? "text-emerald-300" : "text-indigo-600 dark:text-[#aeb3be]"}`} />
                             <span className="truncate">Send to {label}</span>
                           </button>
                         );
@@ -1136,21 +1138,23 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                 </div>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                    focusSpotlightDim ? "bg-amber-500 text-white" : "bg-slate-100 text-slate-500"
+                    focusSpotlightDim
+                      ? "bg-amber-500 text-white dark:bg-[#4c3f28] dark:text-[#fde68a]"
+                      : "bg-slate-100 text-slate-500 dark:bg-[#191a1f] dark:text-[#8e93a0]"
                   }`}
                 >
                   {focusSpotlightDim ? "ON" : "OFF"}
                 </span>
               </button>
               {focusSpotlightDim && (
-                <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-0.5 text-[10px] font-semibold">
+                <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-0.5 text-[10px] font-semibold dark:bg-[#15161a]">
                   <button
                     type="button"
                     onClick={() => setFocusDimMode("active-session")}
                     className={`rounded-md py-1 cursor-pointer ${
                       focusDimMode === "active-session"
-                        ? "bg-white text-slate-900 shadow-2xs"
-                        : "text-slate-500"
+                        ? "bg-white text-slate-900 shadow-2xs dark:bg-[#333640] dark:text-[#f5f6f8] dark:shadow-none"
+                        : "text-slate-500 dark:text-[#8e93a0]"
                     }`}
                   >
                     Active Session Only

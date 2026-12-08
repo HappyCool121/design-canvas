@@ -1551,29 +1551,29 @@ export function InfiniteCanvas({
         <div
           data-testid="multi-select-bar"
           onPointerDown={(e) => e.stopPropagation()}
-          className="fixed bottom-20 left-1/2 z-35 flex max-w-[calc(100%-16px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-slate-200/90 bg-slate-900/95 px-3 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-md"
+          className="fixed bottom-20 left-1/2 z-35 flex max-w-[calc(100%-16px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-slate-200/90 bg-slate-900/95 px-3 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-md dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_10px_30px_rgba(0,0,0,0.52)]"
         >
           <span className="px-1.5 text-[11px] font-semibold text-slate-300">
             {selectedNodeIds.length} selected
           </span>
-          <div className="h-4 w-px bg-slate-700" />
+          <div className="h-4 w-px bg-slate-700 dark:bg-white/[0.08]" />
           <button
             type="button"
             onClick={() => void createGroupFromSelection()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500 transition-colors cursor-pointer dark:bg-[#32353f] dark:hover:bg-[#3c404d]"
           >
             <FolderPlus className="h-3.5 w-3.5" />
             <span>Group</span>
-            <kbd className="rounded bg-indigo-500/80 px-1 text-[10px]">⌘G</kbd>
+            <kbd className="rounded bg-indigo-500/80 px-1 text-[10px] dark:bg-white/12">⌘G</kbd>
           </button>
           <button
             type="button"
             onClick={() => void focusCurrentSelection(false)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-400 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-400 transition-colors cursor-pointer dark:bg-[#32353f] dark:text-[#eceef2] dark:hover:bg-[#3c404d]"
           >
-            <Crosshair className="h-3.5 w-3.5" />
+            <Crosshair className="h-3.5 w-3.5 dark:text-amber-400" />
             <span>Focus for Agent</span>
-            <kbd className="rounded bg-amber-600/60 px-1 text-[10px]">F</kbd>
+            <kbd className="rounded bg-amber-600/60 px-1 text-[10px] dark:bg-white/12">F</kbd>
           </button>
           <button
             type="button"
@@ -1589,8 +1589,8 @@ export function InfiniteCanvas({
       {/* Empty Canvas Onboarding Hint */}
       {isEmpty && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
-          <div className="pointer-events-auto max-w-md rounded-3xl border border-slate-200/90 bg-white/90 p-7 text-center shadow-xl shadow-slate-900/5 backdrop-blur-md">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+          <div className="pointer-events-auto max-w-md rounded-3xl border border-slate-200/90 bg-white/90 p-7 text-center shadow-xl shadow-slate-900/5 backdrop-blur-md dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_14px_40px_rgba(0,0,0,0.5)]">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 dark:bg-[#2a2d36] dark:text-[#d8dce4]">
               <ImagePlus className="h-6 w-6" />
             </div>
             <h2 className="mt-4 text-lg font-semibold text-slate-900">
@@ -1598,11 +1598,11 @@ export function InfiniteCanvas({
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-slate-500">
               Drop, upload, or paste (
-              <kbd className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-700">
+              <kbd className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-[#2a2d36] dark:text-[#eceef2]">
                 ⌘V
               </kbd>
               ) reference images or videos onto the canvas, group related screens, or press{" "}
-              <kbd className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-700">
+              <kbd className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-[#2a2d36] dark:text-[#eceef2]">
                 F
               </kbd>{" "}
               to spotlight items for the agent.
@@ -1611,7 +1611,7 @@ export function InfiniteCanvas({
               <button
                 type="button"
                 onClick={onRequestFileUpload}
-                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-700 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-700 transition-colors cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:hover:bg-[#414654] dark:shadow-none"
               >
                 <ImagePlus className="h-4 w-4" />
                 Add Image
@@ -1619,17 +1619,17 @@ export function InfiniteCanvas({
               <button
                 type="button"
                 onClick={onRequestVideoUpload}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer dark:border-transparent dark:bg-[#272a32] dark:text-[#dfe2e8] dark:hover:bg-[#313540]"
               >
-                <Film className="h-4 w-4 text-rose-600" />
+                <Film className="h-4 w-4 text-rose-600 dark:text-[#aeb3be]" />
                 Add Video
               </button>
               <button
                 type="button"
                 onClick={() => setWebPreviewModalOpen(true)}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer dark:border-transparent dark:bg-[#272a32] dark:text-[#dfe2e8] dark:hover:bg-[#313540]"
               >
-                <Globe className="h-4 w-4 text-indigo-600" />
+                <Globe className="h-4 w-4 text-indigo-600 dark:text-[#aeb3be]" />
                 Web Preview
               </button>
               <button
@@ -1642,9 +1642,9 @@ export function InfiniteCanvas({
                   );
                   void addNote({ x: center.x - 140, y: center.y - 110 });
                 }}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer dark:border-transparent dark:bg-[#272a32] dark:text-[#dfe2e8] dark:hover:bg-[#313540]"
               >
-                <StickyNote className="h-4 w-4 text-amber-500" />
+                <StickyNote className="h-4 w-4 text-amber-500 dark:text-[#aeb3be]" />
                 Add Note
               </button>
             </div>

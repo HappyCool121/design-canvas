@@ -475,7 +475,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
 
       {/* Subtle loading placeholder or recoverable error state while baked snapshot is active */}
       {!effectiveMountLive && !snapshotLoaded && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-50 to-slate-100 px-4 text-center">
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-50 to-slate-100 px-4 text-center dark:from-[#1b1c20] dark:to-[#17181c]">
           {isSnapshotError ? (
             <>
               <AlertTriangle className="h-4 w-4 text-amber-600" />
@@ -495,7 +495,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
                     e.stopPropagation();
                     handleRetryBake();
                   }}
-                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-xs hover:bg-slate-50 cursor-pointer"
+                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-xs hover:bg-slate-50 cursor-pointer dark:border-transparent dark:bg-[#2a2d35] dark:text-[#eceef2] dark:shadow-none dark:hover:bg-[#353944]"
                 >
                   <RefreshCw className="h-3 w-3" />
                   <span>Retry Bake</span>
@@ -507,7 +507,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
                     e.stopPropagation();
                     void openInOrcaBrowser();
                   }}
-                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer"
+                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:shadow-none dark:hover:bg-[#434856]"
                 >
                   <ExternalLink className="h-3 w-3" />
                   <span>Open in Live Browser</span>
@@ -520,7 +520,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
                       e.stopPropagation();
                       onWakeLive();
                     }}
-                    className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 shadow-xs hover:bg-indigo-100 cursor-pointer"
+                    className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 shadow-xs hover:bg-indigo-100 cursor-pointer dark:border-transparent dark:bg-[#2c2f38] dark:text-[#d5d9e2] dark:shadow-none dark:hover:bg-[#363a45]"
                   >
                     <Play className="h-3 w-3" />
                     <span>Wake Live</span>
@@ -530,7 +530,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
             </>
           ) : (
             <>
-              <div className="h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-600" />
+              <div className="h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-600 dark:border-[#363a45] dark:border-t-[#d5d9e2]" />
               <span className="text-[11px] font-medium text-slate-500">Baking snapshot…</span>
             </>
           )}
@@ -539,7 +539,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
 
       {/* Isolated HTML srcDoc loading / error fallback panel (when no baked fallback image is displayed) */}
       {isHtmlInIsolatedFrame && effectiveMountLive && activeSrcDoc === null && !snapshotLoaded && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-50 to-slate-100 px-4 text-center">
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-50 to-slate-100 px-4 text-center dark:from-[#1b1c20] dark:to-[#17181c]">
           {activeSrcDocError ? (
             <>
               <AlertTriangle className="h-4 w-4 text-amber-600" />
@@ -555,7 +555,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
                     e.stopPropagation();
                     handleRetrySrcDoc();
                   }}
-                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-xs hover:bg-slate-50 cursor-pointer"
+                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-xs hover:bg-slate-50 cursor-pointer dark:border-transparent dark:bg-[#2a2d35] dark:text-[#eceef2] dark:shadow-none dark:hover:bg-[#353944]"
                 >
                   <RefreshCw className="h-3 w-3" />
                   <span>Retry</span>
@@ -567,7 +567,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
                     e.stopPropagation();
                     void openInOrcaBrowser();
                   }}
-                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer"
+                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:shadow-none dark:hover:bg-[#434856]"
                 >
                   <ExternalLink className="h-3 w-3" />
                   <span>Open in Live Browser</span>
@@ -576,7 +576,7 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
             </>
           ) : (
             <>
-              <div className="h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-600" />
+              <div className="h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-600 dark:border-[#363a45] dark:border-t-[#d5d9e2]" />
               <span className="text-[11px] font-medium text-slate-500">Loading preview…</span>
             </>
           )}

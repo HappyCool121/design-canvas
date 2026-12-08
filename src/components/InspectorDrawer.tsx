@@ -451,10 +451,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
       <div
         role="alert"
         data-inspector-field-conflict={field}
-        className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[10px] text-amber-900"
+        className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[10px] text-amber-900 dark:border-transparent dark:bg-[#272219] dark:text-[#f2d399]"
       >
         <div className="flex items-start gap-1.5">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600" />
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
           <span className="min-w-0 flex-1 leading-snug">{message}</span>
         </div>
         <div className="mt-1.5 flex items-center justify-end gap-1.5">
@@ -462,7 +462,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={onReloadLatest}
-            className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/60 cursor-pointer"
+            className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/60 cursor-pointer dark:border-transparent dark:bg-[#352e22] dark:text-[#f5dba7] dark:hover:bg-[#413829]"
           >
             Reload Latest
           </button>
@@ -470,7 +470,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={onSaveAnyway}
-            className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700 cursor-pointer"
+            className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700 cursor-pointer dark:bg-[#4c3f28] dark:text-[#fde68a] dark:hover:bg-[#5c4c30]"
           >
             Save Anyway
           </button>
@@ -1214,11 +1214,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
     >
       {/* Top Segmented Tab Bar (+ Collapse Button in floating standalone mode only) */}
       <div
-        className={`flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2 py-2 ${
+        className={`flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2 py-2 dark:border-white/[0.06] dark:bg-[var(--dc-surface)] ${
           mode === "sidebar" ? "px-2.5 py-1.5" : ""
         }`}
       >
-        <div className="grid flex-1 grid-cols-4 gap-0.5 rounded-xl bg-slate-200/60 p-0.5">
+        <div className="grid flex-1 grid-cols-4 gap-0.5 rounded-xl bg-slate-200/60 p-0.5 dark:bg-[#141519]">
           {panelTabs.map((tab) => {
             const Icon = tab.icon;
             const active = activePanelTab === tab.id;
@@ -1231,16 +1231,16 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                 title={tab.label}
                 className={`flex min-w-0 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10px] font-semibold transition-all cursor-pointer ${
                   active
-                    ? "bg-white text-slate-900 shadow-2xs"
-                    : "text-slate-500 hover:text-slate-800"
+                    ? "bg-white text-slate-900 shadow-2xs dark:bg-[#2f323b] dark:text-[#f5f6f8] dark:shadow-none"
+                    : "text-slate-500 hover:text-slate-800 dark:text-[#8e93a0] dark:hover:text-[#eceef2]"
                 }`}
               >
                 <Icon
                   className={`h-3.5 w-3.5 shrink-0 ${
                     active
                       ? tab.id === "focus"
-                        ? "text-amber-600"
-                        : "text-indigo-600"
+                        ? "text-amber-600 dark:text-[#f5f6f8]"
+                        : "text-indigo-600 dark:text-[#f5f6f8]"
                       : ""
                   }`}
                 />
@@ -1249,10 +1249,10 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <span
                     className={`shrink-0 rounded-full px-1 py-0.2 text-[9px] font-bold text-white ${
                       tab.badgeTone === "amber"
-                        ? "bg-amber-500"
+                        ? "bg-amber-500 dark:bg-amber-500/85 dark:text-[#141518]"
                         : tab.badgeTone === "rose"
-                          ? "bg-rose-600"
-                          : "bg-indigo-600"
+                          ? "bg-rose-600 dark:bg-rose-500/85"
+                          : "bg-indigo-600 dark:bg-[#414554]"
                     }`}
                   >
                     {tab.badge}
@@ -1290,7 +1290,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <button
                     type="button"
                     onClick={() => void createGroupFromSelection()}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:hover:bg-[#434856]"
                   >
                     <FolderPlus className="h-3.5 w-3.5" />
                     <span>Group (⌘G)</span>
@@ -1298,7 +1298,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <button
                     type="button"
                     onClick={() => void focusCurrentSelection(false)}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-600 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-600 cursor-pointer dark:bg-[#352e22] dark:text-[#f5dba7] dark:hover:bg-[#423929]"
                   >
                     <Crosshair className="h-3.5 w-3.5" />
                     <span>Focus (F)</span>
@@ -1307,7 +1307,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                 <button
                   type="button"
                   onClick={() => void deleteSelectedNodes()}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer dark:border-transparent dark:bg-[#2c2125] dark:text-rose-300 dark:hover:bg-[#38292e]"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   <span>Delete Selected</span>
@@ -1331,8 +1331,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       }
                       className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                         isSelectedGroupFocused
-                          ? "bg-amber-500 text-white"
-                          : "bg-amber-50 text-amber-800 hover:bg-amber-100"
+                          ? "bg-amber-500 text-white dark:bg-[#3d3424] dark:text-[#fcd34d]"
+                          : "bg-amber-50 text-amber-800 hover:bg-amber-100 dark:bg-[#262830] dark:text-[#c7ccd6] dark:hover:bg-[#31343e] dark:hover:text-[#eceef2]"
                       }`}
                     >
                       <Crosshair className="h-3 w-3" />
@@ -1341,7 +1341,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     <button
                       type="button"
                       onClick={() => void toggleGroupCollapse(selectedGroup.id)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-200/80 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-200/80 cursor-pointer dark:bg-[#262830] dark:text-[#c7ccd6] dark:hover:bg-[#31343e] dark:hover:text-[#eceef2]"
                     >
                       {selectedGroup.collapsed ? (
                         <>
@@ -1368,7 +1368,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     onBlur={() => void commitGroupMeta("groupTitle")}
                     onKeyDown={(e) => e.key === "Enter" && void commitGroupMeta("groupTitle")}
                     placeholder="Group title"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-transparent dark:bg-[#25272e] dark:text-[#eceef2] dark:focus:bg-[#2c2f37]"
                   />
                   {renderFieldConflict("groupTitle", () =>
                     void commitGroupMeta("groupTitle", { forceLatest: true }),
@@ -1400,7 +1400,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     <button
                       type="button"
                       onClick={() => setContextEditorTarget({ kind: "group", id: selectedGroup.id })}
-                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 hover:bg-indigo-50 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 hover:bg-indigo-50 cursor-pointer dark:text-[#9ea4b2] dark:hover:bg-[#2a2d36] dark:hover:text-[#eceef2]"
                     >
                       <Maximize2 className="h-2.5 w-2.5" />
                       <span>Expand</span>
@@ -1415,7 +1415,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     }}
                     onBlur={() => void commitGroupMeta("groupDesc")}
                     placeholder="Shared context so the agent interprets every element in this box together…"
-                    className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
+                    className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-transparent dark:bg-[#25272e] dark:text-[#eceef2] dark:placeholder:text-[#6e7482] dark:focus:bg-[#2c2f37]"
                   />
                   {renderFieldConflict("groupDesc", () =>
                     void commitGroupMeta("groupDesc", { forceLatest: true }),
@@ -1446,7 +1446,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       {groupMembers.map((member) => (
                         <div
                           key={member.id}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-2.5 py-2 text-xs"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-2.5 py-2 text-xs dark:border-transparent dark:bg-[#23252b]"
                         >
                           <span className="truncate font-medium text-slate-700">{member.title}</span>
                           <button
@@ -1482,7 +1482,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <button
                     type="button"
                     onClick={() => openEntityHistory(selectedGroup.id)}
-                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer dark:border-transparent dark:bg-[#26282f] dark:text-[#d5d9e2] dark:hover:bg-[#31343e] dark:hover:text-[#eceef2]"
                   >
                     <History className="h-3.5 w-3.5" />
                     <span>Group History</span>
@@ -1490,7 +1490,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <button
                     type="button"
                     onClick={() => void deleteGroup(selectedGroup.id, false)}
-                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer dark:border-transparent dark:bg-[#26282f] dark:text-[#d5d9e2] dark:hover:bg-[#38292e] dark:hover:text-rose-300"
                   >
                     <Ungroup className="h-3.5 w-3.5" />
                     <span>Ungroup</span>
@@ -1537,8 +1537,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       title="Highlight this item for Agent Focus (F)"
                       className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                         isSelectedNodeFocused
-                          ? "bg-amber-500 text-white"
-                          : "bg-amber-50 text-amber-800 hover:bg-amber-100"
+                          ? "bg-amber-500 text-white dark:bg-[#3d3424] dark:text-[#fcd34d]"
+                          : "bg-amber-50 text-amber-800 hover:bg-amber-100 dark:bg-[#262830] dark:text-[#c7ccd6] dark:hover:bg-[#31343e] dark:hover:text-[#eceef2]"
                       }`}
                     >
                       <Crosshair className="h-3 w-3" />
@@ -1557,7 +1557,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           )
                         }
                         title="Preview or save the pin-annotated frame that the agent receives"
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer dark:bg-[#262830] dark:text-[#c7ccd6] dark:hover:bg-[#31343e] dark:hover:text-[#eceef2]"
                       >
                         <span>Agent View</span>
                         <ExternalLink className="h-3 w-3" />
@@ -1578,7 +1578,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       if (e.key === "Enter") void commitSelectedMeta("title");
                     }}
                     placeholder="Item title"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-transparent dark:bg-[#25272e] dark:text-[#eceef2] dark:focus:bg-[#2c2f37]"
                   />
                   {renderFieldConflict("title", () =>
                     void commitSelectedMeta("title", { forceLatest: true }),
@@ -1596,7 +1596,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                         updateNodeLocal(selectedNode.id, { groupId: nextGroupId });
                         void persistNodePatch(selectedNode.id, { groupId: nextGroupId });
                       }}
-                      className="max-w-48 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 focus:border-indigo-400 focus:outline-none"
+                      className="max-w-48 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 focus:border-indigo-400 focus:outline-none dark:border-transparent dark:bg-[#25272e] dark:text-[#eceef2]"
                     >
                       <option value="">Ungrouped</option>
                       {(document?.groups ?? []).map((g) => (
@@ -1618,7 +1618,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   );
                   const isCroppingThis = croppingNodeId === selectedNode.id;
                   return (
-                    <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                    <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-transparent dark:bg-[#23252b]">
                       <div className="flex items-center justify-between text-[11px]">
                         <span className="font-semibold uppercase tracking-wider text-slate-500">
                           Image Info
@@ -1633,7 +1633,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                               activeCrop ? `${selectedNode.title}-cropped.png` : selectedNode.filename,
                             )
                           }
-                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer dark:text-[#b4bac6] dark:hover:text-[#eceef2]"
                         >
                           <span>{activeCrop ? "Open cropped" : "Open file"}</span>
                           <ExternalLink className="h-2.5 w-2.5" />
@@ -1641,7 +1641,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       </div>
 
                       <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-                        <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                        <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0">
                           <div className="text-[10px] text-slate-400">
                             {activeCrop ? "Cropped" : "Resolution"}
                           </div>
@@ -1649,7 +1649,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             {croppedRect.width}×{croppedRect.height}
                           </div>
                         </div>
-                        <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                        <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0">
                           <div className="text-[10px] text-slate-400">Original</div>
                           <div className="font-semibold text-slate-700">
                             {selectedNode.naturalWidth}×{selectedNode.naturalHeight}
@@ -1670,8 +1670,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           }}
                           className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
                             isCroppingThis
-                              ? "bg-indigo-600 text-white shadow-2xs"
-                              : "bg-white text-slate-700 ring-1 ring-slate-200/80 hover:bg-indigo-50 hover:text-indigo-700"
+                              ? "bg-indigo-600 text-white shadow-2xs dark:bg-[#3a3e4a] dark:text-[#f5f6f8] dark:shadow-none"
+                              : "bg-white text-slate-700 ring-1 ring-slate-200/80 hover:bg-indigo-50 hover:text-indigo-700 dark:bg-[#2c2f37] dark:text-[#d5d9e2] dark:ring-0 dark:hover:bg-[#363a45] dark:hover:text-[#f5f6f8]"
                           }`}
                         >
                           <Crop className="h-3.5 w-3.5" />
@@ -1694,7 +1694,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                               updateNodeLocal(selectedNode.id, resetFrame);
                               void persistNodePatch(selectedNode.id, resetFrame);
                             }}
-                            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200/80 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer"
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200/80 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer dark:bg-[#2c2f37] dark:text-[#c7ccd6] dark:ring-0 dark:hover:bg-[#38292e] dark:hover:text-rose-300"
                           >
                             <RotateCcw className="h-3.5 w-3.5" />
                             <span>Reset Crop</span>
@@ -1707,7 +1707,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
 
                 {/* Video Metadata & Playback Preferences */}
                 {selectedNode.type === "video" && (
-                  <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                  <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-transparent dark:bg-[#23252b]">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="font-semibold uppercase tracking-wider text-slate-500">
                         Video Info
@@ -1715,7 +1715,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       <button
                         type="button"
                         onClick={() => void openExternalOrSave(selectedNode.assetUrl, selectedNode.filename)}
-                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer dark:text-[#b4bac6] dark:hover:text-[#eceef2]"
                       >
                         <span>Open file</span>
                         <ExternalLink className="h-2.5 w-2.5" />
@@ -1723,13 +1723,13 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     </div>
 
                     <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-                      <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                      <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0">
                         <div className="text-[10px] text-slate-400">Resolution</div>
                         <div className="font-semibold text-slate-700">
                           {selectedNode.naturalWidth}×{selectedNode.naturalHeight}
                         </div>
                       </div>
-                      <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80">
+                      <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0">
                         <div className="text-[10px] text-slate-400">Duration</div>
                         <div className="font-semibold text-slate-700">
                           {selectedNode.duration > 0
@@ -1749,8 +1749,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                         }}
                         className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
                           (selectedNode.muted ?? true)
-                            ? "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
-                            : "bg-indigo-600 text-white shadow-2xs"
+                            ? "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100 dark:bg-[#2c2f37] dark:text-[#9ea4b2] dark:ring-0 dark:hover:bg-[#343842] dark:hover:text-[#eceef2]"
+                            : "bg-indigo-600 text-white shadow-2xs dark:bg-[#3a3e4a] dark:text-[#f5f6f8] dark:shadow-none"
                         }`}
                       >
                         {(selectedNode.muted ?? true) ? (
@@ -1775,8 +1775,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                         }}
                         className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
                           (selectedNode.loop ?? true)
-                            ? "bg-indigo-600 text-white shadow-2xs"
-                            : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                            ? "bg-indigo-600 text-white shadow-2xs dark:bg-[#3a3e4a] dark:text-[#f5f6f8] dark:shadow-none"
+                            : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100 dark:bg-[#2c2f37] dark:text-[#9ea4b2] dark:ring-0 dark:hover:bg-[#343842] dark:hover:text-[#eceef2]"
                         }`}
                       >
                         <Repeat className="h-3 w-3" />
@@ -1788,7 +1788,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
 
                 {/* Web Preview Viewport, Aspect Lock, Dynamic Scaling & Render Mode */}
                 {selectedNode.type === "web-preview" && (
-                  <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                  <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-transparent dark:bg-[#23252b]">
                     <div>
                       <div className="mb-1.5 flex items-center justify-between">
                         <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1804,8 +1804,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           }
                           className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
                             selectedNode.aspectLocked
-                              ? "bg-indigo-100 text-indigo-700"
-                              : "bg-white text-slate-500 ring-1 ring-slate-200/80 hover:text-slate-800"
+                              ? "bg-indigo-100 text-indigo-700 dark:bg-[#363a45] dark:text-[#eceef2]"
+                              : "bg-white text-slate-500 ring-1 ring-slate-200/80 hover:text-slate-800 dark:bg-[#2c2f37] dark:text-[#9ea4b2] dark:ring-0 dark:hover:text-[#eceef2]"
                           }`}
                         >
                           {selectedNode.aspectLocked ? (
@@ -1821,7 +1821,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           )}
                         </button>
                       </div>
-                      <div className="grid grid-cols-3 gap-1">
+                      <div className="grid grid-cols-3 gap-1 rounded-xl dark:bg-[#15161a] dark:p-0.5">
                         {PRESET_LIST.map((p) => (
                           <button
                             key={p.id}
@@ -1829,8 +1829,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             onClick={() => void applyPreset(p.id)}
                             className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
                               selectedNode.viewportPreset === p.id
-                                ? "bg-indigo-600 text-white shadow-2xs"
-                                : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                                ? "bg-indigo-600 text-white shadow-2xs dark:bg-[#333640] dark:text-[#f5f6f8] dark:shadow-none"
+                                : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100 dark:bg-transparent dark:text-[#8e93a0] dark:ring-0 dark:hover:bg-[#25272e] dark:hover:text-[#eceef2]"
                             }`}
                           >
                             {p.label}
@@ -1855,7 +1855,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                               onBlur={() => void commitCustomViewport()}
                               onKeyDown={(e) => e.key === "Enter" && void commitCustomViewport()}
                               aria-label="Viewport width"
-                              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800"
+                              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
                             />
                             <span className="text-[11px] text-slate-400">×</span>
                             <input
@@ -1870,7 +1870,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                               onBlur={() => void commitCustomViewport()}
                               onKeyDown={(e) => e.key === "Enter" && void commitCustomViewport()}
                               aria-label="Viewport height"
-                              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800"
+                              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
                             />
                           </div>
                           {renderFieldConflict(
@@ -1886,7 +1886,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                         <div>
                           <div className="flex items-center justify-between text-[11px]">
                             <span className="font-medium text-slate-600">Dynamic Scale</span>
-                            <span className="font-semibold text-indigo-600">{currentScalePct}%</span>
+                            <span className="font-semibold text-indigo-600 dark:text-[#eceef2]">{currentScalePct}%</span>
                           </div>
                           <input
                             type="range"
@@ -1895,7 +1895,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             step={5}
                             value={Math.max(25, Math.min(150, currentScalePct))}
                             onChange={(e) => applyDynamicScale(Number(e.target.value))}
-                            className="mt-1 w-full accent-indigo-600 cursor-pointer"
+                            className="mt-1 w-full accent-indigo-600 cursor-pointer dark:accent-[#a8aebc]"
                           />
                         </div>
                       </>
@@ -1915,7 +1915,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                             }}
                             onBlur={() => void commitPreviewSource("url")}
                             onKeyDown={(e) => e.key === "Enter" && void commitPreviewSource("url")}
-                            className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800"
+                            className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800 dark:border-transparent dark:bg-[#191a1f] dark:text-[#eceef2]"
                           />
                           <button
                             type="button"
@@ -1923,7 +1923,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                               void persistNodePatch(selectedNode.id, { bumpRevision: true })
                             }
                             title="Reload URL"
-                            className="rounded-lg bg-white p-1.5 text-slate-500 ring-1 ring-slate-200 hover:text-indigo-600 cursor-pointer"
+                            className="rounded-lg bg-white p-1.5 text-slate-500 ring-1 ring-slate-200 hover:text-indigo-600 cursor-pointer dark:bg-[#2c2f37] dark:text-[#b4bac6] dark:ring-0 dark:hover:bg-[#363a45] dark:hover:text-[#eceef2]"
                           >
                             <RefreshCw className="h-3 w-3" />
                           </button>
@@ -2004,7 +2004,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           )}
                         </span>
                       </div>
-                      <div className="grid grid-cols-3 gap-1">
+                      <div className="grid grid-cols-3 gap-1 rounded-xl dark:bg-[#15161a] dark:p-0.5">
                         {RENDER_MODE_LIST.map((mode) => {
                           const active = (selectedNode.renderMode ?? "auto") === mode.id;
                           return (
@@ -2017,8 +2017,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                               }}
                               className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
                                 active
-                                  ? "bg-slate-900 text-white shadow-2xs"
-                                  : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                                  ? "bg-slate-900 text-white shadow-2xs dark:bg-[#333640] dark:text-[#f5f6f8] dark:shadow-none"
+                                  : "bg-white text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100 dark:bg-transparent dark:text-[#8e93a0] dark:ring-0 dark:hover:bg-[#25272e] dark:hover:text-[#eceef2]"
                               }`}
                             >
                               {mode.label}
@@ -2037,7 +2037,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       type="button"
                       onClick={() => setContextEditorTarget({ kind: "node", id: selectedNode.id })}
                       title="Open spacious Context editor"
-                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 hover:bg-indigo-50 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 hover:bg-indigo-50 cursor-pointer dark:text-[#9ea4b2] dark:hover:bg-[#2a2d36] dark:hover:text-[#eceef2]"
                     >
                       <Maximize2 className="h-2.5 w-2.5" />
                       <span>Expand</span>
@@ -2052,7 +2052,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     }}
                     onBlur={() => void commitSelectedMeta("description")}
                     placeholder="Describe what the agent should take from this item…"
-                    className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none"
+                    className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-transparent dark:bg-[#25272e] dark:text-[#eceef2] dark:placeholder:text-[#6e7482] dark:focus:bg-[#2c2f37]"
                   />
                   {renderFieldConflict("description", () =>
                     void commitSelectedMeta("description", { forceLatest: true }),
@@ -2078,7 +2078,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <button
                     type="button"
                     onClick={() => setTool("comment")}
-                    className="flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100/70 transition-colors cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100/70 transition-colors cursor-pointer dark:border-transparent dark:bg-[#2c2f38] dark:text-[#eceef2] dark:hover:bg-[#363a45]"
                   >
                     <MessageSquarePlus className="h-3.5 w-3.5" />
                     <span>Pin Comment</span>
@@ -2086,7 +2086,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   <button
                     type="button"
                     onClick={() => openEntityHistory(selectedNode.id)}
-                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer dark:border-transparent dark:bg-[#26282f] dark:text-[#d5d9e2] dark:hover:bg-[#31343e] dark:hover:text-[#eceef2]"
                   >
                     <History className="h-3.5 w-3.5" />
                     <span>Item History</span>
@@ -2100,9 +2100,9 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
               mode === "sidebar" ? (
                 <div className="space-y-3">
                   {/* Compact Selection Hint + Board Summary */}
-                  <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                  <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-transparent dark:bg-[#23252b]">
                     <div className="flex items-center gap-2">
-                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white text-slate-500 ring-1 ring-slate-200/80">
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white text-slate-500 ring-1 ring-slate-200/80 dark:bg-[#2d3038] dark:text-[#b4bac6] dark:ring-0">
                         <MousePointerClick className="h-3.5 w-3.5" />
                       </div>
                       <div className="min-w-0">
@@ -2114,19 +2114,19 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     </div>
 
                     <div className="mt-2.5 grid grid-cols-3 gap-1.5 text-center">
-                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80">
+                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0">
                         <div className="text-xs font-bold text-slate-800">
                           {document?.nodes.length ?? 0}
                         </div>
                         <div className="text-[10px] text-slate-400">Items</div>
                       </div>
-                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80">
+                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0">
                         <div className="text-xs font-bold text-slate-800">
                           {document?.groups.length ?? 0}
                         </div>
                         <div className="text-[10px] text-slate-400">Groups</div>
                       </div>
-                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80">
+                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0">
                         <div className="text-xs font-bold text-slate-800">{openThreadCount}</div>
                         <div className="text-[10px] text-slate-400">Open Pins</div>
                       </div>
@@ -2134,25 +2134,25 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
 
                     <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
                       <span className="inline-flex items-center gap-1">
-                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200 dark:bg-[#2c2f37] dark:text-[#d8dce4] dark:ring-0">
                           V
                         </kbd>
                         Select
                       </span>
                       <span className="inline-flex items-center gap-1">
-                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200 dark:bg-[#2c2f37] dark:text-[#d8dce4] dark:ring-0">
                           C
                         </kbd>
                         Pin
                       </span>
                       <span className="inline-flex items-center gap-1">
-                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200 dark:bg-[#2c2f37] dark:text-[#d8dce4] dark:ring-0">
                           G
                         </kbd>
                         Group
                       </span>
                       <span className="inline-flex items-center gap-1">
-                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200 dark:bg-[#2c2f37] dark:text-[#d8dce4] dark:ring-0">
                           F
                         </kbd>
                         Focus
@@ -2161,19 +2161,19 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                   </div>
 
                   {/* Running Orca Agents + 1-Click Launch */}
-                  <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                  <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-transparent dark:bg-[#23252b]">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
-                        <Bot className="h-3.5 w-3.5 text-emerald-600" />
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-[#dfe2e8]">
+                        <Bot className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                         <span>Orca Agents</span>
                         {runningAgents.length > 0 && (
-                          <span className="rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-700">
+                          <span className="rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-700 dark:bg-[#2c2f37] dark:text-[#d5d9e2]">
                             {runningAgents.length}
                           </span>
                         )}
                       </span>
                       {agentFeedback && (
-                        <span className="text-[10px] font-semibold text-emerald-600">
+                        <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                           {agentFeedback}
                         </span>
                       )}
@@ -2191,7 +2191,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                           return (
                             <div
                               key={terminalId ?? `${label}-${idx}`}
-                              className="flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-2 ring-1 ring-slate-200/80"
+                              className="flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-2 ring-1 ring-slate-200/80 dark:bg-[#2c2f37] dark:ring-0"
                             >
                               <div className="flex min-w-0 items-center gap-1.5">
                                 <span
@@ -2200,7 +2200,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                                       ? "bg-emerald-500"
                                       : agent.state === "waiting" || agent.state === "blocked"
                                         ? "bg-amber-400"
-                                        : "bg-slate-300"
+                                        : "bg-slate-300 dark:bg-[#6e7380]"
                                   }`}
                                 />
                                 <div className="min-w-0">
@@ -2218,7 +2218,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                                     type="button"
                                     onClick={() => void focusOrcaTerminal(terminalId)}
                                     title={`Focus ${label} terminal`}
-                                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer dark:text-[#9ea3ae] dark:hover:bg-[#383c47] dark:hover:text-[#eceef2]"
                                   >
                                     <Terminal className="h-3.5 w-3.5" />
                                   </button>
@@ -2227,7 +2227,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                                     disabled={agentBusy}
                                     onClick={() => void handleSendBriefToAgent(terminalId, label)}
                                     title={`Send board brief to ${label}`}
-                                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-indigo-50 px-2 py-1 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-indigo-50 px-2 py-1 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer dark:bg-[#363a45] dark:text-[#eceef2] dark:hover:bg-[#424754]"
                                   >
                                     <Send className="h-2.5 w-2.5" />
                                     <span>Brief</span>
@@ -2245,7 +2245,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                         value={launchAgentKind}
                         onChange={(e) => setLaunchAgentKind(e.target.value)}
                         aria-label="Choose Orca agent to launch"
-                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none dark:border-transparent dark:bg-[#16171b] dark:text-[#e4e6eb]"
                       >
                         {ORCA_AGENT_CHOICES.map((choice) => (
                           <option key={choice.id} value={choice.id}>
@@ -2257,7 +2257,7 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                         type="button"
                         disabled={agentBusy}
                         onClick={() => void handleLaunchOrcaAgent()}
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#333640] dark:text-[#f5f6f8] dark:hover:bg-[#3e424e]"
                       >
                         <Rocket className="h-3 w-3 text-emerald-400" />
                         <span>Launch</span>
@@ -2283,11 +2283,11 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
         {/* TAB 2: COMMENTS (Full Panel Height) */}
         {activePanelTab === "comments" && (
           <div className="flex flex-1 flex-col overflow-hidden">
-            <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5">
+            <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5 dark:border-white/[0.06]">
               <span className="text-xs font-semibold text-slate-700">
                 Comment Threads
               </span>
-              <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 text-[11px] font-medium">
+              <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 text-[11px] font-medium dark:bg-[#141519]">
                 {(["open", "resolved", "all"] as const).map((tab) => (
                   <button
                     key={tab}
@@ -2295,8 +2295,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                     onClick={() => setFilter(tab)}
                     className={`rounded-md px-2 py-0.5 capitalize transition-colors cursor-pointer ${
                       filter === tab
-                        ? "bg-white text-slate-900 shadow-2xs"
-                        : "text-slate-500 hover:text-slate-700"
+                        ? "bg-white text-slate-900 shadow-2xs dark:bg-[#30333d] dark:text-[#f5f6f8] dark:shadow-none"
+                        : "text-slate-500 hover:text-slate-700 dark:text-[#8e93a0] dark:hover:text-[#eceef2]"
                     }`}
                   >
                     {tab}
@@ -2353,8 +2353,8 @@ export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyPro
                       key={thread.id}
                       className={`rounded-xl border transition-all ${
                         isActive
-                          ? "border-indigo-400 bg-indigo-50/50 ring-2 ring-indigo-100"
-                          : "border-slate-200/80 bg-white hover:border-slate-300 hover:bg-slate-50/60"
+                          ? "border-indigo-400 bg-indigo-50/50 ring-2 ring-indigo-100 dark:border-transparent dark:bg-[#2f323c] dark:ring-0"
+                          : "border-slate-200/80 bg-white hover:border-slate-300 hover:bg-slate-50/60 dark:border-transparent dark:bg-[#23252b] dark:hover:bg-[#2a2d35]"
                       }`}
                     >
                       <button
@@ -2493,7 +2493,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
       {!inspectorOpen && (
         <div
           data-testid="collapsed-panel-rail"
-          className="fixed right-0 top-1/2 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-l-2xl border border-r-0 border-slate-200/90 bg-white/95 p-1.5 shadow-lg shadow-slate-900/8 backdrop-blur-md"
+          className="fixed right-0 top-1/2 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-l-2xl border border-r-0 border-slate-200/90 bg-white/95 p-1.5 shadow-lg shadow-slate-900/8 backdrop-blur-md dark:border-transparent dark:bg-[#1e2025]/96 dark:shadow-[0_10px_28px_rgba(0,0,0,0.5)]"
         >
           {panelTabs.map((tab) => {
             const Icon = tab.icon;
@@ -2536,7 +2536,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
         aria-hidden={!inspectorOpen}
         data-testid="right-side-panel"
         data-active-tab={activePanelTab}
-        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[min(376px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out ${
+        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[min(376px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out dark:border-transparent dark:bg-[#1c1d21]/98 dark:shadow-[0_16px_42px_rgba(0,0,0,0.55)] ${
           inspectorOpen
             ? "translate-x-0 opacity-100 pointer-events-auto"
             : "translate-x-[calc(100%+24px)] opacity-0 pointer-events-none"

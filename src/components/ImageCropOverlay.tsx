@@ -493,7 +493,7 @@ export function ImageCropOverlay({
           data-crop-cancel
           onClick={onCancel}
           title="Cancel cropping (Esc)"
-          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-transparent dark:bg-[#2a2d35] dark:text-[#d5d9e2] dark:hover:bg-[#353944]"
         >
           <X className="h-3 w-3" />
           <span>Cancel</span>
@@ -504,7 +504,7 @@ export function ImageCropOverlay({
           data-crop-apply
           onClick={() => onApply(normalizeImageCrop(draft))}
           title="Apply crop (Enter)"
-          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:shadow-none dark:hover:bg-[#434856]"
         >
           <Check className="h-3 w-3" />
           <span>Apply</span>

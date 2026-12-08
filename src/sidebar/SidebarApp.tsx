@@ -124,7 +124,7 @@ export function SidebarApp() {
       className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--dc-surface)] text-[var(--dc-text)]"
     >
       {/* Compact Native Sidebar Header: Board Switcher + MCP Dot + Live/Editor Handoff */}
-      <header className="shrink-0 border-b border-slate-100 bg-slate-50/70 px-2.5 py-2">
+      <header className="shrink-0 border-b border-slate-100 bg-slate-50/70 px-2.5 py-2 dark:border-white/[0.06] dark:bg-[var(--dc-surface)]">
         <div className="flex min-w-0 items-center gap-1.5">
           <select
             value={currentBoardId}
@@ -137,7 +137,7 @@ export function SidebarApp() {
                 void switchBoard(val);
               }
             }}
-            className="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:outline-none cursor-pointer"
+            className="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-400 focus:outline-none cursor-pointer dark:border-transparent dark:bg-[#26282f] dark:text-[#eceef2] dark:hover:bg-[#2e313a]"
           >
             {!hasCurrentInList && document && (
               <option value={document.id}>{document.name}</option>
@@ -166,8 +166,8 @@ export function SidebarApp() {
             }
             className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-1.5 py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
               portConflict
-                ? "border-amber-300 bg-amber-50 text-amber-800 hover:border-amber-400"
-                : "border-slate-200/80 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                ? "border-amber-300 bg-amber-50 text-amber-800 hover:border-amber-400 dark:border-transparent dark:bg-[#332a1d] dark:text-[#f0cf93]"
+                : "border-slate-200/80 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700 dark:border-transparent dark:bg-[#26282f] dark:text-[#cfd3dc] dark:hover:bg-[#30333c] dark:hover:text-[#eceef2]"
             }`}
           >
             {copiedMcp ? (
@@ -205,8 +205,8 @@ export function SidebarApp() {
                 title={`Remove board "${currentBoardName}"`}
                 className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
                   confirmDeleteBoard
-                    ? "bg-rose-50 text-rose-600"
-                    : "text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    ? "bg-rose-50 text-rose-600 dark:bg-[#38232a] dark:text-rose-300"
+                    : "text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:text-[#868b97] dark:hover:bg-[#332329] dark:hover:text-rose-300"
                 }`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -216,7 +216,7 @@ export function SidebarApp() {
               type="button"
               onClick={() => void handleOpenLiveBrowser()}
               title="Open in Live Browser (interactive localhost previews)"
-              className="rounded-lg p-1.5 text-slate-500 hover:bg-indigo-50 hover:text-indigo-600 transition-colors cursor-pointer"
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-indigo-50 hover:text-indigo-600 transition-colors cursor-pointer dark:text-[#8e93a0] dark:hover:bg-[#2b2e37] dark:hover:text-[#eceef2]"
             >
               <Globe className="h-3.5 w-3.5" />
             </button>
@@ -224,7 +224,7 @@ export function SidebarApp() {
               type="button"
               onClick={() => void openInOrcaEditor()}
               title="Open board .canvas.json in Orca Editor"
-              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 transition-colors cursor-pointer"
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 transition-colors cursor-pointer dark:text-[#8e93a0] dark:hover:bg-[#2b2e37] dark:hover:text-[#eceef2]"
             >
               <FileCode2 className="h-3.5 w-3.5" />
             </button>
@@ -232,7 +232,7 @@ export function SidebarApp() {
               type="button"
               onClick={() => void handleRefresh()}
               title="Refresh boards & Orca agents"
-              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 transition-colors cursor-pointer"
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 transition-colors cursor-pointer dark:text-[#8e93a0] dark:hover:bg-[#2b2e37] dark:hover:text-[#eceef2]"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
             </button>
@@ -256,12 +256,12 @@ export function SidebarApp() {
                 }
               }}
               placeholder="New board name…"
-              className="min-w-0 flex-1 rounded-lg border border-indigo-300 bg-white px-2 py-1 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+              className="min-w-0 flex-1 rounded-lg border border-indigo-300 bg-white px-2 py-1 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-transparent dark:bg-[#25272e] dark:text-[#eceef2]"
             />
             <button
               type="submit"
               disabled={!newBoardName.trim()}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-indigo-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-45 cursor-pointer"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-indigo-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-45 cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:hover:bg-[#434856]"
             >
               <Plus className="h-3 w-3" />
               <span>Create</span>

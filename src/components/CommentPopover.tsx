@@ -106,7 +106,7 @@ export function CommentPopover({
       style={{ left, top }}
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
-      className="absolute z-40 flex max-h-[min(420px,calc(100%-96px))] w-[min(320px,calc(100%-24px))] flex-col overflow-y-auto rounded-2xl border border-slate-200/90 bg-white/95 shadow-2xl shadow-slate-900/12 backdrop-blur-md"
+      className="absolute z-40 flex max-h-[min(420px,calc(100%-96px))] w-[min(320px,calc(100%-24px))] flex-col overflow-y-auto rounded-2xl border border-slate-200/90 bg-white/95 shadow-2xl shadow-slate-900/12 backdrop-blur-md dark:border-transparent dark:bg-[#1e2025]/98 dark:shadow-[0_16px_42px_rgba(0,0,0,0.6)]"
     >
       {/* Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2.5">
@@ -201,7 +201,7 @@ export function CommentPopover({
       )}
 
       {/* Composer */}
-      <form onSubmit={handleSubmit} className="shrink-0 border-t border-slate-100 bg-slate-50/70 p-2.5">
+      <form onSubmit={handleSubmit} className="shrink-0 border-t border-slate-100 bg-slate-50/70 p-2.5 dark:border-white/[0.06] dark:bg-[#18191d]">
         <textarea
           ref={inputRef}
           rows={thread ? 2 : 3}
@@ -221,7 +221,7 @@ export function CommentPopover({
               ? "Reply to thread… (Enter to send)"
               : "Describe what you want here… e.g. 'Use this card shadow & pill radius'"
           }
-          className="w-full resize-none rounded-xl border border-slate-200 bg-white px-3 py-2 text-[13px] text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-100"
+          className="w-full resize-none rounded-xl border border-slate-200 bg-white px-3 py-2 text-[13px] text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-100 dark:border-transparent dark:bg-[#24262d] dark:text-[#eceef2] dark:placeholder:text-[#707582] dark:focus:ring-0"
         />
         <div className="mt-2 flex items-center justify-between">
           <span className="text-[11px] text-slate-400">
@@ -230,7 +230,7 @@ export function CommentPopover({
           <button
             type="submit"
             disabled={!text.trim() || submitting}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer dark:bg-[#363a45] dark:text-[#f5f6f8] dark:hover:bg-[#424754] dark:shadow-none"
           >
             <Send className="h-3 w-3" />
             {thread ? "Reply" : "Pin note"}
