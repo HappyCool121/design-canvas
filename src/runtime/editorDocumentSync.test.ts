@@ -4,6 +4,7 @@ import {
   decodeCanvasFileText,
   encodeCanvasFileText,
   mergeCanvasDocuments,
+  mergeDocuments3Way,
   parseCanvasFileText,
   startOrcaEditorDocumentSync,
 } from "./editorDocumentSync";
@@ -221,5 +222,135 @@ describe("editorDocumentSync", () => {
     });
     // currentVersion never regresses downward below base (5)
     expect(merged.currentVersion).toBe(5);
+  });
+
+  it("H4: returns decodeError when any collection field is present and not an array or root is not an object", () => {
+    const cases: Array<{ label: string; text: string; expectedSubstring: string }> = [
+      {
+        label: "nodes string",
+        text: JSON.stringify({ id: "board_1", nodes: "bad" }),
+        expectedSubstring: '"nodes" must be an array',
+      },
+      {
+        label: "groups number",
+        text: JSON.stringify({ id: "board_1", groups: 123 }),
+        expectedSubstring: '"groups" must be an array',
+      },
+      {
+        label: "threads object",
+        text: JSON.stringify({ id: "board_1", threads: {} }),
+        expectedSubstring: '"threads" must be an array',
+      },
+      {
+        label: "focusSessions null",
+        text: JSON.stringify({ id: "board_1", focusSessions: null }),
+        expectedSubstring: '"focusSessions" must be an array',
+      },
+      {
+        label: "root null",
+        text: "null",
+        expectedSubstring: "expected a JSON object",
+      },
+      {
+        label: "root primitive",
+        text: '"just a string"',
+        expectedSubstring: "expected a JSON object",
+      },
+      {
+        label: "root number",
+        text: "42",
+        expectedSubstring: "expected a JSON object",
+      },
+    ];
+
+    for (const c of cases) {
+      const parsed = parseCanvasFileText(c.text);
+      expect(parsed.isFromNewTemplate, c.label).toBe(false);
+      expect(parsed.decodeError, c.label).toContain(c.expectedSubstring);
+    }
+
+    // Valid partial object omitting optional collections still parses cleanly
+    const validPartial = parseCanvasFileText(JSON.stringify({ id: "board_valid", nodes: [] }));
+    expect(validPartial.decodeError).toBeNull();
+    expect(validPartial.isFromNewTemplate).toBe(false);
+    expect(validPartial.document.id).toBe("board_valid");
+    expect(validPartial.document.nodes).toEqual([]);
+    expect(validPartial.document.groups).toEqual([]);
+    expect(validPartial.document.threads).toEqual([]);
+  });
+
+  it("H4: protects corrupted collection bytes as readOnly in EditorSyncHandle", async () => {
+    const rawCorrupted = JSON.stringify({ id: "board_bad", nodes: "corrupted" });
+    const changeSpy = vi.fn();
+    let capturedEncode: ((value: unknown) => { kind: string; text?: string }) | undefined;
+
+    (globalThis as { window?: unknown }).window = {
+      orca: {
+        document: {
+          session: async (opts: {
+            decode: (c: { kind: "text"; text: string }) => unknown;
+            encode: (v: unknown) => { kind: "text"; text: string };
+          }) => {
+            capturedEncode = opts.encode;
+            const decoded = opts.decode({ kind: "text", text: rawCorrupted });
+            return {
+              value: decoded,
+              readOnly: false,
+              change: changeSpy,
+              flush: async () => {},
+              onReplace: () => ({ dispose: () => {} }),
+              dispose: () => {},
+            };
+          },
+        },
+      },
+    };
+
+    const handle = await startOrcaEditorDocumentSync();
+    expect(handle).not.toBeNull();
+    expect(handle!.readOnly).toBe(true);
+    expect(handle!.decodeError).toContain('"nodes" must be an array');
+
+    handle!.pushDocument(createClientEmptyDocument("board_bad"));
+    expect(changeSpy).not.toHaveBeenCalled();
+    expect(capturedEncode?.(createClientEmptyDocument("board_bad"))).toEqual({
+      kind: "text",
+      text: rawCorrupted,
+    });
+  });
+
+  it("H6: 3-way merge preserves disjoint edits on external replace and never regresses currentVersion", () => {
+    const base = createClientEmptyDocument("board_h6");
+    base.currentVersion = 2;
+    base.nodes = [makeNote("n1", "Base Title", "2026-01-01T00:00:00.000Z")];
+
+    // Live document advanced to v4 with an agent edit to n1.title and a new note n2
+    const mine = structuredClone(base);
+    mine.currentVersion = 4;
+    (mine.nodes[0] as NoteNode).title = "Live Agent Title";
+    (mine.nodes[0] as NoteNode).updatedAt = "2026-01-01T00:03:00.000Z";
+    mine.nodes.push(makeNote("n2", "Live Agent Card", "2026-01-01T00:03:00.000Z"));
+    mine.updatedAt = "2026-01-01T00:03:00.000Z";
+
+    // Stale external replace replays v2 with only an outside edit to n1.content
+    const outside = structuredClone(base);
+    outside.currentVersion = 2;
+    (outside.nodes[0] as NoteNode).content = "External File Body";
+    (outside.nodes[0] as NoteNode).updatedAt = "2026-01-01T00:02:00.000Z";
+
+    const merged = mergeDocuments3Way(base, outside, mine);
+    const mergedN1 = merged.nodes.find((n) => n.id === "n1") as NoteNode;
+
+    expect(merged.currentVersion).toBe(4);
+    expect(mergedN1.title).toBe("Live Agent Title");
+    expect(mergedN1.content).toBe("External File Body");
+    expect(merged.nodes.map((n) => n.id).sort()).toEqual(["n1", "n2"]);
+
+    // Pure stale replay identical to base must not clobber live document or regress version
+    const staleReplayMerged = mergeDocuments3Way(base, structuredClone(base), mine);
+    const staleN1 = staleReplayMerged.nodes.find((n) => n.id === "n1") as NoteNode;
+    expect(staleReplayMerged.currentVersion).toBe(4);
+    expect(staleN1.title).toBe("Live Agent Title");
+    expect(staleReplayMerged.nodes.map((n) => n.id).sort()).toEqual(["n1", "n2"]);
   });
 });

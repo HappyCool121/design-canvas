@@ -22,12 +22,31 @@ interface AssetChunkPayload {
   base64: string;
   transferId?: string;
   docVersion?: number;
+  fileKey?: string;
+  expired?: boolean;
 }
+
+export interface ResolvedAssetLease {
+  url: string;
+  ownedByConsumer: boolean;
+  release: () => void;
+}
+
+type InflightOutcome =
+  | { kind: "cached"; cacheKey: string; blobUrl: string }
+  | { kind: "oversized"; bytes: Uint8Array; mimeType: string };
+
+interface InflightAssetEntry {
+  promise: Promise<InflightOutcome>;
+  waiterCount: number;
+}
+
+class RetryableAssetTransferError extends Error {}
 
 const MAX_CACHE_ENTRIES = 80;
 const MAX_CACHE_BYTES = 120 * 1024 * 1024; // 120 MiB
 const blobCache = new Map<string, CachedBlobEntry>();
-const inflightMap = new Map<string, Promise<string>>();
+const inflightMap = new Map<string, InflightAssetEntry>();
 let totalCacheBytes = 0;
 
 function base64ToUint8Array(base64: string): Uint8Array {
@@ -63,7 +82,7 @@ function buildExternalUrlFallbackHtml(url: string): string {
 `;
 }
 
-function evictIfNeeded(): void {
+function evictUnusedCacheEntries(): void {
   if (blobCache.size <= MAX_CACHE_ENTRIES && totalCacheBytes <= MAX_CACHE_BYTES) return;
   const unreferenced = Array.from(blobCache.entries())
     .filter(([, entry]) => entry.refCount <= 0)
@@ -94,7 +113,43 @@ function releaseCacheEntry(cacheKey: string): void {
   if (!entry) return;
   entry.refCount = Math.max(0, entry.refCount - 1);
   entry.lastAccess = Date.now();
-  evictIfNeeded();
+  evictUnusedCacheEntries();
+}
+
+function createCachedLease(cacheKey: string, blobUrl: string): ResolvedAssetLease {
+  let released = false;
+  return {
+    url: blobUrl,
+    ownedByConsumer: false,
+    release: () => {
+      if (released) return;
+      released = true;
+      releaseCacheEntry(cacheKey);
+    },
+  };
+}
+
+function createConsumerOwnedLease(bytes: Uint8Array, mimeType: string): ResolvedAssetLease {
+  const blobPart =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes.buffer as ArrayBuffer)
+      : bytes.slice().buffer;
+  const blob = new Blob([blobPart], { type: mimeType });
+  const blobUrl = URL.createObjectURL(blob);
+  let released = false;
+  return {
+    url: blobUrl,
+    ownedByConsumer: true,
+    release: () => {
+      if (released) return;
+      released = true;
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // Ignore
+      }
+    },
+  };
 }
 
 export function withBoardQuery(url: string, explicitBoardId?: string | null): string {
@@ -134,73 +189,118 @@ async function fetchChunkedAssetBytes(
     return payload;
   };
 
-  const first = (await orca.plugin.request(
-    "canvas.asset.read",
-    buildReq(0, params.refresh),
-    { timeoutMs: 30_000 },
-  )) as AssetChunkPayload;
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    try {
+      const first = (await orca.plugin.request(
+        "canvas.asset.read",
+        buildReq(0, params.refresh),
+        { timeoutMs: 30_000 },
+      )) as AssetChunkPayload;
 
-  if (
-    !first ||
-    first.chunkIndex !== 0 ||
-    !Number.isInteger(first.totalChunks) ||
-    first.totalChunks < 1 ||
-    typeof first.base64 !== "string" ||
-    typeof first.mimeType !== "string" ||
-    !first.mimeType
-  ) {
-    throw new Error("Invalid initial asset chunk payload");
+      if (first?.expired === true) {
+        throw new RetryableAssetTransferError("Asset transfer handle expired on initial chunk");
+      }
+
+      if (
+        !first ||
+        first.chunkIndex !== 0 ||
+        !Number.isInteger(first.totalChunks) ||
+        first.totalChunks < 1 ||
+        typeof first.base64 !== "string" ||
+        typeof first.mimeType !== "string" ||
+        !first.mimeType
+      ) {
+        throw new Error("Invalid initial asset chunk payload");
+      }
+
+      const totalChunks = first.totalChunks;
+      const totalBytes = first.totalBytes;
+      const mimeType = first.mimeType;
+      const transferId = first.transferId;
+      const fileKey = first.fileKey;
+      const docVersion = first.docVersion;
+      const chunks: Uint8Array[] = [base64ToUint8Array(first.base64)];
+      let totalLen = chunks[0].length;
+
+      for (let i = 1; i < totalChunks; i++) {
+        const next = (await orca.plugin.request(
+          "canvas.asset.read",
+          buildReq(i, false, transferId),
+          { timeoutMs: 30_000 },
+        )) as AssetChunkPayload;
+
+        if (next?.expired === true) {
+          throw new RetryableAssetTransferError(`Asset transfer expired at chunk ${i}`);
+        }
+        if (!next || typeof next.base64 !== "string") {
+          throw new Error(`Invalid asset chunk payload at index ${i}`);
+        }
+        if (next.chunkIndex !== i) {
+          throw new Error(`Asset chunk index mismatch: expected ${i}, got ${next.chunkIndex}`);
+        }
+        if (next.totalChunks !== totalChunks) {
+          throw new RetryableAssetTransferError(
+            `Asset chunk count mismatch: expected ${totalChunks}, got ${next.totalChunks}`,
+          );
+        }
+        if (
+          typeof totalBytes === "number" &&
+          typeof next.totalBytes === "number" &&
+          next.totalBytes !== totalBytes
+        ) {
+          throw new RetryableAssetTransferError(
+            `Asset totalBytes changed mid-transfer: expected ${totalBytes}, got ${next.totalBytes}`,
+          );
+        }
+        if (next.mimeType !== mimeType) {
+          throw new RetryableAssetTransferError(
+            `Asset MIME type changed mid-transfer: ${mimeType} -> ${next.mimeType}`,
+          );
+        }
+        if (transferId && next.transferId && next.transferId !== transferId) {
+          throw new RetryableAssetTransferError("Asset transfer ID mismatch across chunks");
+        }
+        if ((fileKey !== undefined || next.fileKey !== undefined) && next.fileKey !== fileKey) {
+          throw new RetryableAssetTransferError(
+            `Asset fileKey changed mid-transfer: ${fileKey ?? "none"} -> ${next.fileKey ?? "none"}`,
+          );
+        }
+        if (
+          (docVersion !== undefined || next.docVersion !== undefined) &&
+          next.docVersion !== docVersion
+        ) {
+          throw new RetryableAssetTransferError(
+            `Asset docVersion changed mid-transfer: ${docVersion ?? "none"} -> ${next.docVersion ?? "none"}`,
+          );
+        }
+
+        const part = base64ToUint8Array(next.base64);
+        chunks.push(part);
+        totalLen += part.length;
+      }
+
+      if (typeof totalBytes === "number" && totalBytes >= 0 && totalLen !== totalBytes) {
+        throw new RetryableAssetTransferError(
+          `Asset byte length mismatch: expected ${totalBytes} bytes, received ${totalLen}`,
+        );
+      }
+
+      const combined = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return { bytes: combined, mimeType };
+    } catch (err) {
+      if (err instanceof RetryableAssetTransferError && attempt === 0) {
+        continue;
+      }
+      throw err;
+    }
   }
 
-  const totalChunks = first.totalChunks;
-  const mimeType = first.mimeType;
-  const transferId = first.transferId;
-  const chunks: Uint8Array[] = [base64ToUint8Array(first.base64)];
-  let totalLen = chunks[0].length;
-
-  for (let i = 1; i < totalChunks; i++) {
-    const next = (await orca.plugin.request(
-      "canvas.asset.read",
-      buildReq(i, false, transferId),
-      { timeoutMs: 30_000 },
-    )) as AssetChunkPayload;
-
-    if (!next || typeof next.base64 !== "string") {
-      throw new Error(`Invalid asset chunk payload at index ${i}`);
-    }
-    if (next.chunkIndex !== i) {
-      throw new Error(`Asset chunk index mismatch: expected ${i}, got ${next.chunkIndex}`);
-    }
-    if (next.totalChunks !== totalChunks) {
-      throw new Error(
-        `Asset chunk count mismatch: expected ${totalChunks}, got ${next.totalChunks}`,
-      );
-    }
-    if (next.mimeType !== mimeType) {
-      throw new Error(`Asset MIME type changed mid-transfer: ${mimeType} -> ${next.mimeType}`);
-    }
-    if (transferId && next.transferId && next.transferId !== transferId) {
-      throw new Error("Asset transfer ID mismatch across chunks");
-    }
-
-    const part = base64ToUint8Array(next.base64);
-    chunks.push(part);
-    totalLen += part.length;
-  }
-
-  if (typeof first.totalBytes === "number" && first.totalBytes >= 0 && totalLen !== first.totalBytes) {
-    throw new Error(
-      `Asset byte length mismatch: expected ${first.totalBytes} bytes, received ${totalLen}`,
-    );
-  }
-
-  const combined = new Uint8Array(totalLen);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return { bytes: combined, mimeType };
+  throw new Error("Asset transfer failed after retry");
 }
 
 function parseSnapshotDescriptor(url: string): {
@@ -236,64 +336,98 @@ function parseSnapshotDescriptor(url: string): {
   };
 }
 
-export async function resolveAssetUrlAsync(
+export async function resolveAssetLeaseAsync(
   url: string,
   explicitBoardId?: string | null,
-): Promise<string> {
-  if (!url || url.startsWith("blob:") || url.startsWith("data:")) return url;
+): Promise<ResolvedAssetLease> {
+  if (!url || url.startsWith("blob:") || url.startsWith("data:")) {
+    return { url, ownedByConsumer: false, release: () => {} };
+  }
   const boardId = explicitBoardId ?? getActiveBoardId();
   if (!isOrcaIsolatedFrame()) {
-    return withBoardQuery(url, boardId);
+    return { url: withBoardQuery(url, boardId), ownedByConsumer: false, release: () => {} };
   }
 
   const resolvedBoardKey = boardId ?? "default";
   const cacheKey = `${resolvedBoardKey}::${url}`;
-  const existing = blobCache.get(cacheKey);
+  const existing = acquireCacheEntry(cacheKey);
   if (existing) {
-    existing.lastAccess = Date.now();
-    return existing.blobUrl;
+    return createCachedLease(cacheKey, existing.blobUrl);
   }
 
-  const inflight = inflightMap.get(cacheKey);
-  if (inflight) return inflight;
+  let inflight = inflightMap.get(cacheKey);
+  if (inflight) {
+    inflight.waiterCount += 1;
+  } else {
+    const entryRef: InflightAssetEntry = {
+      waiterCount: 1,
+      promise: Promise.resolve({ kind: "cached", cacheKey, blobUrl: "" }),
+    };
+    entryRef.promise = (async (): Promise<InflightOutcome> => {
+      try {
+        const desc = parseSnapshotDescriptor(url);
+        const { bytes, mimeType } = await fetchChunkedAssetBytes(desc, boardId);
+        // Remove from inflight map before reading waiterCount so no new waiters can join
+        inflightMap.delete(cacheKey);
 
-  const promise = (async () => {
-    try {
-      const desc = parseSnapshotDescriptor(url);
-      const { bytes, mimeType } = await fetchChunkedAssetBytes(desc, boardId);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy.buffer], { type: mimeType });
-      const blobUrl = URL.createObjectURL(blob);
-      const prev = blobCache.get(cacheKey);
-      if (prev) {
-        totalCacheBytes = Math.max(0, totalCacheBytes - prev.byteSize);
-        if (prev.refCount <= 0) {
-          try {
-            URL.revokeObjectURL(prev.blobUrl);
-          } catch {
-            // Ignore
+        const byteSize = bytes.byteLength;
+        if (byteSize > MAX_CACHE_BYTES) {
+          // Oversized blob: never place in shared cache where eviction would revoke it.
+          // Each consumer receives its own uncached object URL and revokes it on unmount.
+          return { kind: "oversized", bytes, mimeType };
+        }
+
+        const blobPart =
+          bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? (bytes.buffer as ArrayBuffer)
+            : bytes.slice().buffer;
+        const blob = new Blob([blobPart], { type: mimeType });
+        const blobUrl = URL.createObjectURL(blob);
+        const prev = blobCache.get(cacheKey);
+        if (prev) {
+          totalCacheBytes = Math.max(0, totalCacheBytes - prev.byteSize);
+          if (prev.refCount <= 0) {
+            try {
+              URL.revokeObjectURL(prev.blobUrl);
+            } catch {
+              // Ignore
+            }
           }
         }
+        // Acquire refCount for all awaiting consumers BEFORE evicting unused entries
+        const acquiredRefs = Math.max(1, entryRef.waiterCount);
+        blobCache.set(cacheKey, {
+          blobUrl,
+          mimeType,
+          byteSize,
+          refCount: (prev ? prev.refCount : 0) + acquiredRefs,
+          lastAccess: Date.now(),
+        });
+        totalCacheBytes += byteSize;
+        evictUnusedCacheEntries();
+        return { kind: "cached", cacheKey, blobUrl };
+      } catch (err) {
+        inflightMap.delete(cacheKey);
+        throw err;
       }
-      const byteSize = copy.byteLength;
-      blobCache.set(cacheKey, {
-        blobUrl,
-        mimeType,
-        byteSize,
-        refCount: prev ? prev.refCount : 0,
-        lastAccess: Date.now(),
-      });
-      totalCacheBytes += byteSize;
-      evictIfNeeded();
-      return blobUrl;
-    } finally {
-      inflightMap.delete(cacheKey);
-    }
-  })();
+    })();
+    inflight = entryRef;
+    inflightMap.set(cacheKey, inflight);
+  }
 
-  inflightMap.set(cacheKey, promise);
-  return promise;
+  const outcome = await inflight.promise;
+  if (outcome.kind === "oversized") {
+    return createConsumerOwnedLease(outcome.bytes, outcome.mimeType);
+  }
+  return createCachedLease(outcome.cacheKey, outcome.blobUrl);
+}
+
+export async function resolveAssetUrlAsync(
+  url: string,
+  explicitBoardId?: string | null,
+): Promise<string> {
+  const lease = await resolveAssetLeaseAsync(url, explicitBoardId);
+  return lease.url;
 }
 
 export interface ResolvedAssetState {
@@ -311,66 +445,65 @@ export function useResolvedAssetState(url: string | null | undefined): ResolvedA
   const isolated = isOrcaIsolatedFrame();
   const activeBoardId = useSyncExternalStore(subscribeActiveBoardId, getActiveBoardId, () => null);
   const [nonce, setNonce] = useState(0);
+
+  const boardKey = activeBoardId ?? "default";
+  const currentKey = url ? `${boardKey}::${url}` : null;
+  const isDirectUrl = Boolean(url && (!isolated || url.startsWith("blob:") || url.startsWith("data:")));
+
   const [state, setState] = useState<{
+    key: string | null;
     url: string | undefined;
     status: "idle" | "loading" | "ready" | "error";
     error: string | null;
   }>(() => {
-    if (!url) return { url: undefined, status: "idle", error: null };
-    if (!isolated || url.startsWith("blob:") || url.startsWith("data:")) {
-      return { url: withBoardQuery(url, activeBoardId), status: "ready", error: null };
+    if (!url || !currentKey) return { key: null, url: undefined, status: "idle", error: null };
+    if (isDirectUrl) {
+      return { key: currentKey, url: withBoardQuery(url, activeBoardId), status: "ready", error: null };
     }
-    const boardKey = activeBoardId ?? "default";
-    const cached = blobCache.get(`${boardKey}::${url}`)?.blobUrl;
+    const cached = blobCache.get(currentKey)?.blobUrl;
     return cached
-      ? { url: cached, status: "ready", error: null }
-      : { url: undefined, status: "loading", error: null };
+      ? { key: currentKey, url: cached, status: "ready", error: null }
+      : { key: currentKey, url: undefined, status: "loading", error: null };
   });
 
   useEffect(() => {
-    if (!url) {
-      setState({ url: undefined, status: "idle", error: null });
+    if (!url || !currentKey) {
+      setState({ key: null, url: undefined, status: "idle", error: null });
       return;
     }
-    if (!isolated || url.startsWith("blob:") || url.startsWith("data:")) {
-      setState({ url: withBoardQuery(url, activeBoardId), status: "ready", error: null });
+    if (isDirectUrl) {
+      setState({ key: currentKey, url: withBoardQuery(url, activeBoardId), status: "ready", error: null });
       return;
     }
 
-    const boardKey = activeBoardId ?? "default";
-    const cacheKey = `${boardKey}::${url}`;
     let cancelled = false;
-    let heldKey: string | null = null;
+    let heldLease: ResolvedAssetLease | null = null;
 
-    const cached = acquireCacheEntry(cacheKey);
+    const cached = acquireCacheEntry(currentKey);
     if (cached) {
-      heldKey = cacheKey;
-      setState({ url: cached.blobUrl, status: "ready", error: null });
+      heldLease = createCachedLease(currentKey, cached.blobUrl);
+      setState({ key: currentKey, url: cached.blobUrl, status: "ready", error: null });
       return () => {
         cancelled = true;
-        if (heldKey) {
-          releaseCacheEntry(heldKey);
-          heldKey = null;
-        }
+        heldLease?.release();
+        heldLease = null;
       };
     }
 
-    setState({ url: undefined, status: "loading", error: null });
-    resolveAssetUrlAsync(url, activeBoardId)
-      .then((blobUrl) => {
+    setState({ key: currentKey, url: undefined, status: "loading", error: null });
+    resolveAssetLeaseAsync(url, activeBoardId)
+      .then((lease) => {
         if (cancelled) {
-          evictIfNeeded();
+          lease.release();
           return;
         }
-        const entry = acquireCacheEntry(cacheKey);
-        if (entry) {
-          heldKey = cacheKey;
-        }
-        setState({ url: entry?.blobUrl ?? blobUrl, status: "ready", error: null });
+        heldLease = lease;
+        setState({ key: currentKey, url: lease.url, status: "ready", error: null });
       })
       .catch((err) => {
         if (!cancelled) {
           setState({
+            key: currentKey,
             url: undefined,
             status: "error",
             error: err instanceof Error ? err.message : "Failed to load asset",
@@ -380,17 +513,27 @@ export function useResolvedAssetState(url: string | null | undefined): ResolvedA
 
     return () => {
       cancelled = true;
-      if (heldKey) {
-        releaseCacheEntry(heldKey);
-        heldKey = null;
-      }
+      heldLease?.release();
+      heldLease = null;
     };
-  }, [url, isolated, activeBoardId, nonce]);
+  }, [url, currentKey, isDirectUrl, activeBoardId, nonce]);
 
   const retry = useCallback(() => setNonce((n) => n + 1), []);
 
+  if (!url || !currentKey) {
+    return { url: undefined, status: "idle", error: null, retry };
+  }
+  if (isDirectUrl) {
+    return { url: withBoardQuery(url, activeBoardId), status: "ready", error: null, retry };
+  }
+  if (state.key !== currentKey) {
+    return { url: undefined, status: "loading", error: null, retry };
+  }
+
   return {
-    ...state,
+    url: state.url,
+    status: state.status,
+    error: state.error,
     retry,
   };
 }

@@ -55,6 +55,12 @@ export interface DecodedCanvasFileResult {
   decodeError: string | null;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const COLLECTION_FIELDS = ["nodes", "groups", "threads", "focusSessions"] as const;
+
 export function parseCanvasFileText(text: string): DecodedCanvasFileResult {
   const trimmed = text.trim();
   if (!trimmed) {
@@ -75,12 +81,38 @@ export function parseCanvasFileText(text: string): DecodedCanvasFileResult {
       decodeError: `Cannot parse .canvas.json (opened read-only to protect file contents): ${detail}`,
     };
   }
-  if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+  if (!isPlainObject(parsedRaw)) {
     return {
       document: createClientEmptyDocument(),
       isFromNewTemplate: false,
       decodeError:
         "Cannot parse .canvas.json (opened read-only to protect file contents): expected a JSON object.",
+    };
+  }
+  for (const field of COLLECTION_FIELDS) {
+    if (
+      Object.prototype.hasOwnProperty.call(parsedRaw, field) &&
+      parsedRaw[field] !== undefined &&
+      !Array.isArray(parsedRaw[field])
+    ) {
+      return {
+        document: createClientEmptyDocument(),
+        isFromNewTemplate: false,
+        decodeError: `Cannot parse .canvas.json (opened read-only to protect file contents): "${field}" must be an array.`,
+      };
+    }
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(parsedRaw, "focus") &&
+    parsedRaw.focus !== undefined &&
+    parsedRaw.focus !== null &&
+    !isPlainObject(parsedRaw.focus)
+  ) {
+    return {
+      document: createClientEmptyDocument(),
+      isFromNewTemplate: false,
+      decodeError:
+        'Cannot parse .canvas.json (opened read-only to protect file contents): "focus" must be an object.',
     };
   }
   const parsed = parsedRaw as Partial<CanvasDocument>;
@@ -96,6 +128,9 @@ export function parseCanvasFileText(text: string): DecodedCanvasFileResult {
       nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
       groups: Array.isArray(parsed.groups) ? parsed.groups : [],
       threads: Array.isArray(parsed.threads) ? parsed.threads : [],
+      focus: isPlainObject(parsed.focus)
+        ? (parsed.focus as CanvasDocument["focus"])
+        : fallback.focus,
       focusSessions:
         Array.isArray(parsed.focusSessions) && parsed.focusSessions.length > 0
           ? parsed.focusSessions
@@ -122,10 +157,6 @@ export function decodeCanvasFileText(text: string): CanvasDocument {
 
 export function encodeCanvasFileText(doc: CanvasDocument): string {
   return JSON.stringify(doc, null, 2) + "\n";
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function stableEqual(a: unknown, b: unknown): boolean {
@@ -337,6 +368,8 @@ export function mergeCanvasDocuments(
       outside.updatedAt > mine.updatedAt ? outside.updatedAt : mine.updatedAt,
   };
 }
+
+export const mergeDocuments3Way = mergeCanvasDocuments;
 
 export interface EditorSyncHandle {
   readonly initialDocument: CanvasDocument;
