@@ -1,7 +1,10 @@
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CanvasStore } from "./store.js";
+import { BoardManager } from "./board-manager.js";
 import { createCanvasMcpServer } from "./mcp.js";
 import {
   focusColorSchema,
@@ -13,6 +16,7 @@ import {
   viewportPresetSchema,
 } from "../shared/schemas.js";
 import type {
+  BoardSummary,
   CanvasDocument,
   CanvasFocus,
   CanvasGroup,
@@ -25,36 +29,69 @@ import type {
 } from "../shared/types.js";
 import type { ActorContext } from "./sandbox.js";
 
-const SERVER_URL = (process.env.CANVAS_SERVER_URL || "http://localhost:4310").replace(/\/$/, "");
+export interface StdioCliOptions {
+  serverUrl: string;
+  actor: ActorContext;
+  boardId?: string;
+  offline: boolean;
+}
 
-function parseCliOptions(): { actor: ActorContext; boardId?: string } {
-  const args = process.argv.slice(2);
+export function resolveStdioConfig(
+  argv: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env,
+): StdioCliOptions {
   let focusFlag: string | undefined;
   let agentFlag: string | undefined;
   let boardFlag: string | undefined;
+  let offline = false;
 
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--focus" && args[i + 1]) {
-      focusFlag = args[++i];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--focus" && argv[i + 1]) {
+      focusFlag = argv[++i];
     } else if (arg.startsWith("--focus=")) {
       focusFlag = arg.slice("--focus=".length);
-    } else if (arg === "--agent" && args[i + 1]) {
-      agentFlag = args[++i];
+    } else if (arg === "--agent" && argv[i + 1]) {
+      agentFlag = argv[++i];
     } else if (arg.startsWith("--agent=")) {
       agentFlag = arg.slice("--agent=".length);
-    } else if (arg === "--board" && args[i + 1]) {
-      boardFlag = args[++i];
+    } else if (arg === "--board" && argv[i + 1]) {
+      boardFlag = argv[++i];
     } else if (arg.startsWith("--board=")) {
       boardFlag = arg.slice("--board=".length);
+    } else if (arg === "--offline") {
+      offline = true;
     }
   }
 
-  const boundFocusSession = (focusFlag || process.env.CANVAS_FOCUS)?.trim() || undefined;
-  const agentName = (agentFlag || process.env.CANVAS_AGENT)?.trim() || "Design Agent";
-  const boardId = (boardFlag || process.env.DESIGN_CANVAS_BOARD)?.trim() || undefined;
+  const rawDesignUrl = env.DESIGN_CANVAS_URL?.trim();
+  const rawFallbackUrl = env.CANVAS_SERVER_URL?.trim();
+  let serverUrl = "http://127.0.0.1:4310";
+  let urlBoard: string | undefined;
+  let urlFocus: string | undefined;
+  let urlAgent: string | undefined;
+
+  const chosenUrl = rawDesignUrl || rawFallbackUrl;
+  if (chosenUrl) {
+    try {
+      const parsed = new URL(chosenUrl);
+      urlBoard = parsed.searchParams.get("board")?.trim() || undefined;
+      urlFocus = parsed.searchParams.get("focus")?.trim() || undefined;
+      urlAgent = parsed.searchParams.get("agent")?.trim() || undefined;
+      // Strip `/mcp` or `/mcp/<session>` suffix when deriving base HTTP server URL
+      const strippedPath = parsed.pathname.replace(/\/mcp(?:\/.*)?$/i, "").replace(/\/$/, "");
+      serverUrl = `${parsed.origin}${strippedPath}`;
+    } catch {
+      serverUrl = chosenUrl.replace(/\/mcp(?:\?.*)?$/i, "").replace(/\/$/, "");
+    }
+  }
+
+  const boundFocusSession = (focusFlag || env.CANVAS_FOCUS || urlFocus)?.trim() || undefined;
+  const agentName = (agentFlag || env.CANVAS_AGENT || urlAgent)?.trim() || "Design Agent";
+  const boardId = (boardFlag || env.DESIGN_CANVAS_BOARD || urlBoard)?.trim() || undefined;
 
   return {
+    serverUrl,
     actor: {
       role: "agent",
       agentName,
@@ -62,61 +99,17 @@ function parseCliOptions(): { actor: ActorContext; boardId?: string } {
       isHardBound: Boolean(boundFocusSession),
     },
     boardId,
+    offline,
   };
 }
 
-async function isHttpServerUp(): Promise<boolean> {
+async function isHttpServerUp(serverUrl: string): Promise<boolean> {
   try {
-    const res = await fetch(`${SERVER_URL}/api/health`, { signal: AbortSignal.timeout(800) });
+    const res = await fetch(`${serverUrl}/api/health`, { signal: AbortSignal.timeout(800) });
     return res.ok;
   } catch {
     return false;
   }
-}
-
-let cliDefaultBoardId: string | undefined;
-
-function buildActorHeaders(
-  baseActor: ActorContext,
-  overrides?: { focusSession?: string; agentName?: string; boardId?: string },
-): Record<string, string> {
-  const headers: Record<string, string> = {
-    "X-Canvas-Actor": "agent",
-    "X-Canvas-Agent": overrides?.agentName?.trim() || baseActor.agentName || "Design Agent",
-  };
-  const board = overrides?.boardId?.trim() || cliDefaultBoardId;
-  if (board) {
-    headers["X-Canvas-Board"] = board;
-  }
-  if (baseActor.boundFocusSession) {
-    headers["X-Canvas-Focus"] = baseActor.boundFocusSession;
-  }
-  if (overrides?.focusSession?.trim()) {
-    headers["X-Canvas-Focus-Requested"] = overrides.focusSession.trim();
-  }
-  return headers;
-}
-
-async function apiJson<T>(
-  path: string,
-  baseActor: ActorContext,
-  overrides?: { focusSession?: string; agentName?: string; boardId?: string },
-  init?: RequestInit,
-): Promise<T> {
-  const res = await fetch(`${SERVER_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...buildActorHeaders(baseActor, overrides),
-      ...(init?.headers || {}),
-    },
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Canvas server HTTP ${res.status}: ${text}`);
-  }
-  if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
 }
 
 function proxyError(err: unknown) {
@@ -126,27 +119,115 @@ function proxyError(err: unknown) {
   };
 }
 
-function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string): McpServer {
-  cliDefaultBoardId = defaultBoardId;
+export function createProxiedMcpServer(
+  baseActor: ActorContext,
+  options?: { defaultBoardId?: string; serverUrl?: string },
+): McpServer {
+  const defaultBoardId = options?.defaultBoardId?.trim() || undefined;
+  const isBoardHardBound = Boolean(defaultBoardId);
+  const serverUrl = (options?.serverUrl || "http://127.0.0.1:4310").replace(/\/$/, "");
+
   const server = new McpServer({
     name: "design-canvas",
     version: "0.6.0",
   });
 
-  const callApi = <T,>(
-    path: string,
+  const boardIdField = z
+    .string()
+    .optional()
+    .describe("Optional target board ID or name (from list_boards); enforced when this stdio connection is bound to a board");
+
+  const expectedVersionField = z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe(
+      "Optional optimistic concurrency guard: rejects with VERSION_CONFLICT if the board version moved past this number",
+    );
+
+  function resolveEffectiveBoardId(requestedBoardId?: string): string | undefined {
+    const trimmed = requestedBoardId?.trim();
+    if (isBoardHardBound) {
+      if (trimmed && trimmed !== defaultBoardId) {
+        throw new Error(
+          `[SANDBOX_ESCAPE_DENIED] This MCP connection is bound to board "${defaultBoardId}" and cannot access board "${trimmed}".`,
+        );
+      }
+      return defaultBoardId;
+    }
+    return trimmed || undefined;
+  }
+
+  function buildActorHeaders(
+    overrides?: { focusSession?: string; agentName?: string; boardId?: string },
+  ): Record<string, string> {
+    const headers: Record<string, string> = {
+      "X-Canvas-Actor": "agent",
+      "X-Canvas-Agent": overrides?.agentName?.trim() || baseActor.agentName || "Design Agent",
+    };
+    const board = resolveEffectiveBoardId(overrides?.boardId);
+    if (board) {
+      headers["X-Canvas-Board"] = board;
+    }
+    if (baseActor.boundFocusSession) {
+      headers["X-Canvas-Focus"] = baseActor.boundFocusSession;
+    }
+    if (overrides?.focusSession?.trim()) {
+      headers["X-Canvas-Focus-Requested"] = overrides.focusSession.trim();
+    }
+    return headers;
+  }
+
+  async function callApi<T>(
+    apiPath: string,
     overrides?: { focusSession?: string; agentName?: string; boardId?: string },
     init?: RequestInit,
-  ) => apiJson<T>(path, baseActor, overrides, init);
+  ): Promise<T> {
+    const headers = buildActorHeaders(overrides);
+    const res = await fetch(`${serverUrl}${apiPath}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...headers,
+        ...(init?.headers || {}),
+      },
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Canvas server HTTP ${res.status}: ${text}`);
+    }
+    if (res.status === 204) return undefined as T;
+    return (await res.json()) as T;
+  }
 
   server.tool(
     "list_boards",
-    "List all Design Canvas boards available on the local server.",
+    "List Design Canvas boards available to this MCP connection.",
     {},
     async () => {
       try {
-        const data = await callApi("/api/boards");
-        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+        const data = await callApi<{ activeBoardId: string; boards: BoardSummary[] }>("/api/boards");
+        const boards = isBoardHardBound
+          ? data.boards.filter((b) => b.id === defaultBoardId)
+          : data.boards;
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  activeBoardId: isBoardHardBound ? defaultBoardId : data.activeBoardId,
+                  isBoardHardBound,
+                  ...(isBoardHardBound ? { boundBoardId: defaultBoardId } : {}),
+                  boards,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
       } catch (err) {
         return proxyError(err);
       }
@@ -157,16 +238,16 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     "get_canvas",
     "Read the design canvas: board name, named focus sessions, sandbox rules, groups, nodes, and comment threads.",
     {
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName }) => {
+    async ({ boardId, focusSession, agentName }) => {
       try {
         const qs = focusSession ? `?focus=${encodeURIComponent(focusSession)}` : "";
-        const data = await apiJson<{ markdown: string; document: CanvasDocument }>(
+        const data = await callApi<{ markdown: string; document: CanvasDocument }>(
           `/api/export/context${qs}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
         );
         return {
           content: [
@@ -189,15 +270,19 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       nodeId: z.string().min(1),
       includePins: z.boolean().optional().default(true),
       timestamp: z.number().min(0).optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, includePins, timestamp, focusSession, agentName }) => {
+    async ({ nodeId, includePins, timestamp, boardId, focusSession, agentName }) => {
       try {
-        const doc = await apiJson<CanvasDocument>("/api/canvas", baseActor, { focusSession, agentName });
+        const doc = await callApi<CanvasDocument>("/api/canvas", { boardId, focusSession, agentName });
         const node = doc.nodes.find((n) => n.id === nodeId);
         if (!node) {
-          return { isError: true, content: [{ type: "text", text: `Node not found or outside isolated session: ${nodeId}` }] };
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Node not found or outside isolated session: ${nodeId}` }],
+          };
         }
         const threads = doc.threads
           .filter((t) => t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId)
@@ -210,8 +295,8 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
             params.set("t", String(timestamp));
           }
           const imgRes = await fetch(
-            `${SERVER_URL}/api/nodes/${encodeURIComponent(nodeId)}/annotated?${params.toString()}`,
-            { headers: buildActorHeaders(baseActor, { focusSession, agentName }) },
+            `${serverUrl}/api/nodes/${encodeURIComponent(nodeId)}/annotated?${params.toString()}`,
+            { headers: buildActorHeaders({ boardId, focusSession, agentName }) },
           );
           if (imgRes.ok) {
             const buf = Buffer.from(await imgRes.arrayBuffer());
@@ -240,12 +325,13 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     {
       nodeId: z.string().optional(),
       status: z.enum(["open", "resolved", "all"]).optional().default("all"),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, status, focusSession, agentName }) => {
+    async ({ nodeId, status, boardId, focusSession, agentName }) => {
       try {
-        const doc = await apiJson<CanvasDocument>("/api/canvas", baseActor, { focusSession, agentName });
+        const doc = await callApi<CanvasDocument>("/api/canvas", { boardId, focusSession, agentName });
         let threads = doc.threads;
         if (nodeId) threads = threads.filter((t) => t.anchor.kind === "node-point" && t.anchor.nodeId === nodeId);
         if (status !== "all") threads = threads.filter((t) => t.status === status);
@@ -268,9 +354,10 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       y: z.number().optional(),
       body: z.string().min(1),
       authorName: z.string().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
     },
-    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName, focusSession }) => {
+    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName, boardId, focusSession }) => {
       try {
         const anchor = nodeId
           ? {
@@ -281,10 +368,9 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
               ...(timestamp !== undefined ? { timestamp } : {}),
             }
           : { kind: "canvas-point", x: x ?? 160, y: y ?? 160 };
-        const thread = await apiJson<CommentThread>(
+        const thread = await callApi<CommentThread>(
           "/api/threads",
-          baseActor,
-          { focusSession, agentName: authorName },
+          { boardId, focusSession, agentName: authorName },
           {
             method: "POST",
             body: JSON.stringify({
@@ -309,14 +395,14 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       threadId: z.string().min(1),
       body: z.string().min(1),
       authorName: z.string().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
     },
-    async ({ threadId, body, authorName, focusSession }) => {
+    async ({ threadId, body, authorName, boardId, focusSession }) => {
       try {
-        const thread = await apiJson<CommentThread>(
+        const thread = await callApi<CommentThread>(
           `/api/threads/${encodeURIComponent(threadId)}/messages`,
-          baseActor,
-          { focusSession, agentName: authorName },
+          { boardId, focusSession, agentName: authorName },
           {
             method: "POST",
             body: JSON.stringify({ body, author: "agent", authorName: authorName || baseActor.agentName }),
@@ -335,15 +421,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     {
       threadId: z.string().min(1),
       status: z.enum(["open", "resolved"]),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ threadId, status, focusSession, agentName }) => {
+    async ({ threadId, status, boardId, focusSession, agentName }) => {
       try {
-        const thread = await apiJson<CommentThread>(
+        const thread = await callApi<CommentThread>(
           `/api/threads/${encodeURIComponent(threadId)}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "PATCH",
             body: JSON.stringify({ status }),
@@ -369,15 +455,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       width: z.number().optional(),
       height: z.number().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
-        const node = await apiJson<CanvasNode>(
+        const node = await callApi<CanvasNode>(
           "/api/nodes",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "POST",
             body: JSON.stringify({
@@ -407,15 +493,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       width: z.number().optional(),
       height: z.number().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
-        const node = await apiJson<CanvasNode>(
+        const node = await callApi<CanvasNode>(
           "/api/nodes",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "POST",
             body: JSON.stringify({
@@ -447,15 +533,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       loop: z.boolean().optional(),
       muted: z.boolean().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
-        const node = await apiJson<CanvasNode>(
+        const node = await callApi<CanvasNode>(
           "/api/nodes",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "POST",
             body: JSON.stringify({
@@ -490,19 +576,19 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       width: z.number().optional(),
       height: z.number().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ url, html, css, focusSession, agentName, ...rest }) => {
+    async ({ url, html, css, boardId, focusSession, agentName, ...rest }) => {
       try {
         if (!url && !html) {
           return { isError: true, content: [{ type: "text", text: "Provide either 'url' or 'html'." }] };
         }
         const source = url ? { kind: "url", url } : { kind: "html", html, ...(css ? { css } : {}) };
-        const node = await apiJson<CanvasNode>(
+        const node = await callApi<CanvasNode>(
           "/api/nodes",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "POST",
             body: JSON.stringify({
@@ -523,7 +609,7 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
 
   server.tool(
     "update_web_preview",
-    "Update an existing website preview's URL, HTML/CSS source, viewport preset/size, title, or description.",
+    "Update an existing website preview's URL, HTML/CSS source, viewport preset/size, title, or description. Supports optional expectedVersion for multi-agent concurrency safety.",
     {
       nodeId: z.string().min(1),
       url: httpUrlSchema.optional(),
@@ -537,8 +623,8 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       width: z.number().optional(),
       height: z.number().optional(),
       reload: z.boolean().optional(),
-      expectedVersion: z.number().int().min(1).optional(),
-      boardId: z.string().optional(),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
@@ -582,8 +668,90 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
   );
 
   server.tool(
+    "patch_web_preview",
+    "Surgically find-and-replace a snippet inside an inline HTML or CSS web preview without rewriting the entire file. Safer for concurrent multi-agent edits; supports optional expectedVersion.",
+    {
+      nodeId: z.string().min(1),
+      target: z.enum(["html", "css"]).optional().default("html"),
+      find: z.string().min(1).describe("Exact existing substring to match"),
+      replace: z.string().describe("Replacement text"),
+      replaceAll: z.boolean().optional().default(false),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ nodeId, target, find, replace, replaceAll, expectedVersion, boardId, focusSession, agentName }) => {
+      try {
+        const doc = await callApi<CanvasDocument>("/api/canvas", { boardId, focusSession, agentName });
+        const existing = doc.nodes.find((n) => n.id === nodeId);
+        if (!existing || existing.type !== "web-preview" || existing.source.kind !== "html") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Inline HTML web preview node not found: ${nodeId}` }],
+          };
+        }
+
+        // Check expectedVersion BEFORE snippet matching so stale agents receive VERSION_CONFLICT
+        if (expectedVersion !== undefined && doc.currentVersion !== expectedVersion) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `[VERSION_CONFLICT] Version conflict: expected canvas v${expectedVersion}, but current board "${doc.name}" is at v${doc.currentVersion}. Call get_canvas to refresh before retrying.`,
+              },
+            ],
+          };
+        }
+
+        const currentText = target === "css" ? (existing.source.css ?? "") : existing.source.html;
+        if (!currentText.includes(find)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Target snippet not found in ${target} of "${existing.title}" (${nodeId}). Call inspect_node to check current source.`,
+              },
+            ],
+          };
+        }
+
+        const nextText = replaceAll
+          ? currentText.split(find).join(replace)
+          : currentText.replace(find, () => replace);
+        const nextSource =
+          target === "css"
+            ? { kind: "html" as const, html: existing.source.html, css: nextText }
+            : {
+                kind: "html" as const,
+                html: nextText,
+                ...(existing.source.css !== undefined ? { css: existing.source.css } : {}),
+              };
+
+        const updated = await callApi<CanvasNode>(
+          `/api/nodes/${encodeURIComponent(nodeId)}`,
+          { boardId, focusSession, agentName },
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              source: nextSource,
+              bumpRevision: true,
+              ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+            }),
+          },
+        );
+        return { content: [{ type: "text", text: JSON.stringify(updated, null, 2) }] };
+      } catch (err) {
+        return proxyError(err);
+      }
+    },
+  );
+
+  server.tool(
     "update_node",
-    "Update an existing node's title, description, content, color, groupId, crop (for images: normalized {x,y,width,height} or null to reset), position, or size.",
+    "Update an existing node's title, description, content, color, groupId, crop (for images: normalized {x,y,width,height} or null to reset), position, or size. Supports optional expectedVersion for multi-agent concurrency safety.",
     {
       nodeId: z.string().min(1),
       title: z.string().optional(),
@@ -596,15 +764,16 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       y: z.number().optional(),
       width: z.number().optional(),
       height: z.number().optional(),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, focusSession, agentName, ...patch }) => {
+    async ({ nodeId, boardId, focusSession, agentName, ...patch }) => {
       try {
-        const node = await apiJson<CanvasNode>(
+        const node = await callApi<CanvasNode>(
           `/api/nodes/${encodeURIComponent(nodeId)}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "PATCH",
             body: JSON.stringify(patch),
@@ -622,15 +791,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     "Delete a node from the canvas (recoverable via Version History).",
     {
       nodeId: z.string().min(1),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, focusSession, agentName }) => {
+    async ({ nodeId, boardId, focusSession, agentName }) => {
       try {
-        await apiJson<void>(
+        await callApi<void>(
           `/api/nodes/${encodeURIComponent(nodeId)}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           { method: "DELETE" },
         );
         return { content: [{ type: "text", text: JSON.stringify({ deleted: true, nodeId }) }] };
@@ -646,15 +815,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     "list_focus_sessions",
     "List all named Focus Sessions on the canvas, including sandbox rules and locks.",
     {
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName }) => {
+    async ({ boardId, focusSession, agentName }) => {
       try {
-        const data = await apiJson<{ focusSessions: FocusSession[]; activeFocusSessionId: string | null }>(
+        const data = await callApi<{ focusSessions: FocusSession[]; activeFocusSessionId: string | null }>(
           "/api/focus-sessions",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
         );
         return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
       } catch (err) {
@@ -670,11 +839,12 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       focusSession: z.string().optional(),
       includeVisuals: z.boolean().optional().default(true),
       includePins: z.boolean().optional().default(true),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ focusSession, includeVisuals, includePins, agentName }) => {
+    async ({ focusSession, includeVisuals, includePins, boardId, agentName }) => {
       try {
-        const doc = await apiJson<CanvasDocument>("/api/canvas", baseActor, { focusSession, agentName });
+        const doc = await callApi<CanvasDocument>("/api/canvas", { boardId, focusSession, agentName });
         const targetRef = focusSession || baseActor.boundFocusSession || doc.activeFocusSessionId || "";
         const session =
           doc.focusSessions.find(
@@ -724,8 +894,8 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
             if (attached >= 4) break;
             if (node.type !== "image" && node.type !== "video" && node.type !== "web-preview") continue;
             const imgRes = await fetch(
-              `${SERVER_URL}/api/nodes/${encodeURIComponent(node.id)}/annotated?pins=${includePins ? "true" : "false"}`,
-              { headers: buildActorHeaders(baseActor, { focusSession, agentName }) },
+              `${serverUrl}/api/nodes/${encodeURIComponent(node.id)}/annotated?pins=${includePins ? "true" : "false"}`,
+              { headers: buildActorHeaders({ boardId, focusSession, agentName }) },
             );
             if (imgRes.ok) {
               const buf = Buffer.from(await imgRes.arrayBuffer());
@@ -759,14 +929,14 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       exclusiveWriteLock: z.boolean().optional().default(false),
       assignedAgent: z.string().max(80).nullable().optional(),
       setActive: z.boolean().optional().default(false),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ agentName, ...input }) => {
+    async ({ boardId, agentName, ...input }) => {
       try {
-        const session = await apiJson<FocusSession>(
+        const session = await callApi<FocusSession>(
           "/api/focus-sessions",
-          baseActor,
-          { agentName },
+          { boardId, agentName },
           {
             method: "POST",
             body: JSON.stringify(input),
@@ -787,14 +957,14 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       nodeIds: z.array(z.string().min(1)).optional(),
       groupIds: z.array(z.string().min(1)).optional(),
       note: z.string().max(1000).optional(),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ focusSession, nodeIds, groupIds, note, agentName }) => {
+    async ({ focusSession, nodeIds, groupIds, note, boardId, agentName }) => {
       try {
-        const focus = await apiJson<CanvasFocus>(
+        const focus = await callApi<CanvasFocus>(
           "/api/focus",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "PUT",
             body: JSON.stringify({ sessionRef: focusSession, nodeIds, groupIds, note }),
@@ -813,13 +983,13 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     {
       focusSession: z.string().min(1),
       agentName: z.string().min(1),
+      boardId: boardIdField,
     },
-    async ({ focusSession, agentName }) => {
+    async ({ focusSession, agentName, boardId }) => {
       try {
-        const session = await apiJson<FocusSession>(
+        const session = await callApi<FocusSession>(
           `/api/focus-sessions/${encodeURIComponent(focusSession)}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "PATCH",
             body: JSON.stringify({ assignedAgent: agentName }),
@@ -837,14 +1007,14 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     "Delete a named Focus Session.",
     {
       focusSession: z.string().min(1),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName }) => {
+    async ({ focusSession, boardId, agentName }) => {
       try {
-        await apiJson<void>(
+        await callApi<void>(
           `/api/focus-sessions/${encodeURIComponent(focusSession)}`,
-          baseActor,
-          { agentName },
+          { boardId, agentName },
           { method: "DELETE" },
         );
         return { content: [{ type: "text", text: JSON.stringify({ deleted: true, focusSession }) }] };
@@ -869,15 +1039,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       width: z.number().optional(),
       height: z.number().optional(),
       collapsed: z.boolean().optional().default(false),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
-        const group = await apiJson<CanvasGroup>(
+        const group = await callApi<CanvasGroup>(
           "/api/groups",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "POST",
             body: JSON.stringify({
@@ -896,7 +1066,7 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
 
   server.tool(
     "update_group",
-    "Update a group's title, shared context, color, collapsed state, bounds, or members.",
+    "Update a group's title, shared context, color, collapsed state, bounds, or members. Supports optional expectedVersion for multi-agent concurrency safety.",
     {
       groupId: z.string().min(1),
       title: z.string().optional(),
@@ -910,15 +1080,16 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       addNodeIds: z.array(z.string().min(1)).optional(),
       removeNodeIds: z.array(z.string().min(1)).optional(),
       fitToMembers: z.boolean().optional(),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ groupId, focusSession, agentName, ...patch }) => {
+    async ({ groupId, boardId, focusSession, agentName, ...patch }) => {
       try {
-        const group = await apiJson<CanvasGroup>(
+        const group = await callApi<CanvasGroup>(
           `/api/groups/${encodeURIComponent(groupId)}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "PATCH",
             body: JSON.stringify(patch),
@@ -937,15 +1108,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     {
       groupId: z.string().min(1),
       deleteMembers: z.boolean().optional().default(false),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ groupId, deleteMembers, focusSession, agentName }) => {
+    async ({ groupId, deleteMembers, boardId, focusSession, agentName }) => {
       try {
-        await apiJson<void>(
+        await callApi<void>(
           `/api/groups/${encodeURIComponent(groupId)}?deleteMembers=${deleteMembers ? "true" : "false"}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           { method: "DELETE" },
         );
         return { content: [{ type: "text", text: JSON.stringify({ deleted: true, groupId, deleteMembers }) }] };
@@ -962,12 +1133,13 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       groupId: z.string().min(1),
       includeVisuals: z.boolean().optional().default(true),
       includePins: z.boolean().optional().default(true),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ groupId, includeVisuals, includePins, focusSession, agentName }) => {
+    async ({ groupId, includeVisuals, includePins, boardId, focusSession, agentName }) => {
       try {
-        const doc = await apiJson<CanvasDocument>("/api/canvas", baseActor, { focusSession, agentName });
+        const doc = await callApi<CanvasDocument>("/api/canvas", { boardId, focusSession, agentName });
         const group = doc.groups.find((g) => g.id === groupId);
         if (!group) {
           return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
@@ -982,8 +1154,8 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
             if (attached >= 4) break;
             if (member.type !== "image" && member.type !== "video" && member.type !== "web-preview") continue;
             const imgRes = await fetch(
-              `${SERVER_URL}/api/nodes/${encodeURIComponent(member.id)}/annotated?pins=${includePins ? "true" : "false"}`,
-              { headers: buildActorHeaders(baseActor, { focusSession, agentName }) },
+              `${serverUrl}/api/nodes/${encodeURIComponent(member.id)}/annotated?pins=${includePins ? "true" : "false"}`,
+              { headers: buildActorHeaders({ boardId, focusSession, agentName }) },
             );
             if (imgRes.ok) {
               const buf = Buffer.from(await imgRes.arrayBuffer());
@@ -1016,6 +1188,7 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       filterFocusSession: z.string().optional(),
       entityId: z.string().optional(),
       checkpointsOnly: z.boolean().optional().default(false),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
@@ -1027,6 +1200,7 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       filterFocusSession,
       entityId,
       checkpointsOnly,
+      boardId,
       focusSession,
       agentName,
     }) => {
@@ -1037,7 +1211,7 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
         if (filterFocusSession) params.set("focusSessionId", filterFocusSession);
         if (entityId) params.set("entityId", entityId);
         if (checkpointsOnly) params.set("checkpointsOnly", "true");
-        const data = await apiJson(`/api/history?${params.toString()}`, baseActor, { focusSession, agentName });
+        const data = await callApi(`/api/history?${params.toString()}`, { boardId, focusSession, agentName });
         return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
       } catch (err) {
         return proxyError(err);
@@ -1050,15 +1224,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     "Inspect exact field-level and line-level diff documentation for a specific canvas version.",
     {
       version: z.number().int().min(1),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ version, focusSession, agentName }) => {
+    async ({ version, boardId, focusSession, agentName }) => {
       try {
-        const detail = await apiJson<CanvasVersionDetail>(
+        const detail = await callApi<CanvasVersionDetail>(
           `/api/history/${version}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
         );
         return { content: [{ type: "text", text: JSON.stringify(detail, null, 2) }] };
       } catch (err) {
@@ -1073,15 +1247,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     {
       fromVersion: z.number().int().min(1),
       toVersion: z.number().int().min(1),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ fromVersion, toVersion, focusSession, agentName }) => {
+    async ({ fromVersion, toVersion, boardId, focusSession, agentName }) => {
       try {
-        const cmp = await apiJson<VersionCompareResult>(
+        const cmp = await callApi<VersionCompareResult>(
           `/api/history/compare?from=${fromVersion}&to=${toVersion}`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
         );
         return { content: [{ type: "text", text: JSON.stringify(cmp, null, 2) }] };
       } catch (err) {
@@ -1096,15 +1270,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
     {
       label: z.string().min(1).max(120),
       note: z.string().max(1000).optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ label, note, focusSession, agentName }) => {
+    async ({ label, note, boardId, focusSession, agentName }) => {
       try {
-        const cp = await apiJson<CanvasVersionSummary>(
+        const cp = await callApi<CanvasVersionSummary>(
           "/api/history/checkpoints",
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "POST",
             body: JSON.stringify({ label, note }),
@@ -1127,15 +1301,15 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
       entityId: z.string().min(1).optional(),
       restoreMode: z.enum(["undo-change", "restore-snapshot"]).optional().default("undo-change"),
       includeFocus: z.boolean().optional().default(false),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ version, mode, entityKind, entityId, restoreMode, includeFocus, focusSession, agentName }) => {
+    async ({ version, mode, entityKind, entityId, restoreMode, includeFocus, boardId, focusSession, agentName }) => {
       try {
-        const result = await apiJson(
+        const result = await callApi(
           `/api/history/${version}/revert`,
-          baseActor,
-          { focusSession, agentName },
+          { boardId, focusSession, agentName },
           {
             method: "POST",
             body: JSON.stringify({ mode, entityKind, entityId, restoreMode, includeFocus }),
@@ -1152,16 +1326,55 @@ function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string
 }
 
 async function main() {
-  const { actor, boardId } = parseCliOptions();
+  const { serverUrl, actor, boardId, offline } = resolveStdioConfig();
+  const useHttpProxy = await isHttpServerUp(serverUrl);
+
+  let server: McpServer;
+  if (useHttpProxy) {
+    server = createProxiedMcpServer(actor, { defaultBoardId: boardId, serverUrl });
+  } else {
+    if (!offline) {
+      throw new Error(
+        `Cannot reach Design Canvas server at ${serverUrl}${
+          boardId ? ` for bound board "${boardId}"` : ""
+        }. Start the Design Canvas server or pass --offline explicitly to run against local storage.`,
+      );
+    }
+    if (boardId) {
+      const boardManager = new BoardManager();
+      const target = boardManager.findBoard(boardId);
+      if (!target) {
+        throw new Error(`Offline board "${boardId}" not found in local board registry.`);
+      }
+      server = createCanvasMcpServer(target.store, {
+        actor,
+        boardManager,
+        snapshotCache: target.snapshotCache,
+        isBoardHardBound: true,
+      });
+    } else {
+      server = createCanvasMcpServer(new CanvasStore(), { actor });
+    }
+  }
+
   const transport = new StdioServerTransport();
-  const useHttpProxy = await isHttpServerUp();
-  const server = useHttpProxy
-    ? createProxiedMcpServer(actor, boardId)
-    : createCanvasMcpServer(new CanvasStore(), { actor });
   await server.connect(transport);
 }
 
-main().catch((err) => {
-  console.error("[design-canvas-mcp] Fatal error:", err);
-  process.exit(1);
-});
+const isDirectExecution = (() => {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])
+    );
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error("[design-canvas-mcp] Fatal error:", err);
+    process.exit(1);
+  });
+}

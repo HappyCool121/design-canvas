@@ -117,7 +117,7 @@
         "default": 4310,
         "minimum": 1024,
         "maximum": 65535,
-        "description": "Loopback port for the embedded server and MCP endpoint (restart plugin after changing)."
+        "description": "Loopback port for the embedded server and MCP endpoint (default 4310 matches the static manifest MCP URL; restart plugin after changing)."
       },
       {
         "key": "defaultOpenMode",
