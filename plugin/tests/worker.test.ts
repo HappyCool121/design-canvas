@@ -816,3 +816,227 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
     else process.env.DESIGN_CANVAS_URL = prevUrl;
   }
 });
+
+test("R4: board-only terminal binding rejects cross-board send, unique launch principals, browser tab re-bootstrap & fallback URL, and shutdown admission close", async () => {
+  const prevDataDir = process.env.CANVAS_DATA_DIR;
+  const prevSkipProbe = process.env.ORCA_PLUGIN_SKIP_CLI_PROBE;
+  const prevBoard = process.env.DESIGN_CANVAS_BOARD;
+  const prevUrl = process.env.DESIGN_CANVAS_URL;
+  const prevCli = process.env.ORCA_CLI_COMMAND;
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dc-plugin-worker-r4-"));
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-plugin-ws-r4-"));
+  const cliLogPath = path.join(tempRoot, "orca-cli-calls.log");
+  const cliModePath = path.join(tempRoot, "orca-cli-mode.txt");
+  const mockCliPath = path.join(tempRoot, "mock-orca-cli.mjs");
+
+  // Fake Orca CLI executable to verify tab switch + goto re-bootstrap AND browser_use_disabled fallback
+  fs.writeFileSync(
+    mockCliPath,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(cliLogPath)}, JSON.stringify(args) + "\\n");
+const mode = fs.existsSync(${JSON.stringify(cliModePath)}) ? fs.readFileSync(${JSON.stringify(cliModePath)}, "utf-8").trim() : "reuse";
+if (mode === "disabled") {
+  console.log(JSON.stringify({ ok: false, error: { code: "browser_use_disabled", message: "Disabled in Settings" } }));
+  process.exit(0);
+}
+if (args[0] === "tab" && args[1] === "list") {
+  const existingUrl = fs.readFileSync(${JSON.stringify(path.join(tempRoot, "existing-tab-url.txt"))}, "utf-8").trim();
+  console.log(JSON.stringify({ ok: true, result: { tabs: [{ browserPageId: "page-surviving-1", url: existingUrl }] } }));
+  process.exit(0);
+}
+if (args[0] === "tab" && args[1] === "switch") {
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+if (args[0] === "goto") {
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+if (args[0] === "tab" && args[1] === "create") {
+  console.log(JSON.stringify({ ok: true, result: { browserPageId: "page-fresh-2" } }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: false, error: { code: "failed", message: "unknown command" } }));
+`,
+    { mode: 0o755 },
+  );
+
+  process.env.CANVAS_DATA_DIR = tempRoot;
+  process.env.ORCA_PLUGIN_SKIP_CLI_PROBE = "1";
+  process.env.ORCA_CLI_COMMAND = mockCliPath;
+  delete process.env.DESIGN_CANVAS_BOARD;
+  delete process.env.DESIGN_CANVAS_URL;
+
+  const host = mockHost({
+    settings: { port: 4496, defaultAgent: "claude", injectAgentEnv: true, defaultOpenMode: "embedded-browser" },
+    results: {
+      "workspace.readContext": {
+        workspaceId: "ws-r4",
+        branch: "feat/r4",
+        displayName: "r4-repo",
+        terminals: [{ id: "term-board-only", title: "Claude" }],
+      },
+      "workspace.list": {
+        workspaces: [
+          {
+            id: "ws-r4",
+            kind: "worktree",
+            name: "r4-repo",
+            path: wsDir,
+            branch: "feat/r4",
+            hostId: "local",
+          },
+        ],
+        truncated: false,
+      },
+      "agents.list": {
+        agents: [
+          {
+            terminalId: "term-board-only",
+            title: "Claude",
+            agent: "claude",
+            state: "working",
+            stateStartedAt: Date.now() - 1000,
+          },
+        ],
+      },
+      "agent.launch": { terminalId: "term-board-only" },
+      "terminal.sendText": { accepted: true },
+      "editor.open": { opened: true },
+      "statusBar.update": { ok: true },
+      "notifications.show": { delivered: true },
+    },
+  });
+
+  const worker = await mountWorker(workerMod, { host });
+  try {
+    const summary = (await worker.request("orca.getSummary")) as {
+      activeBoardId: string;
+      serverPort: number;
+    };
+    const boardAId = summary.activeBoardId;
+    const boardB = (await worker.request("canvas.rpc", {
+      boardId: boardAId,
+      action: "createBoard",
+      payload: { name: "Board B", setActive: false },
+    })) as { id: string };
+
+    // 1. P2-06: Launch a board-only agent on Board A (no focus session)
+    const launched = (await worker.request("orca.launchAgent", {
+      agent: "claude",
+      boardId: boardAId,
+    })) as { terminalId: string };
+    assert.equal(launched.terminalId, "term-board-only");
+
+    const sendsBefore = host.callsOf("terminal.sendText").length;
+    // Cross-board delivery to Board B MUST be rejected even though binding is board-only (no focusSessionId)
+    const crossBoardSend = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-board-only",
+      boardId: boardB.id,
+      text: "Cross-board leak attempt",
+    })) as { accepted: boolean };
+    assert.equal(crossBoardSend.accepted, false);
+    assert.equal(host.callsOf("terminal.sendText").length, sendsBefore);
+
+    // Same-board delivery to Board A MUST succeed
+    const sameBoardSend = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-board-only",
+      boardId: boardAId,
+      text: "Same-board instruction",
+    })) as { accepted: boolean };
+    assert.equal(sameBoardSend.accepted, true);
+    assert.equal(host.callsOf("terminal.sendText").length, sendsBefore + 1);
+
+    // 2. P3-01: Two same-named agent.launch.before hooks within the same second get distinct principalId claims
+    const d1 = await worker.hooks.fire("agent.launch.before", {
+      agent: "claude",
+      workspaceId: "ws-r4",
+      workspaceKind: "worktree",
+      command: "claude",
+      env: {},
+    });
+    const d2 = await worker.hooks.fire("agent.launch.before", {
+      agent: "claude",
+      workspaceId: "ws-r4",
+      workspaceKind: "worktree",
+      command: "claude",
+      env: {},
+    });
+    assert.equal(d1.kind, "continue");
+    assert.equal(d2.kind, "continue");
+    if (d1.kind === "continue" && d2.kind === "continue") {
+      const decodeCap = (tok: string) =>
+        JSON.parse(Buffer.from(tok.split(".")[1], "base64url").toString("utf-8")) as {
+          principalId?: string;
+        };
+      const c1 = decodeCap(d1.event.env.CANVAS_CAPABILITY);
+      const c2 = decodeCap(d2.event.env.CANVAS_CAPABILITY);
+      assert.ok(c1.principalId && c1.principalId.startsWith("launch_"));
+      assert.ok(c2.principalId && c2.principalId.startsWith("launch_"));
+      assert.notEqual(c1.principalId, c2.principalId);
+    }
+
+    // 3. Live Regression #2: Surviving matching browser tab is navigated via `orca goto` with fresh bootstrap ticket
+    fs.writeFileSync(
+      path.join(tempRoot, "existing-tab-url.txt"),
+      `http://127.0.0.1:${summary.serverPort}/?board=${encodeURIComponent(boardAId)}`,
+      "utf-8",
+    );
+    fs.writeFileSync(cliModePath, "reuse", "utf-8");
+    const openReuseRes = (await worker.request("orca.openBoard", {
+      boardId: boardAId,
+      mode: "embedded-browser",
+    })) as { ok: boolean; surface: string; url: string };
+    assert.equal(openReuseRes.ok, true);
+    assert.equal(openReuseRes.surface, "embedded-browser");
+    assert.match(openReuseRes.url, /[?&]bootstrap=bt1\./);
+    const cliLines = fs
+      .readFileSync(cliLogPath, "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    const gotoCall = cliLines.find((args) => args[0] === "goto");
+    assert.ok(gotoCall, "Expected `orca goto` to re-bootstrap surviving browser tab");
+    assert.ok(gotoCall.includes("--page") && gotoCall.includes("page-surviving-1"));
+    const gotoUrlIdx = gotoCall.indexOf("--url");
+    assert.ok(gotoUrlIdx !== -1 && /[?&]bootstrap=bt1\./.test(gotoCall[gotoUrlIdx + 1] || ""));
+
+    // When Agent Browser Use is disabled, openBoardSmart fallback URL STILL carries fresh &bootstrap=<ticket>
+    fs.writeFileSync(cliModePath, "disabled", "utf-8");
+    const openFallbackRes = (await worker.request("orca.openBoard", {
+      boardId: boardAId,
+      mode: "embedded-browser",
+    })) as { ok: boolean; surface: string; url: string; fallbackUsed?: boolean; reason?: string };
+    assert.equal(openFallbackRes.reason, "browser_use_disabled");
+    assert.match(openFallbackRes.url, /[?&]bootstrap=bt1\./);
+
+    // 4. P2-10: After shutdown starts, new RPC calls are rejected immediately
+    await worker.deactivate();
+    let rpcAfterShutdownErr: string | null = null;
+    try {
+      await worker.request("canvas.rpc", {
+        boardId: boardAId,
+        action: "getCanvas",
+      });
+    } catch (err) {
+      rpcAfterShutdownErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(rpcAfterShutdownErr, "Expected canvas.rpc after shutdown to reject");
+  } finally {
+    await worker.deactivate().catch(() => {});
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+    if (prevDataDir === undefined) delete process.env.CANVAS_DATA_DIR;
+    else process.env.CANVAS_DATA_DIR = prevDataDir;
+    if (prevSkipProbe === undefined) delete process.env.ORCA_PLUGIN_SKIP_CLI_PROBE;
+    else process.env.ORCA_PLUGIN_SKIP_CLI_PROBE = prevSkipProbe;
+    if (prevBoard === undefined) delete process.env.DESIGN_CANVAS_BOARD;
+    else process.env.DESIGN_CANVAS_BOARD = prevBoard;
+    if (prevUrl === undefined) delete process.env.DESIGN_CANVAS_URL;
+    else process.env.DESIGN_CANVAS_URL = prevUrl;
+    if (prevCli === undefined) delete process.env.ORCA_CLI_COMMAND;
+    else process.env.ORCA_CLI_COMMAND = prevCli;
+  }
+});

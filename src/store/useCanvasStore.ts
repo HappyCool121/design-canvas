@@ -926,7 +926,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                 docToAttach: CanvasDocument,
                 isInitial: boolean,
                 explicitBaseVersion?: number,
-                options?: { suppressStaleSideEffects?: boolean },
+                options?: { suppressStaleSideEffects?: boolean; externalMerge?: boolean },
               ): Promise<AttachEditorOutcome | null> => {
                 if (editorSync.decodeError) {
                   set({
@@ -956,6 +956,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                   readOnly: handleReadOnly,
                   clientId: api.FRAME_CLIENT_ID,
                   ...(baseVersion !== undefined ? { baseVersion } : {}),
+                  ...(options?.externalMerge ? { externalMerge: true } : {}),
                 })) as {
                   boardId: string;
                   document: CanvasDocument;
@@ -1066,7 +1067,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                   applySyncedDocument(attached.document, {
                     mirrorToEditor: false,
                     syncEditorBaseline: true,
-                    forceAuthoritative: isInitial || boardChanged,
+                    forceAuthoritative: isInitial || boardChanged || Boolean(options?.externalMerge),
                   });
                 }
                 set({
@@ -1099,26 +1100,47 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
 
                 const capturedBase = baseOverride ?? lastEditorBaseline;
                 const currentLiveDoc = get().document;
-                const sameBoard = Boolean(currentLiveDoc && currentLiveDoc.id === incomingDoc.id);
+                const isDetachedActive = Boolean(
+                  currentLiveDoc && !activeEditorFileBacked && currentLiveDoc.id.startsWith("detached_"),
+                );
+                const sameBoard = Boolean(
+                  currentLiveDoc && (currentLiveDoc.id === incomingDoc.id || isDetachedActive),
+                );
+                const alignedIncoming =
+                  sameBoard && incomingDoc.id !== currentLiveDoc!.id
+                    ? { ...incomingDoc, id: currentLiveDoc!.id }
+                    : incomingDoc;
                 const firstBaseDoc =
                   sameBoard && capturedBase && capturedBase.id === currentLiveDoc!.id
                     ? capturedBase
                     : currentLiveDoc;
                 const firstPayload =
                   sameBoard && firstBaseDoc
-                    ? mergeDocuments3Way(firstBaseDoc, incomingDoc, currentLiveDoc!)
-                    : incomingDoc;
+                    ? mergeDocuments3Way(firstBaseDoc, alignedIncoming, currentLiveDoc!)
+                    : alignedIncoming;
                 const firstBaseVersion = sameBoard
                   ? currentLiveDoc!.currentVersion
-                  : incomingDoc.currentVersion;
+                  : alignedIncoming.currentVersion;
 
                 const firstRes = await attachEditorDoc(firstPayload, false, firstBaseVersion, {
                   suppressStaleSideEffects: true,
+                  externalMerge: true,
                 });
                 if (!firstRes || firstRes.cancelled || closed) return false;
 
                 if (firstRes.attachStatus !== "stale_rejected") {
                   return !firstRes.fileWriteError;
+                }
+
+                // If the board head did not move and the backing file reported a hard write error
+                // (e.g., deleted file or invalid JSON on disk), surface it cleanly instead of retrying.
+                if (firstRes.fileWriteError && firstRes.document.currentVersion === firstBaseVersion) {
+                  applySyncedDocument(firstRes.document, {
+                    mirrorToEditor: false,
+                    fileWriteError: firstRes.fileWriteError,
+                    forceAuthoritative: true,
+                  });
+                  return false;
                 }
 
                 // Rebase once against the newly returned live document (bounded to 1 retry)
@@ -1136,7 +1158,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                   rebasedDoc,
                   false,
                   freshLiveDoc.currentVersion,
-                  { suppressStaleSideEffects: false },
+                  { suppressStaleSideEffects: false, externalMerge: true },
                 );
                 if (!retryRes || retryRes.cancelled || closed) return false;
                 return retryRes.attachStatus !== "stale_rejected" && !retryRes.fileWriteError;

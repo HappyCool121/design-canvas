@@ -111,9 +111,20 @@ export function matchesOrcaCanvasTabUrl(
   }
 }
 
+function urlHasBootstrapTicket(url: string): boolean {
+  try {
+    return Boolean(new URL(url).searchParams.get("bootstrap")?.trim());
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Opens or focuses a Design Canvas tab in Orca's Embedded Browser for the given worktree.
  * Reuses an existing tab matching the exact parsed origin, pathname, and canonical boardId.
+ * When `url` carries a fresh `bootstrap=` ticket (e.g. after startup or worker restart),
+ * navigates the matching tab to `url` (or falls back to opening a fresh tab) so surviving
+ * tabs always pick up the new authenticated session cookie and bridge token.
  */
 export async function openOrFocusOrcaBrowserTab(params: {
   url: string;
@@ -145,6 +156,7 @@ export async function openOrFocusOrcaBrowserTab(params: {
 
   const tabs = listRes.result?.tabs ?? [];
   const matchingTab = tabs.find((tab) => matchesOrcaCanvasTabUrl(tab.url, params.url, params.boardId));
+  const requiresBootstrapNavigation = urlHasBootstrapTicket(params.url);
 
   if (matchingTab?.browserPageId) {
     const switchRes = await runOrcaCliJson([
@@ -157,12 +169,40 @@ export async function openOrFocusOrcaBrowserTab(params: {
       "--focus",
     ]);
     if (switchRes.ok) {
-      return {
-        ok: true,
-        reused: true,
-        pageId: matchingTab.browserPageId,
-        url: params.url,
-      };
+      if (!requiresBootstrapNavigation) {
+        return {
+          ok: true,
+          reused: true,
+          pageId: matchingTab.browserPageId,
+          url: params.url,
+        };
+      }
+      const gotoRes = await runOrcaCliJson([
+        "goto",
+        "--url",
+        params.url,
+        "--page",
+        matchingTab.browserPageId,
+        "--worktree",
+        selector,
+      ]);
+      if (gotoRes.ok) {
+        return {
+          ok: true,
+          reused: true,
+          pageId: matchingTab.browserPageId,
+          url: params.url,
+        };
+      }
+      if (gotoRes.error?.code === "browser_use_disabled") {
+        return {
+          ok: false,
+          url: params.url,
+          reason: "browser_use_disabled",
+          message: gotoRes.error.message || "Agent Browser Use is turned off in Settings → Browser.",
+        };
+      }
+      // If navigating the surviving tab failed or is unsupported, fall through to open a fresh authenticated tab
     }
   }
 

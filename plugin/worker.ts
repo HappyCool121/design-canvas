@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -538,6 +539,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return `${base}/?board=${encodeURIComponent(boardId)}`;
   };
 
+  const getAuthenticatedServerUrl = (boardId?: string) => {
+    const baseUrl = getServerUrl(boardId);
+    const ticket = appInstance?.issueBootstrapTicket();
+    return ticket
+      ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}bootstrap=${encodeURIComponent(ticket)}`
+      : baseUrl;
+  };
+
   const getMcpUrl = () => `http://127.0.0.1:${serverPort}/mcp`;
 
   const buildSummary = (): PluginSummaryPayload => {
@@ -769,11 +778,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     boardId?: string,
   ): Promise<{ opened: boolean; url: string; reason?: string }> => {
     const managed = boardId ? boardManager.setActiveBoard(boardId) : boardManager.resolveBoard();
-    const baseUrl = getServerUrl(managed.id);
-    const ticket = appInstance?.issueBootstrapTicket();
-    const url = ticket
-      ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}bootstrap=${encodeURIComponent(ticket)}`
-      : baseUrl;
+    const url = getAuthenticatedServerUrl(managed.id);
     const res = await openOrFocusOrcaBrowserTab({
       url,
       originPrefix: `http://127.0.0.1:${serverPort}`,
@@ -800,7 +805,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }): Promise<OpenBoardResult> => {
     const managed = input?.boardId ? boardManager.setActiveBoard(input.boardId) : boardManager.resolveBoard();
     const mode = input?.mode && input.mode !== "auto" ? input.mode : settings.defaultOpenMode;
-    const url = getServerUrl(managed.id);
 
     if (mode === "custom-editor") {
       const ed = await openBoardInEditor(managed.id);
@@ -808,7 +812,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ok: ed.opened,
         surface: "custom-editor",
         boardId: managed.id,
-        url,
+        url: getAuthenticatedServerUrl(managed.id),
         filePath: ed.path ?? null,
         reason: ed.error ?? null,
       };
@@ -824,7 +828,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       };
     }
 
-    // Graceful fallback to Native Custom Editor tab when Agent Browser Use is disabled
+    // Graceful fallback to Native Custom Editor tab when Agent Browser Use is disabled;
+    // preserve browser.url (carrying fresh &bootstrap=<ticket>) so fallback "Web" opens authenticated.
     const ed = await openBoardInEditor(managed.id);
     if (ed.opened) {
       void orca.host
@@ -837,7 +842,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ok: true,
         surface: "custom-editor",
         boardId: managed.id,
-        url,
+        url: browser.url,
         filePath: ed.path ?? null,
         reason: browser.reason ?? "browser_use_disabled",
         fallbackUsed: true,
@@ -848,7 +853,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ok: false,
       surface: "fallback",
       boardId: managed.id,
-      url,
+      url: browser.url,
       reason: browser.reason ?? ed.error ?? "Unable to open Design Canvas tab",
     };
   };
@@ -995,18 +1000,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return { accepted: false };
     }
 
-    // P2-06: Enforce terminal-bound board & Focus Session scope even when focusSessionRef is omitted
+    // P2-06: Enforce terminal-bound board & Focus Session scope even for board-only bindings or when focusSessionRef is omitted
     let boundSession: CanvasDocument["focusSessions"][number] | null = null;
-    if (boundTerminalScope?.focusSessionId) {
+    if (boundTerminalScope) {
       if (boundTerminalScope.boardId !== managed.id) {
         return { accepted: false };
       }
-      boundSession = doc.focusSessions.find((s) => s.id === boundTerminalScope.focusSessionId) ?? null;
-      if (!boundSession) {
-        return { accepted: false };
-      }
-      if (explicitSessionRef && session && session.id !== boundSession.id) {
-        return { accepted: false };
+      if (boundTerminalScope.focusSessionId) {
+        boundSession = doc.focusSessions.find((s) => s.id === boundTerminalScope.focusSessionId) ?? null;
+        if (!boundSession) {
+          return { accepted: false };
+        }
+        if (explicitSessionRef && session && session.id !== boundSession.id) {
+          return { accepted: false };
+        }
       }
     }
 
@@ -1419,6 +1426,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         boardId,
         focusSessionId: override?.focusSessionId,
         agentName: override?.agentName || agentKey || undefined,
+        principalId: `launch_${crypto.randomUUID()}`,
       });
       if (signedCap) {
         urlParams.set("cap", signedCap);
@@ -1586,6 +1594,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.attach", async (input) => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down");
+      }
       // H5: Check readOnly BEFORE calling attachEditorDocument so read-only tabs never hydrate or mutate state/disk
       const isReadOnly = Boolean(input.readOnly);
       const explicitClientId = input.clientId?.trim();
@@ -1610,6 +1621,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
 
+      const externalMerge = Boolean((input as typeof input & { externalMerge?: boolean }).externalMerge);
       const attached = boardManager.attachEditorDocument({
         boardId: input.boardId,
         document: input.document as Partial<CanvasDocument>,
@@ -1619,6 +1631,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         baseVersion: input.baseVersion,
         readOnly: isReadOnly,
         clientId: input.clientId,
+        externalMerge,
       });
       const managed = attached.board;
 
@@ -1645,6 +1658,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.rpc", async ({ boardId, clientId, action, payload }) => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down");
+      }
       const explicitClientId = clientId?.trim();
       if (explicitClientId && readOnlyClients.has(explicitClientId) && !READ_ONLY_CANVAS_RPC_ACTIONS.has(action)) {
         throw new Error("This canvas attachment is read-only");
@@ -1901,6 +1917,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.preview.srcdoc", async ({ boardId, nodeId, expectedRevision }) => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down");
+      }
       const managed = boardManager.resolveBoard(boardId);
       const node = managed.store.getNode(nodeId);
       if (!node || node.type !== "web-preview" || node.source.kind !== "html") {
@@ -1982,6 +2001,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.asset.read", async (input): Promise<AssetChunkResponse> => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down");
+      }
       const managed = boardManager.resolveBoard(input.boardId);
       const { store, snapshotCache } = managed;
       const chunkSize = Math.max(64_000, Math.min(500_000, input.chunkSize ?? DEFAULT_ASSET_CHUNK_BYTES));
@@ -2096,16 +2118,43 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             mimeType = res.mimeType;
           } else if (node.type === "video") {
             let frameBuf: Buffer | null = null;
-            const resolveVerifiedVideoPath = (): string => {
-              const opened = store.openContainedAssetFd(path.basename(node.assetUrl.split("?")[0]));
+            // P1-06: Stage video bytes directly from the verified contained FD so ffmpeg never reopens a pathname
+            const extractVerifiedVideoFrame = async (timestampSec: number): Promise<Buffer | null> => {
+              const safeName = path.basename(node.assetUrl.split("?")[0]);
+              const opened = store.openContainedAssetFd(safeName);
+              const ext = path.extname(opened.diskPath) || ".mp4";
+              const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-video-frame-"));
+              const stagedPath = path.join(stageDir, `input${ext}`);
               try {
-                return opened.diskPath;
+                const outFd = fs.openSync(stagedPath, "wx", 0o600);
+                try {
+                  const chunkBuf = Buffer.allocUnsafe(256 * 1024);
+                  let pos = 0;
+                  while (true) {
+                    const bytesRead = fs.readSync(opened.fd, chunkBuf, 0, chunkBuf.length, pos);
+                    if (bytesRead <= 0) break;
+                    fs.writeSync(outFd, chunkBuf, 0, bytesRead);
+                    pos += bytesRead;
+                  }
+                } finally {
+                  fs.closeSync(outFd);
+                }
+                return await extractVideoFrameBuffer(stagedPath, timestampSec);
               } finally {
-                fs.closeSync(opened.fd);
+                try {
+                  fs.closeSync(opened.fd);
+                } catch {
+                  // Ignore close error
+                }
+                try {
+                  fs.rmSync(stageDir, { recursive: true, force: true });
+                } catch {
+                  // Best-effort cleanup
+                }
               }
             };
             if (typeof input.timestamp === "number" && input.timestamp >= 0) {
-              frameBuf = await extractVideoFrameBuffer(resolveVerifiedVideoPath(), input.timestamp);
+              frameBuf = await extractVerifiedVideoFrame(input.timestamp);
             }
             if (!frameBuf) {
               if (node.posterUrl) {
@@ -2116,7 +2165,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
                 }
               }
               if (!frameBuf) {
-                frameBuf = await extractVideoFrameBuffer(resolveVerifiedVideoPath(), 0);
+                frameBuf = await extractVerifiedVideoFrame(0);
               }
             }
             if (!frameBuf) throw new Error("Video frame preview unavailable");
@@ -2191,7 +2240,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   disposables.push(
     orca.panels.handle("canvas.upload.start", async (input) => {
       if (shuttingDown) {
-        throw new Error("Design Canvas worker is shutting down.");
+        throw new Error("Design Canvas worker is shutting down");
       }
       if (pendingUploads.size >= MAX_CONCURRENT_UPLOADS) {
         throw new Error(`Too many concurrent uploads (max ${MAX_CONCURRENT_UPLOADS}).`);
@@ -2247,6 +2296,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.upload.chunk", async ({ uploadId, index, base64 }) => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down");
+      }
       const up = pendingUploads.get(uploadId);
       if (!up || up.cancelled) throw new Error("Upload session expired or not found");
       if (up.finalizing) throw new Error("Upload is already finalizing");
@@ -2277,6 +2329,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.upload.cancel", async ({ uploadId }) => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down");
+      }
       const up = pendingUploads.get(uploadId);
       if (up) {
         up.cancelled = true;
@@ -2295,6 +2350,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle("canvas.upload.finish", async ({ uploadId }) => {
+      if (shuttingDown) {
+        throw new Error("Design Canvas worker is shutting down");
+      }
       const up = pendingUploads.get(uploadId);
       if (!up || up.cancelled) throw new Error("Upload session expired or not found");
       if (up.finalizing) throw new Error("Upload is already finalizing");
@@ -2393,7 +2451,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           }
 
           const fullBuffer = fs.readFileSync(assembledPath);
-          const node = await managed.store.addImageNodeFromBuffer({
+          if (shuttingDown || up.cancelled || managed.store.isDisposed()) {
+            throw new Error("Upload aborted before commit");
+          }
+          // P2-07: Pass cancellation predicate directly to addImageNodeFromBuffer so cancellation
+          // during async decode aborts BEFORE commit instead of publishing a create/delete pair.
+          const imageInput: Parameters<typeof managed.store.addImageNodeFromBuffer>[0] & {
+            isCancelled?: () => boolean;
+          } = {
             buffer: fullBuffer,
             filename: up.input.filename || "pasted-image.png",
             mimeType: up.input.mimeType,
@@ -2402,17 +2467,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             x: up.input.x,
             y: up.input.y,
             createdBy: "human",
-          });
-          if (shuttingDown || up.cancelled) {
-            try {
-              if (!managed.store.isDisposed()) {
-                managed.store.deleteNode(node.id);
-              }
-            } catch {
-              // Best-effort rollback
-            }
-            throw new Error("Upload cancelled during image finalization");
-          }
+            isCancelled: () => Boolean(shuttingDown || up.cancelled),
+          };
+          const node = await managed.store.addImageNodeFromBuffer(imageInput);
           if (managed.record.filePath) {
             const writeErr = boardManager.getFileWriteError(managed.id);
             if (writeErr) throw new Error(writeErr);
@@ -2456,7 +2513,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   cleanupTimer.unref();
 
   activeShutdown = async () => {
+    // P2-10: Close admission FIRST before taking the drain set so no new RPCs or boards can start during shutdown
     shuttingDown = true;
+    for (const up of pendingUploads.values()) {
+      up.cancelled = true;
+    }
 
     try {
       try {
@@ -2474,13 +2535,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       } catch {
         // Ignore
-      }
-
-      // P2-10 / M11: Dispose and drain ALL loaded boards' stores & snapshotCaches under shutdown budget
-      try {
-        await boardManager.drainAllCaches(SHUTDOWN_DRAIN_TIMEOUT_MS);
-      } catch {
-        // Best-effort disposal & drain
       }
 
       for (const unsub of [
@@ -2505,10 +2559,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
 
-      // Mark pending uploads cancelled and drain active finalizations cleanly (bounded 2s timeout)
-      for (const up of pendingUploads.values()) {
-        up.cancelled = true;
+      // P2-10 / M11: Dispose and drain ALL loaded boards' stores & snapshotCaches under shutdown budget
+      try {
+        await boardManager.drainAllCaches(SHUTDOWN_DRAIN_TIMEOUT_MS);
+      } catch {
+        // Best-effort disposal & drain
       }
+
+      // Drain active finalizations cleanly (bounded 2s timeout)
       if (activeFinalizations.size > 0) {
         await Promise.race([
           Promise.allSettled(Array.from(activeFinalizations)),

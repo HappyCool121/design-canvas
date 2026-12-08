@@ -708,12 +708,23 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
     fs.writeFileSync(wsImg, tinyPng);
 
     const mgr = new BoardManager({ rootDir: root });
-    const storageBoard = mgr.createBoard({ name: "Storage Bounded Board", workspaceId: "ws-p106", workspacePath: null });
+    const siblingBoard = mgr.createBoard({ name: "Sibling Storage Board", workspaceId: "ws-p106", workspacePath: null });
+    const siblingImg = path.join(root, "boards", siblingBoard.id, "sibling-secret.png");
+    fs.writeFileSync(siblingImg, tinyPng);
 
-    // Storage-only board has default allowedImportRoots = [rootDir], blocking outsideDir imports
+    const storageBoard = mgr.createBoard({ name: "Storage Bounded Board", workspaceId: "ws-p106", workspacePath: null });
+    const ownImg = path.join(root, "boards", storageBoard.id, "own.png");
+    fs.writeFileSync(ownImg, tinyPng);
+
+    // P1-06: Storage-only board has default allowedImportRoots = [dataDir], blocking outsideDir AND sibling boards!
     await expect(
       storageBoard.store.addImageNodeFromPath({ filePath: outsideImg }),
     ).rejects.toThrow(/outside allowed/i);
+    await expect(
+      storageBoard.store.addImageNodeFromPath({ filePath: siblingImg }),
+    ).rejects.toThrow(/outside allowed/i);
+    const ownImported = await storageBoard.store.addImageNodeFromPath({ filePath: ownImg });
+    expect(ownImported.type).toBe("image");
 
     // Materializing to wsDir updates allowedImportRoots to [canonicalWsPath]
     mgr.materializeBoardToFile(storageBoard.id, {
@@ -731,5 +742,269 @@ describe("BoardManager (workspace-aware multi-board store)", () => {
     await mgr.drainAllCaches(1000);
     expect(storageBoard.store.isDisposed()).toBe(true);
     expect(storageBoard.snapshotCache.isDisposed()).toBe(true);
+  });
+
+  it("R4 P1-02: pathless duplicate-ID copy WITH shared node ID and equal currentVersion/baseVersion isolates into detached_conflict without touching File 1", () => {
+    const root = makeTempDir("dc-boards-r4-p102-");
+    const wsDir = makeTempDir("dc-ws-r4-p102-");
+    const mgr = new BoardManager({ rootDir: root });
+
+    const ensured = mgr.ensureWorkspaceBoard({
+      workspaceId: "ws-r4-p102",
+      workspacePath: wsDir,
+      relativePath: ".orca/file1.canvas.json",
+      autoExclude: false,
+    });
+    const sharedNode = ensured.board.store.addNoteNode({
+      title: "Shared Node Original",
+      content: "File 1 original body",
+      x: 10,
+      y: 10,
+    });
+    const file1Doc = ensured.board.store.getCanvas();
+    const file1DiskBefore = fs.readFileSync(ensured.absolutePath, "utf-8");
+
+    // Copied file keeps the EXACT same embedded board ID, currentVersion, AND shares sharedNode.id,
+    // while differing in content (passing baseVersion === live.currentVersion just like a real Custom Editor frame!).
+    const copiedDoc = structuredClone(file1Doc);
+    copiedDoc.name = "Copied File 2";
+    const copiedNote = copiedDoc.nodes.find((n) => n.id === sharedNode.id);
+    if (copiedNote && copiedNote.type === "note") {
+      copiedNote.content = "Edited in File 2 copy";
+    }
+
+    const result = mgr.attachEditorDocument({
+      boardId: file1Doc.id,
+      document: copiedDoc,
+      baseVersion: file1Doc.currentVersion,
+      workspaceId: "ws-r4-p102",
+      workspacePath: wsDir,
+      clientId: "frame-copy-with-shared-node",
+    });
+
+    expect(result.status).toBe("detached_conflict");
+    expect(result.attachStatus).toBe("detached_conflict");
+    expect(result.fileBacked).toBe(false);
+    expect(result.board.id).toMatch(/^detached_/);
+    expect(result.board.record.filePath).toBeNull();
+    expect(result.board.store.getCanvas().name).toBe("Copied File 2");
+
+    // File 1 in memory and on disk MUST remain completely untouched
+    expect(ensured.board.store.getCanvas().name).toBe(file1Doc.name);
+    const liveNote = ensured.board.store.getNode(sharedNode.id);
+    expect(liveNote?.type === "note" ? liveNote.content : null).toBe("File 1 original body");
+    expect(fs.readFileSync(ensured.absolutePath, "utf-8")).toBe(file1DiskBefore);
+  });
+
+  it("R4 P1-05: soft-unlinked board ID is reserved against hijack by other files, original file reclaims it, and purgeData purges unlinked tombstone + data dir", async () => {
+    const root = makeTempDir("dc-boards-r4-p105-");
+    const wsDir = makeTempDir("dc-ws-r4-p105-");
+    const mgr = new BoardManager({ rootDir: root });
+
+    const ensured = mgr.ensureWorkspaceBoard({
+      workspaceId: "ws-r4-p105",
+      workspacePath: wsDir,
+      relativePath: ".orca/original.canvas.json",
+      autoExclude: false,
+    });
+    const origId = ensured.board.id;
+    const origPath = ensured.absolutePath;
+    const origDataDir = path.join(root, "boards", origId);
+    ensured.board.store.addNoteNode({ title: "Original Retained Note", content: "Keep private", x: 0, y: 0 });
+    const origDocOnDisk = JSON.parse(fs.readFileSync(origPath, "utf-8")) as Record<string, unknown>;
+
+    // Soft unlink (purgeData: false) -> reserves origId in dismissedBoards while keeping boards/<origId>
+    const softDel = mgr.deleteBoard(origId);
+    expect(softDel.deleted).toBe(true);
+    expect(fs.existsSync(origDataDir)).toBe(true);
+
+    // Create a DIFFERENT physical file carrying the SAME embedded origId
+    const impostorPath = path.join(wsDir, ".orca", "impostor.canvas.json");
+    fs.writeFileSync(
+      impostorPath,
+      JSON.stringify({
+        id: origId,
+        name: "Impostor Board",
+        nodes: [],
+        groups: [],
+        threads: [],
+      }),
+      "utf-8",
+    );
+
+    // Discovery of impostor MUST NOT hijack origId or read Original Retained Note!
+    mgr.discoverWorkspaceBoards("ws-r4-p105", wsDir);
+    const impostorSummary = mgr.listBoards("ws-r4-p105").find((b) => b.filePath === fs.realpathSync(impostorPath));
+    expect(impostorSummary).toBeDefined();
+    expect(impostorSummary!.id).not.toBe(origId);
+    expect(mgr.resolveBoard(impostorSummary!.id).store.getCanvas().nodes).toHaveLength(0);
+
+    // Explicit attach of a third file with origId MUST ALSO mint a distinct ID
+    const impostor2Path = path.join(wsDir, ".orca", "impostor2.canvas.json");
+    fs.writeFileSync(
+      impostor2Path,
+      JSON.stringify({ id: origId, name: "Impostor 2", nodes: [], groups: [], threads: [] }),
+      "utf-8",
+    );
+    const impostor2Attach = mgr.attachEditorDocument({
+      boardId: origId,
+      document: { id: origId, name: "Impostor 2", nodes: [], groups: [], threads: [] },
+      workspaceId: "ws-r4-p105",
+      workspacePath: wsDir,
+      filePath: impostor2Path,
+    });
+    expect(impostor2Attach.board.id).not.toBe(origId);
+
+    // Original file reattaches and reclaims origId with its intact retained store!
+    const reclaimed = mgr.attachEditorDocument({
+      document: origDocOnDisk,
+      workspaceId: "ws-r4-p105",
+      workspacePath: wsDir,
+      filePath: origPath,
+    });
+    expect(reclaimed.board.id).toBe(origId);
+    expect(reclaimed.board.store.getCanvas().nodes.map((n) => n.title)).toEqual(["Original Retained Note"]);
+
+    // Now soft-unlink again, restart manager, and explicitly purge the UNLINKED tombstone by origId!
+    expect(mgr.deleteBoard(origId).deleted).toBe(true);
+    expect(fs.existsSync(origDataDir)).toBe(true);
+
+    const mgrAfterRestart = new BoardManager({ rootDir: root });
+    const purgedAfterUnlink = mgrAfterRestart.deleteBoard(origId, { purgeData: true });
+    expect(purgedAfterUnlink.deleted).toBe(true);
+    expect(fs.existsSync(origDataDir)).toBe(false);
+
+    // Purging a second time returns deleted: false
+    expect(mgrAfterRestart.deleteBoard(origId, { purgeData: true }).deleted).toBe(false);
+  });
+
+  it("R4 P1-05: detached conflict board stores assets under standard boards/<detachedId> layout so reopening after restart preserves asset reads", async () => {
+    const root = makeTempDir("dc-boards-r4-detached-");
+    const wsDir = makeTempDir("dc-ws-r4-detached-");
+    const mgr = new BoardManager({ rootDir: root });
+
+    const ensured = mgr.ensureWorkspaceBoard({
+      workspaceId: "ws-r4-det",
+      workspacePath: wsDir,
+      relativePath: ".orca/file1.canvas.json",
+      autoExclude: false,
+    });
+    ensured.board.store.addNoteNode({ title: "File 1 Note", content: "Original", x: 0, y: 0 });
+    const file1Doc = ensured.board.store.getCanvas();
+
+    // Pathless conflicting attach creates a detached board under boards/<detachedId>
+    const detachedRes = mgr.attachEditorDocument({
+      boardId: file1Doc.id,
+      document: { id: file1Doc.id, name: "Detached Copy", currentVersion: file1Doc.currentVersion, nodes: [], groups: [], threads: [] },
+      workspaceId: "ws-r4-det",
+      workspacePath: wsDir,
+      clientId: "frame-detached-media",
+    });
+    expect(detachedRes.attachStatus).toBe("detached_conflict");
+    const detachedId = detachedRes.board.id;
+    expect(fs.existsSync(path.join(root, "boards", detachedId))).toBe(true);
+    expect(fs.existsSync(path.join(root, "detached", detachedId))).toBe(false);
+
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const imgNode = await detachedRes.board.store.addImageNodeFromBuffer({
+      buffer: tinyPng,
+      filename: "detached-pic.png",
+      mimeType: "image/png",
+      title: "Detached Image",
+    });
+
+    // Simulate Orca's native session saving the detached document to File 2 on disk
+    const savedDoc = detachedRes.board.store.getCanvas();
+    const file2Path = path.join(wsDir, ".orca", "file2-saved.canvas.json");
+    fs.writeFileSync(file2Path, JSON.stringify(savedDoc, null, 2) + "\n", "utf-8");
+
+    // Restart BoardManager and reopen File 2 -> asset bytes remain 100% readable!
+    const mgrRestart = new BoardManager({ rootDir: root });
+    const reopened = mgrRestart.attachEditorDocument({
+      document: savedDoc,
+      workspaceId: "ws-r4-det",
+      workspacePath: wsDir,
+      filePath: file2Path,
+    });
+    expect(reopened.board.id).toBe(detachedId);
+    const assetName = path.basename(imgNode.assetUrl);
+    const readBack = reopened.board.store.readContainedAssetBuffer(assetName);
+    expect(readBack.buffer.equals(tinyPng)).toBe(true);
+  });
+
+  it("R4 P1-03: persists lastKnownFileHash across restart to detect deleted backing files AND reconciles explicit externalMerge cleanly", () => {
+    const root = makeTempDir("dc-boards-r4-p103-");
+    const wsDir = makeTempDir("dc-ws-r4-p103-");
+    const mgr1 = new BoardManager({ rootDir: root });
+
+    const ensured = mgr1.ensureWorkspaceBoard({
+      workspaceId: "ws-r4-p103",
+      workspacePath: wsDir,
+      relativePath: ".orca/design.canvas.json",
+      autoExclude: false,
+    });
+    const boardId = ensured.board.id;
+    const filePath = ensured.absolutePath;
+    ensured.board.store.addNoteNode({ title: "Live V2", content: "v2", x: 0, y: 0 });
+    const liveBeforeExternal = ensured.board.store.getCanvas();
+
+    // 1. External edit on disk + explicit 3-way externalMerge reconciles hash instead of wedging on stale_rejected
+    const externalDiskDoc = { ...liveBeforeExternal, name: "External Disk Rename" };
+    fs.writeFileSync(filePath, JSON.stringify(externalDiskDoc, null, 2) + "\n", "utf-8");
+
+    const mergedDoc = {
+      ...externalDiskDoc,
+      nodes: [
+        ...externalDiskDoc.nodes,
+        {
+          id: "merged-local-node",
+          type: "note" as const,
+          title: "Preserved Local Edit",
+          description: "",
+          content: "3-way merged",
+          color: "emerald" as const,
+          x: 200,
+          y: 0,
+          width: 240,
+          height: 160,
+          zIndex: 2,
+          createdBy: "human" as const,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    };
+    const mergeRes = mgr1.attachEditorDocument({
+      boardId,
+      document: mergedDoc,
+      baseVersion: liveBeforeExternal.currentVersion,
+      workspaceId: "ws-r4-p103",
+      workspacePath: wsDir,
+      filePath,
+      externalMerge: true,
+    });
+    expect(mergeRes.status).toBe("hydrated");
+    expect(mgr1.getFileWriteError(boardId)).toBeNull();
+    const diskAfterMerge = JSON.parse(fs.readFileSync(filePath, "utf-8")) as {
+      name: string;
+      nodes: Array<{ title: string }>;
+    };
+    expect(diskAfterMerge.name).toBe("External Disk Rename");
+    expect(diskAfterMerge.nodes.map((n) => n.title)).toContain("Preserved Local Edit");
+    // Subsequent pre-flight check passes cleanly because lastKnownFileHash was reconciled!
+    expect(() => mgr1.assertBackingFileClean(boardId)).not.toThrow();
+
+    // 2. Delete backing file on disk, restart BoardManager -> persisted lastKnownFileHash catches deletion!
+    fs.rmSync(filePath, { force: true });
+    const mgrAfterRestart = new BoardManager({ rootDir: root });
+    const reloaded = mgrAfterRestart.resolveBoard(boardId);
+    expect(reloaded.lastKnownFileHash).not.toBeNull();
+    expect(() => mgrAfterRestart.assertBackingFileClean(boardId)).toThrow(/moved or deleted on disk/i);
+    reloaded.store.addNoteNode({ title: "Should Not Recreate After Restart", content: "", x: 0, y: 0 });
+    expect(fs.existsSync(filePath)).toBe(false);
+    expect(mgrAfterRestart.getFileWriteError(boardId)).toMatch(/moved or deleted on disk/i);
   });
 });
