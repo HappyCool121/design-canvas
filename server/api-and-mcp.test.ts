@@ -1170,4 +1170,158 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
     expect(outOfScopePatch.isError).toBe(true);
     expect((outOfScopePatch.content as Array<{ text: string }>)[0].text).toContain("SANDBOX_WRITE_DENIED");
   });
+
+  it("P2-04: stdio proxy forwards list_boards, get_canvas, inspect_node, update_node, update_group, and revert_version through authenticated HTTP MCP with server-side alias resolution", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-stdio-p204-test-"));
+    const boardManager = new BoardManager({ rootDir: dataDir });
+    const boardSpec = boardManager.createBoard({
+      boardId: "board_p204_spec",
+      name: "Spec Board",
+      setActive: false,
+    });
+    const otherBoard = boardManager.createBoard({
+      boardId: "board_p204_other",
+      name: "Other Board",
+      setActive: false,
+    });
+
+    const pngBytes = await sharp({
+      create: { width: 120, height: 80, channels: 4, background: { r: 99, g: 102, b: 241, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const imgNode = await boardSpec.store.addImageNodeFromBuffer({
+      buffer: pngBytes,
+      filename: "card.png",
+      mimeType: "image/png",
+      title: "Hero Image",
+    });
+    const noteInScope = boardSpec.store.addNoteNode({
+      title: "Hero Copy",
+      content: "Original copy",
+      x: 10,
+      y: 10,
+    });
+    const noteOutOfScope = boardSpec.store.addNoteNode({
+      title: "Footer Copy",
+      content: "Do not touch",
+      x: 400,
+      y: 10,
+    });
+    const heroGroup = boardSpec.store.addGroup({
+      title: "Hero Group",
+      description: "Initial group context",
+      nodeIds: [imgNode.id, noteInScope.id],
+    });
+    const heroSession = boardSpec.store.createFocusSession({
+      name: "HeroFocus",
+      nodeIds: [imgNode.id, noteInScope.id],
+      groupIds: [heroGroup.id],
+      restrictionMode: "write-scoped",
+    });
+
+    const appInst = createCanvasApp({ boardManager, serveStaticDist: false });
+    await new Promise<void>((resolve) => appInst.httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = appInst.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    cleanups.push(async () => {
+      await appInst.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const signedCap = appInst.issueScopedCapability({
+      role: "agent",
+      boardId: boardSpec.id,
+      focusSessionId: heroSession.id,
+      agentName: "stdio-p204-agent",
+    });
+
+    const scopedUrl = `${baseUrl}/mcp/${encodeURIComponent(heroSession.id)}?board=${encodeURIComponent(boardSpec.id)}&cap=${encodeURIComponent(signedCap)}`;
+    const cfg = resolveStdioConfig([], { DESIGN_CANVAS_URL: scopedUrl });
+    expect(cfg.capabilityToken).toBe(signedCap);
+
+    const proxiedServer = createProxiedMcpServer(cfg.actor, {
+      defaultBoardId: cfg.boardId,
+      serverUrl: cfg.serverUrl,
+      mcpEndpointUrl: cfg.mcpEndpointUrl,
+      capabilityToken: cfg.capabilityToken,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test-p204-client", version: "1.0.0" });
+    await Promise.all([proxiedServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+    cleanups.push(async () => {
+      await mcpClient.close().catch(() => {});
+      await proxiedServer.close().catch(() => {});
+    });
+
+    // 1. list_boards forwards through HTTP MCP and returns hard-bound server registry view
+    const listRes = await mcpClient.callTool({ name: "list_boards", arguments: {} });
+    expect(listRes.isError).toBeFalsy();
+    const listPayload = JSON.parse((listRes.content as Array<{ text: string }>)[0].text) as {
+      isBoardHardBound: boolean;
+      boundBoardId: string;
+      boards: Array<{ id: string }>;
+    };
+    expect(listPayload.isBoardHardBound).toBe(true);
+    expect(listPayload.boundBoardId).toBe(boardSpec.id);
+    expect(listPayload.boards.map((b) => b.id)).toEqual([boardSpec.id]);
+
+    // 2. get_canvas resolves normalized board alias ("board:p204:spec" -> "board_p204_spec") server-side!
+    const canvasRes = await mcpClient.callTool({
+      name: "get_canvas",
+      arguments: { boardId: "board:p204:spec" },
+    });
+    expect(canvasRes.isError).toBeFalsy();
+    const canvasText = (canvasRes.content as Array<{ text: string }>)[0].text;
+    expect(canvasText).toContain("Spec Board");
+    expect(canvasText).toContain("Hero Copy");
+
+    // 3. inspect_node forwards through HTTP MCP and preserves annotated PNG image block
+    const inspectRes = await mcpClient.callTool({
+      name: "inspect_node",
+      arguments: { nodeId: imgNode.id, includePins: true, boardId: "board:p204:spec" },
+    });
+    expect(inspectRes.isError).toBeFalsy();
+    const inspectParts = inspectRes.content as Array<{ type: string; text?: string; mimeType?: string }>;
+    expect(inspectParts[0].type).toBe("text");
+    expect(inspectParts[0].text).toContain("Hero Image");
+    expect(inspectParts.some((p) => p.type === "image" && p.mimeType === "image/png")).toBe(true);
+
+    // 4. update_node & update_group succeed in-scope and reject out-of-scope / cross-board
+    const updateNoteRes = await mcpClient.callTool({
+      name: "update_node",
+      arguments: { nodeId: noteInScope.id, content: "Updated via HTTP MCP", boardId: "board:p204:spec" },
+    });
+    expect(updateNoteRes.isError).toBeFalsy();
+    const editedVersion = boardSpec.store.getCanvas().currentVersion;
+
+    const outOfScopeUpdate = await mcpClient.callTool({
+      name: "update_node",
+      arguments: { nodeId: noteOutOfScope.id, content: "Blocked edit" },
+    });
+    expect(outOfScopeUpdate.isError).toBe(true);
+    expect((outOfScopeUpdate.content as Array<{ text: string }>)[0].text).toContain("SANDBOX_WRITE_DENIED");
+
+    const crossBoardUpdate = await mcpClient.callTool({
+      name: "update_node",
+      arguments: { boardId: otherBoard.id, nodeId: noteInScope.id, content: "Cross-board blocked" },
+    });
+    expect(crossBoardUpdate.isError).toBe(true);
+    expect((crossBoardUpdate.content as Array<{ text: string }>)[0].text).toContain("SANDBOX_ESCAPE_DENIED");
+
+    const updateGroupRes = await mcpClient.callTool({
+      name: "update_group",
+      arguments: { groupId: heroGroup.id, description: "Updated group context via HTTP MCP" },
+    });
+    expect(updateGroupRes.isError).toBeFalsy();
+    expect(boardSpec.store.getGroup(heroGroup.id)?.description).toBe("Updated group context via HTTP MCP");
+
+    // 5. revert_version forwards through HTTP MCP (surgical succeeds in-scope; full revert rejected by sandbox)
+    const surgicalRevert = await mcpClient.callTool({
+      name: "revert_version",
+      arguments: { version: editedVersion, mode: "surgical" },
+    });
+    expect(surgicalRevert.isError).toBeFalsy();
+    expect((boardSpec.store.getNode(noteInScope.id) as { content?: string })?.content).toBe("Original copy");
+  });
 });

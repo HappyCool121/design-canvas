@@ -582,7 +582,8 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
       clientId: "stale-tab",
       baseVersion: 2,
       document: { ...beforeAttachDoc, name: "Stale Overwrite Attempt" } as unknown as Record<string, unknown>,
-    })) as { document: { name: string; currentVersion: number } };
+    })) as { attachStatus?: string; document: { name: string; currentVersion: number } };
+    assert.equal(staleAttachRes.attachStatus, "stale_rejected");
     assert.equal(staleAttachRes.document.currentVersion, liveV3.currentVersion);
     assert.equal(staleAttachRes.document.name, "Multi-Tab Live Board");
 
@@ -645,7 +646,7 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
     assert.equal(expiredReadRes.expired, true);
     assert.equal(expiredReadRes.base64, "");
 
-    // M2: canvas.preview.srcdoc returns totalBytes and omittedAssets within 700 KiB cap
+    // M2 & P2-02: canvas.preview.srcdoc returns totalBytes/omittedAssets within cap and validates expectedRevision
     const previewNode = (await worker.request("canvas.rpc", {
       boardId: summary.activeBoardId,
       action: "createWebPreview",
@@ -653,14 +654,152 @@ test("enforces read-only attach, exact editor materialization, scoped launch & b
         title: "Srcdoc Budget Test",
         source: { kind: "html", html: `<img src="${okNode.assetUrl}" />` },
       },
-    })) as { id: string };
+    })) as { id: string; revision: number };
     const srcdocRes = (await worker.request("canvas.preview.srcdoc", {
       boardId: summary.activeBoardId,
       nodeId: previewNode.id,
+      expectedRevision: previewNode.revision,
     })) as { html: string; revision: number; totalBytes?: number; omittedAssets?: number };
     assert.ok(srcdocRes.html.includes("data:image/png;base64,"));
     assert.ok(typeof srcdocRes.totalBytes === "number" && srcdocRes.totalBytes <= 700 * 1024);
     assert.equal(srcdocRes.omittedAssets, 0);
+
+    let revMismatchErr: string | null = null;
+    try {
+      await worker.request("canvas.preview.srcdoc", {
+        boardId: summary.activeBoardId,
+        nodeId: previewNode.id,
+        expectedRevision: previewNode.revision + 99,
+      });
+    } catch (err) {
+      revMismatchErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(
+      revMismatchErr && /PREVIEW_REVISION_MISMATCH/.test(revMismatchErr),
+      `Expected PREVIEW_REVISION_MISMATCH, got: ${revMismatchErr}`,
+    );
+
+    // P2-06: Terminal launched for Focus Session Beta refuses single-pin send from Focus Session Alpha
+    // EVEN WHEN focusSessionRef is omitted, while accepting Beta's own pin without focusSessionRef!
+    const betaPin = (await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "createThread",
+      payload: {
+        anchor: { kind: "node-point", nodeId: nodeSessionB.id, nx: 0.5, ny: 0.5 },
+        body: "Beta Feedback Pin",
+      },
+    })) as { id: string };
+    const sendsBeforeBoundCheck = host.callsOf("terminal.sendText").length;
+    const crossSessionOmittedRef = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-focus-1",
+      boardId: createdStorage.id,
+      threadId: alphaPin.id,
+    })) as { accepted: boolean };
+    assert.equal(crossSessionOmittedRef.accepted, false);
+    assert.equal(host.callsOf("terminal.sendText").length, sendsBeforeBoundCheck);
+
+    const sameSessionOmittedRef = (await worker.request("orca.sendToAgent", {
+      terminalId: "term-focus-1",
+      boardId: createdStorage.id,
+      threadId: betaPin.id,
+    })) as { accepted: boolean };
+    assert.equal(sameSessionOmittedRef.accepted, true);
+    assert.equal(host.callsOf("terminal.sendText").length, sendsBeforeBoundCheck + 1);
+
+    // P2-08: renameCanvas & updateFocusSession enforce expectedVersion
+    const preVersionDoc = (await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "getCanvas",
+    })) as { currentVersion: number };
+    assert.ok(preVersionDoc.currentVersion >= 2);
+    let renameConflictErr: string | null = null;
+    try {
+      await worker.request("canvas.rpc", {
+        boardId: createdStorage.id,
+        action: "renameCanvas",
+        payload: { name: "Stale Rename", expectedVersion: 1 },
+      });
+    } catch (err) {
+      renameConflictErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(renameConflictErr && /VERSION_CONFLICT/.test(renameConflictErr));
+
+    let focusConflictErr: string | null = null;
+    try {
+      await worker.request("canvas.rpc", {
+        boardId: createdStorage.id,
+        action: "updateFocusSession",
+        payload: { ref: betaSession.id, patch: { note: "Stale note", expectedVersion: 1 } },
+      });
+    } catch (err) {
+      focusConflictErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(focusConflictErr && /VERSION_CONFLICT/.test(focusConflictErr));
+
+    // P1-02 & P1-03: Pathless duplicate-ID attach isolates into detached_conflict without touching File 1,
+    // and external disk edit causes mutating canvas.rpc to throw BEFORE committing in memory!
+    const file1Path = path.join(wsDir, openedEd.filePath!);
+    const file1BeforeDisk = fs.readFileSync(file1Path, "utf-8");
+    const file1Live = (await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "getCanvas",
+    })) as { id: string; currentVersion: number; nodes: Array<{ id: string }> };
+
+    const detachedAttach = (await worker.request("canvas.attach", {
+      boardId: file1Live.id,
+      clientId: "pathless-dup-frame",
+      document: {
+        id: file1Live.id,
+        name: "Foreign Duplicate File",
+        currentVersion: file1Live.currentVersion,
+        nodes: [
+          {
+            id: "foreign-only-node",
+            type: "note",
+            title: "Foreign Note",
+            description: "",
+            content: "Must stay isolated",
+            color: "amber",
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 140,
+            zIndex: 1,
+            createdBy: "human",
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+        groups: [],
+        threads: [],
+      },
+    })) as { boardId: string; fileBacked: boolean; attachStatus?: string };
+    assert.equal(detachedAttach.attachStatus, "detached_conflict");
+    assert.equal(detachedAttach.fileBacked, false);
+    assert.ok(detachedAttach.boardId.startsWith("detached_"));
+    assert.equal(fs.readFileSync(file1Path, "utf-8"), file1BeforeDisk);
+
+    // Externally edit File 1 on disk -> mutating canvas.rpc MUST reject pre-flight BEFORE committing
+    const externalModifiedBytes = JSON.stringify({ ...file1Live, name: "External Disk Edit" }, null, 2) + "\n";
+    fs.writeFileSync(file1Path, externalModifiedBytes, "utf-8");
+    const versionBeforeFailedMutation = file1Live.currentVersion;
+    let dirtyFileErr: string | null = null;
+    try {
+      await worker.request("canvas.rpc", {
+        boardId: createdStorage.id,
+        action: "createNote",
+        payload: { title: "Should Fail Pre-Flight", content: "", x: 0, y: 0 },
+      });
+    } catch (err) {
+      dirtyFileErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(dirtyFileErr && /changed externally on disk/i.test(dirtyFileErr), `Got: ${dirtyFileErr}`);
+    assert.equal(fs.readFileSync(file1Path, "utf-8"), externalModifiedBytes);
+    const afterFailedMutation = (await worker.request("canvas.rpc", {
+      boardId: createdStorage.id,
+      action: "getCanvas",
+    })) as { currentVersion: number };
+    assert.equal(afterFailedMutation.currentVersion, versionBeforeFailedMutation);
 
     assert.deepEqual(worker.refusals, []);
   } finally {
