@@ -49,9 +49,9 @@ const SERVER_UNREACHABLE_MSG =
 
 const UPLOAD_CHUNK_BYTES = 384 * 1024; // ~512 KiB base64 JSON per chunk (well below 1 MiB limit)
 
-async function safeFetch(url: string, init?: RequestInit): Promise<Response> {
+async function safeFetch(url: string, init?: RequestInit, boardId?: string): Promise<Response> {
   try {
-    return await fetch(withBoardQuery(url), init);
+    return await fetch(withBoardQuery(url, boardId), init);
   } catch {
     throw new Error(SERVER_UNREACHABLE_MSG);
   }
@@ -71,24 +71,28 @@ async function parseErrorMessage(res: Response, fallback: string): Promise<strin
   return text;
 }
 
-function orcaAuthHeaders(): Record<string, string> {
+function orcaAuthHeaders(boardId?: string): Record<string, string> {
   const token = getOrcaBridgeToken();
   const headers: Record<string, string> = {};
   if (token) headers["X-Orca-Bridge-Token"] = token;
-  const boardId = getActiveBoardId();
-  if (boardId) headers["X-Canvas-Board"] = boardId;
+  const resolvedBoardId = boardId ?? getActiveBoardId();
+  if (resolvedBoardId) headers["X-Canvas-Board"] = resolvedBoardId;
   return headers;
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await safeFetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...orcaAuthHeaders(),
-      ...(init?.headers || {}),
+async function requestJson<T>(url: string, init?: RequestInit, boardId?: string): Promise<T> {
+  const res = await safeFetch(
+    url,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...orcaAuthHeaders(boardId),
+        ...(init?.headers || {}),
+      },
     },
-  });
+    boardId,
+  );
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res, `HTTP ${res.status}`));
   }
@@ -106,7 +110,11 @@ function stripUndefinedDeep<T>(value: T): T {
   return out as T;
 }
 
-async function pluginRpc<T>(action: string, payload?: Record<string, unknown>): Promise<T> {
+async function pluginRpc<T>(
+  action: string,
+  payload?: Record<string, unknown>,
+  boardId?: string,
+): Promise<T> {
   const orca = getOrcaFrame();
   if (!orca?.plugin) {
     throw new Error("Orca plugin bridge is unavailable");
@@ -114,7 +122,7 @@ async function pluginRpc<T>(action: string, payload?: Record<string, unknown>): 
   return (await orca.plugin.request(
     "canvas.rpc",
     stripUndefinedDeep({
-      boardId: getActiveBoardId() ?? undefined,
+      boardId: boardId ?? getActiveBoardId() ?? undefined,
       action,
       payload: payload ?? {},
     }),
@@ -133,17 +141,21 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
 
 // ==================== Canvas Document ====================
 
-export function fetchCanvas(): Promise<CanvasDocument> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasDocument>("getCanvas");
-  return requestJson<CanvasDocument>("/api/canvas");
+export function fetchCanvas(boardId?: string): Promise<CanvasDocument> {
+  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasDocument>("getCanvas", undefined, boardId);
+  return requestJson<CanvasDocument>("/api/canvas", undefined, boardId);
 }
 
-export function renameCanvas(name: string): Promise<CanvasDocument> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasDocument>("renameCanvas", { name });
-  return requestJson<CanvasDocument>("/api/canvas", {
-    method: "PATCH",
-    body: JSON.stringify({ name }),
-  });
+export function renameCanvas(name: string, boardId?: string): Promise<CanvasDocument> {
+  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasDocument>("renameCanvas", { name }, boardId);
+  return requestJson<CanvasDocument>(
+    "/api/canvas",
+    {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    },
+    boardId,
+  );
 }
 
 export async function uploadMediaFile(params: {
@@ -152,42 +164,55 @@ export async function uploadMediaFile(params: {
   y?: number;
   title?: string;
   description?: string;
+  boardId?: string;
 }): Promise<ImageNode | VideoNode> {
+  const targetBoardId = params.boardId ?? getActiveBoardId() ?? undefined;
   if (isOrcaIsolatedFrame()) {
     const orca = getOrcaFrame();
     if (!orca?.plugin) throw new Error("Orca plugin bridge is unavailable");
     const buffer = new Uint8Array(await params.file.arrayBuffer());
     const totalChunks = Math.max(1, Math.ceil(buffer.byteLength / UPLOAD_CHUNK_BYTES));
-    const { uploadId } = (await orca.plugin.request(
-      "canvas.upload.start",
-      stripUndefinedDeep({
-        boardId: getActiveBoardId() || "default",
-        filename: params.file.name || "uploaded-media",
-        mimeType: params.file.type || undefined,
-        totalBytes: buffer.byteLength,
-        totalChunks,
-        x: params.x !== undefined ? Math.round(params.x) : undefined,
-        y: params.y !== undefined ? Math.round(params.y) : undefined,
-        title: params.title,
-        description: params.description,
-      }),
-    )) as { uploadId: string };
+    let uploadId: string | null = null;
+    try {
+      const started = (await orca.plugin.request(
+        "canvas.upload.start",
+        stripUndefinedDeep({
+          boardId: targetBoardId || "default",
+          filename: params.file.name || "uploaded-media",
+          mimeType: params.file.type || undefined,
+          totalBytes: buffer.byteLength,
+          totalChunks,
+          x: params.x !== undefined ? Math.round(params.x) : undefined,
+          y: params.y !== undefined ? Math.round(params.y) : undefined,
+          title: params.title,
+          description: params.description,
+        }),
+      )) as { uploadId: string };
+      uploadId = started.uploadId;
 
-    for (let i = 0; i < totalChunks; i++) {
-      const start = i * UPLOAD_CHUNK_BYTES;
-      const slice = buffer.subarray(start, Math.min(buffer.byteLength, start + UPLOAD_CHUNK_BYTES));
-      await orca.plugin.request("canvas.upload.chunk", {
-        uploadId,
-        index: i,
-        base64: uint8ArrayToBase64(slice),
-      });
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * UPLOAD_CHUNK_BYTES;
+        const slice = buffer.subarray(start, Math.min(buffer.byteLength, start + UPLOAD_CHUNK_BYTES));
+        await orca.plugin.request("canvas.upload.chunk", {
+          uploadId,
+          index: i,
+          base64: uint8ArrayToBase64(slice),
+        });
+      }
+
+      const uploaded = (await orca.plugin.request(
+        "canvas.upload.finish",
+        { uploadId },
+        { timeoutMs: 60_000 },
+      )) as ImageNode | VideoNode;
+      uploadId = null;
+      return uploaded;
+    } catch (err) {
+      if (uploadId) {
+        void orca.plugin.request("canvas.upload.cancel", { uploadId }).catch(() => {});
+      }
+      throw err;
     }
-
-    return (await orca.plugin.request(
-      "canvas.upload.finish",
-      { uploadId },
-      { timeoutMs: 60_000 },
-    )) as ImageNode | VideoNode;
   }
 
   const formData = new FormData();
@@ -197,11 +222,15 @@ export async function uploadMediaFile(params: {
   if (params.title) formData.append("title", params.title);
   if (params.description) formData.append("description", params.description);
 
-  const res = await safeFetch("/api/assets/upload", {
-    method: "POST",
-    headers: orcaAuthHeaders(),
-    body: formData,
-  });
+  const res = await safeFetch(
+    "/api/assets/upload",
+    {
+      method: "POST",
+      headers: orcaAuthHeaders(targetBoardId),
+      body: formData,
+    },
+    targetBoardId,
+  );
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res, `Upload failed (${res.status})`));
   }
@@ -210,73 +239,112 @@ export async function uploadMediaFile(params: {
 
 export const uploadImageFile = uploadMediaFile;
 
-export function createNoteNode(params: {
-  title?: string;
-  content?: string;
-  description?: string;
-  color?: NoteColor;
-  x: number;
-  y: number;
-  width?: number;
-  height?: number;
-}): Promise<NoteNode> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<NoteNode>("createNote", params as Record<string, unknown>);
-  return requestJson<NoteNode>("/api/nodes", {
-    method: "POST",
-    body: JSON.stringify({
-      type: "note",
-      createdBy: "human",
-      ...params,
-    }),
-  });
+export function createNoteNode(
+  params: {
+    title?: string;
+    content?: string;
+    description?: string;
+    color?: NoteColor;
+    x: number;
+    y: number;
+    width?: number;
+    height?: number;
+  },
+  boardId?: string,
+): Promise<NoteNode> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<NoteNode>("createNote", params as Record<string, unknown>, boardId);
+  }
+  return requestJson<NoteNode>(
+    "/api/nodes",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        type: "note",
+        createdBy: "human",
+        ...params,
+      }),
+    },
+    boardId,
+  );
 }
 
-export function createWebPreviewNode(params: {
-  source: WebPreviewSource;
-  title?: string;
-  description?: string;
-  viewportPreset?: ViewportPreset;
-  viewportWidth?: number;
-  viewportHeight?: number;
-  x?: number;
-  y?: number;
-  width?: number;
-  height?: number;
-}): Promise<WebPreviewNode> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<WebPreviewNode>("createWebPreview", params as Record<string, unknown>);
-  return requestJson<WebPreviewNode>("/api/nodes", {
-    method: "POST",
-    body: JSON.stringify({
-      type: "web-preview",
-      createdBy: "human",
-      ...params,
-    }),
-  });
+export function createWebPreviewNode(
+  params: {
+    source: WebPreviewSource;
+    title?: string;
+    description?: string;
+    viewportPreset?: ViewportPreset;
+    viewportWidth?: number;
+    viewportHeight?: number;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+  },
+  boardId?: string,
+): Promise<WebPreviewNode> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<WebPreviewNode>("createWebPreview", params as Record<string, unknown>, boardId);
+  }
+  return requestJson<WebPreviewNode>(
+    "/api/nodes",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        type: "web-preview",
+        createdBy: "human",
+        ...params,
+      }),
+    },
+    boardId,
+  );
 }
 
-export function patchNode(nodeId: string, patch: UpdateNodeInput): Promise<CanvasNode> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasNode>("patchNode", { nodeId, patch });
-  return requestJson<CanvasNode>(`/api/nodes/${encodeURIComponent(nodeId)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
+export function patchNode(
+  nodeId: string,
+  patch: UpdateNodeInput,
+  boardId?: string,
+): Promise<CanvasNode> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CanvasNode>("patchNode", { nodeId, patch }, boardId);
+  }
+  return requestJson<CanvasNode>(
+    `/api/nodes/${encodeURIComponent(nodeId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+    boardId,
+  );
 }
 
-export function removeNode(nodeId: string): Promise<void> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<void>("removeNode", { nodeId });
-  return requestJson<void>(`/api/nodes/${encodeURIComponent(nodeId)}`, {
-    method: "DELETE",
-  });
+export function removeNode(nodeId: string, boardId?: string): Promise<void> {
+  if (isOrcaIsolatedFrame()) return pluginRpc<void>("removeNode", { nodeId }, boardId);
+  return requestJson<void>(
+    `/api/nodes/${encodeURIComponent(nodeId)}`,
+    {
+      method: "DELETE",
+    },
+    boardId,
+  );
 }
 
 export function batchMoveNodes(
   moves: Array<{ id: string; x: number; y: number }>,
+  boardId?: string,
 ): Promise<{ nodes: CanvasNode[] }> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<{ nodes: CanvasNode[] }>("batchMoveNodes", { moves });
-  return requestJson<{ nodes: CanvasNode[] }>("/api/nodes/batch-move", {
-    method: "POST",
-    body: JSON.stringify({ moves }),
-  });
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<{ nodes: CanvasNode[] }>("batchMoveNodes", { moves }, boardId);
+  }
+  return requestJson<{ nodes: CanvasNode[] }>(
+    "/api/nodes/batch-move",
+    {
+      method: "POST",
+      body: JSON.stringify({ moves }),
+    },
+    boardId,
+  );
 }
 
 export function getNodeSnapshotUrl(
@@ -295,7 +363,10 @@ export function getNodeSnapshotUrl(
   return `/api/nodes/${encodeURIComponent(node.id)}/snapshot?${params.toString()}`;
 }
 
-export async function fetchPreviewSrcDoc(nodeId: string): Promise<{ html: string; revision: number }> {
+export async function fetchPreviewSrcDoc(
+  nodeId: string,
+  boardId?: string,
+): Promise<{ html: string; revision: number }> {
   const orca = getOrcaFrame();
   if (!orca?.plugin) {
     throw new Error("Orca plugin bridge is unavailable");
@@ -303,184 +374,291 @@ export async function fetchPreviewSrcDoc(nodeId: string): Promise<{ html: string
   return (await orca.plugin.request(
     "canvas.preview.srcdoc",
     stripUndefinedDeep({
-      boardId: getActiveBoardId() ?? undefined,
+      boardId: boardId ?? getActiveBoardId() ?? undefined,
       nodeId,
     }),
   )) as { html: string; revision: number };
 }
 
-export function createGroup(params: {
-  title?: string;
-  description?: string;
-  color?: GroupColor;
-  nodeIds?: string[];
-  x?: number;
-  y?: number;
-  width?: number;
-  height?: number;
-  collapsed?: boolean;
-}): Promise<CanvasGroup> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasGroup>("createGroup", params as Record<string, unknown>);
-  return requestJson<CanvasGroup>("/api/groups", {
-    method: "POST",
-    body: JSON.stringify({
-      createdBy: "human",
-      ...params,
-    }),
-  });
+export function createGroup(
+  params: {
+    title?: string;
+    description?: string;
+    color?: GroupColor;
+    nodeIds?: string[];
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    collapsed?: boolean;
+  },
+  boardId?: string,
+): Promise<CanvasGroup> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CanvasGroup>("createGroup", params as Record<string, unknown>, boardId);
+  }
+  return requestJson<CanvasGroup>(
+    "/api/groups",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        createdBy: "human",
+        ...params,
+      }),
+    },
+    boardId,
+  );
 }
 
-export function patchGroup(groupId: string, patch: UpdateGroupInput): Promise<CanvasGroup> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasGroup>("patchGroup", { groupId, patch });
-  return requestJson<CanvasGroup>(`/api/groups/${encodeURIComponent(groupId)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
+export function patchGroup(
+  groupId: string,
+  patch: UpdateGroupInput,
+  boardId?: string,
+): Promise<CanvasGroup> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CanvasGroup>("patchGroup", { groupId, patch }, boardId);
+  }
+  return requestJson<CanvasGroup>(
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+    boardId,
+  );
 }
 
-export function removeGroup(groupId: string, deleteMembers = false): Promise<void> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<void>("removeGroup", { groupId, deleteMembers });
+export function removeGroup(
+  groupId: string,
+  deleteMembers = false,
+  boardId?: string,
+): Promise<void> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<void>("removeGroup", { groupId, deleteMembers }, boardId);
+  }
   return requestJson<void>(
     `/api/groups/${encodeURIComponent(groupId)}?deleteMembers=${deleteMembers ? "true" : "false"}`,
     {
       method: "DELETE",
     },
+    boardId,
   );
 }
 
 // ==================== Named Focus Sessions ====================
 
-export function fetchFocusSessions(): Promise<{
+export function fetchFocusSessions(boardId?: string): Promise<{
   focusSessions: FocusSession[];
   activeFocusSessionId: string | null;
 }> {
-  if (isOrcaIsolatedFrame()) return pluginRpc("fetchFocusSessions");
-  return requestJson("/api/focus-sessions");
+  if (isOrcaIsolatedFrame()) return pluginRpc("fetchFocusSessions", undefined, boardId);
+  return requestJson("/api/focus-sessions", undefined, boardId);
 }
 
-export function createFocusSession(input: CreateFocusSessionInput): Promise<FocusSession> {
+export function createFocusSession(
+  input: CreateFocusSessionInput,
+  boardId?: string,
+): Promise<FocusSession> {
   if (isOrcaIsolatedFrame()) {
-    return pluginRpc<FocusSession>("createFocusSession", input as unknown as Record<string, unknown>);
+    return pluginRpc<FocusSession>(
+      "createFocusSession",
+      input as unknown as Record<string, unknown>,
+      boardId,
+    );
   }
-  return requestJson<FocusSession>("/api/focus-sessions", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return requestJson<FocusSession>(
+    "/api/focus-sessions",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    boardId,
+  );
 }
 
-export function updateFocusSession(ref: string, patch: UpdateFocusSessionInput): Promise<FocusSession> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<FocusSession>("updateFocusSession", { ref, patch });
-  return requestJson<FocusSession>(`/api/focus-sessions/${encodeURIComponent(ref)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
+export function updateFocusSession(
+  ref: string,
+  patch: UpdateFocusSessionInput,
+  boardId?: string,
+): Promise<FocusSession> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<FocusSession>("updateFocusSession", { ref, patch }, boardId);
+  }
+  return requestJson<FocusSession>(
+    `/api/focus-sessions/${encodeURIComponent(ref)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+    boardId,
+  );
 }
 
 export function toggleFocusSessionItems(
   ref: string,
   input: ToggleFocusSessionInput,
+  boardId?: string,
 ): Promise<FocusSession> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<FocusSession>("toggleFocusSessionItems", { ref, input });
-  return requestJson<FocusSession>(`/api/focus-sessions/${encodeURIComponent(ref)}/toggle`, {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<FocusSession>("toggleFocusSessionItems", { ref, input }, boardId);
+  }
+  return requestJson<FocusSession>(
+    `/api/focus-sessions/${encodeURIComponent(ref)}/toggle`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    boardId,
+  );
 }
 
-export function deleteFocusSession(ref: string): Promise<void> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<void>("deleteFocusSession", { ref });
-  return requestJson<void>(`/api/focus-sessions/${encodeURIComponent(ref)}`, {
-    method: "DELETE",
-  });
+export function deleteFocusSession(ref: string, boardId?: string): Promise<void> {
+  if (isOrcaIsolatedFrame()) return pluginRpc<void>("deleteFocusSession", { ref }, boardId);
+  return requestJson<void>(
+    `/api/focus-sessions/${encodeURIComponent(ref)}`,
+    {
+      method: "DELETE",
+    },
+    boardId,
+  );
 }
 
-export function setFocus(input: SetFocusInput): Promise<CanvasFocus> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasFocus>("setFocus", input as unknown as Record<string, unknown>);
-  return requestJson<CanvasFocus>("/api/focus", {
-    method: "PUT",
-    body: JSON.stringify(input),
-  });
+export function setFocus(input: SetFocusInput, boardId?: string): Promise<CanvasFocus> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CanvasFocus>("setFocus", input as unknown as Record<string, unknown>, boardId);
+  }
+  return requestJson<CanvasFocus>(
+    "/api/focus",
+    {
+      method: "PUT",
+      body: JSON.stringify(input),
+    },
+    boardId,
+  );
 }
 
-export function toggleFocus(input: ToggleFocusInput): Promise<CanvasFocus> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasFocus>("toggleFocus", input as unknown as Record<string, unknown>);
-  return requestJson<CanvasFocus>("/api/focus/toggle", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+export function toggleFocus(input: ToggleFocusInput, boardId?: string): Promise<CanvasFocus> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CanvasFocus>("toggleFocus", input as unknown as Record<string, unknown>, boardId);
+  }
+  return requestJson<CanvasFocus>(
+    "/api/focus/toggle",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    boardId,
+  );
 }
 
-export function clearFocus(sessionRef?: string): Promise<CanvasFocus> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasFocus>("clearFocus", { sessionRef });
+export function clearFocus(sessionRef?: string, boardId?: string): Promise<CanvasFocus> {
+  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasFocus>("clearFocus", { sessionRef }, boardId);
   const qs = sessionRef ? `?session=${encodeURIComponent(sessionRef)}` : "";
-  return requestJson<CanvasFocus>(`/api/focus${qs}`, {
-    method: "DELETE",
-  });
+  return requestJson<CanvasFocus>(
+    `/api/focus${qs}`,
+    {
+      method: "DELETE",
+    },
+    boardId,
+  );
 }
 
 // ==================== Comment Threads ====================
 
-export function createThread(params: {
-  anchor: CommentAnchor;
-  body: string;
-  authorName?: string;
-}): Promise<CommentThread> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CommentThread>("createThread", params as Record<string, unknown>);
-  return requestJson<CommentThread>("/api/threads", {
-    method: "POST",
-    body: JSON.stringify({
-      anchor: params.anchor,
-      body: params.body,
-      author: "human",
-      authorName: params.authorName || "You",
-    }),
-  });
+export function createThread(
+  params: {
+    anchor: CommentAnchor;
+    body: string;
+    authorName?: string;
+  },
+  boardId?: string,
+): Promise<CommentThread> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CommentThread>("createThread", params as Record<string, unknown>, boardId);
+  }
+  return requestJson<CommentThread>(
+    "/api/threads",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        anchor: params.anchor,
+        body: params.body,
+        author: "human",
+        authorName: params.authorName || "You",
+      }),
+    },
+    boardId,
+  );
 }
 
-export function replyToThread(threadId: string, body: string): Promise<CommentThread> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CommentThread>("replyToThread", { threadId, body });
-  return requestJson<CommentThread>(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
-    method: "POST",
-    body: JSON.stringify({ body, author: "human", authorName: "You" }),
-  });
+export function replyToThread(
+  threadId: string,
+  body: string,
+  boardId?: string,
+): Promise<CommentThread> {
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CommentThread>("replyToThread", { threadId, body }, boardId);
+  }
+  return requestJson<CommentThread>(
+    `/api/threads/${encodeURIComponent(threadId)}/messages`,
+    {
+      method: "POST",
+      body: JSON.stringify({ body, author: "human", authorName: "You" }),
+    },
+    boardId,
+  );
 }
 
 export function patchThread(
   threadId: string,
   patch: { status?: CommentThreadStatus; anchor?: CommentAnchor },
+  boardId?: string,
 ): Promise<CommentThread> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CommentThread>("patchThread", { threadId, patch });
-  return requestJson<CommentThread>(`/api/threads/${encodeURIComponent(threadId)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
+  if (isOrcaIsolatedFrame()) {
+    return pluginRpc<CommentThread>("patchThread", { threadId, patch }, boardId);
+  }
+  return requestJson<CommentThread>(
+    `/api/threads/${encodeURIComponent(threadId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+    boardId,
+  );
 }
 
-export function removeThread(threadId: string): Promise<void> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<void>("removeThread", { threadId });
-  return requestJson<void>(`/api/threads/${encodeURIComponent(threadId)}`, {
-    method: "DELETE",
-  });
+export function removeThread(threadId: string, boardId?: string): Promise<void> {
+  if (isOrcaIsolatedFrame()) return pluginRpc<void>("removeThread", { threadId }, boardId);
+  return requestJson<void>(
+    `/api/threads/${encodeURIComponent(threadId)}`,
+    {
+      method: "DELETE",
+    },
+    boardId,
+  );
 }
 
 // ==================== Version History ====================
 
-export function fetchHistory(params?: {
-  limit?: number;
-  offset?: number;
-  actor?: string;
-  role?: "human" | "agent";
-  focusSessionId?: string;
-  entityId?: string;
-  checkpointsOnly?: boolean;
-}): Promise<{
+export function fetchHistory(
+  params?: {
+    limit?: number;
+    offset?: number;
+    actor?: string;
+    role?: "human" | "agent";
+    focusSessionId?: string;
+    entityId?: string;
+    checkpointsOnly?: boolean;
+  },
+  boardId?: string,
+): Promise<{
   entries: CanvasVersionSummary[];
   total: number;
   conflicts: EntityConflictSummary[];
   currentVersion: number;
 }> {
   if (isOrcaIsolatedFrame()) {
-    return pluginRpc("fetchHistory", (params ?? {}) as Record<string, unknown>);
+    return pluginRpc("fetchHistory", (params ?? {}) as Record<string, unknown>, boardId);
   }
   const qs = new URLSearchParams();
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
@@ -491,64 +669,106 @@ export function fetchHistory(params?: {
   if (params?.entityId) qs.set("entityId", params.entityId);
   if (params?.checkpointsOnly) qs.set("checkpointsOnly", "true");
   const query = qs.toString();
-  return requestJson(`/api/history${query ? `?${query}` : ""}`);
+  return requestJson(`/api/history${query ? `?${query}` : ""}`, undefined, boardId);
 }
 
 export function fetchVersionDetail(
   version: number,
   includeSnapshot = false,
+  boardId?: string,
 ): Promise<CanvasVersionDetail> {
   if (isOrcaIsolatedFrame()) {
-    return pluginRpc<CanvasVersionDetail>("fetchVersionDetail", { version, includeSnapshot });
+    return pluginRpc<CanvasVersionDetail>(
+      "fetchVersionDetail",
+      { version, includeSnapshot },
+      boardId,
+    );
   }
   const qs = includeSnapshot ? "?includeSnapshot=true" : "";
-  return requestJson<CanvasVersionDetail>(`/api/history/${version}${qs}`);
+  return requestJson<CanvasVersionDetail>(`/api/history/${version}${qs}`, undefined, boardId);
 }
 
-export function compareVersions(fromVersion: number, toVersion: number): Promise<VersionCompareResult> {
+export function compareVersions(
+  fromVersion: number,
+  toVersion: number,
+  boardId?: string,
+): Promise<VersionCompareResult> {
   if (isOrcaIsolatedFrame()) {
-    return pluginRpc<VersionCompareResult>("compareVersions", { fromVersion, toVersion });
+    return pluginRpc<VersionCompareResult>("compareVersions", { fromVersion, toVersion }, boardId);
   }
   return requestJson<VersionCompareResult>(
     `/api/history/compare?from=${encodeURIComponent(String(fromVersion))}&to=${encodeURIComponent(String(toVersion))}`,
+    undefined,
+    boardId,
   );
 }
 
-export function createCheckpoint(input: CreateCheckpointInput): Promise<CanvasVersionSummary> {
+export function createCheckpoint(
+  input: CreateCheckpointInput,
+  boardId?: string,
+): Promise<CanvasVersionSummary> {
   if (isOrcaIsolatedFrame()) {
-    return pluginRpc<CanvasVersionSummary>("createCheckpoint", input as unknown as Record<string, unknown>);
+    return pluginRpc<CanvasVersionSummary>(
+      "createCheckpoint",
+      input as unknown as Record<string, unknown>,
+      boardId,
+    );
   }
-  return requestJson<CanvasVersionSummary>("/api/history/checkpoints", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return requestJson<CanvasVersionSummary>(
+    "/api/history/checkpoints",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    boardId,
+  );
+}
+
+export interface RevertConflictInfo {
+  entityKind?: string;
+  entityId?: string;
+  entityTitle?: string;
+  field?: string;
+  reason?: string;
 }
 
 export function revertVersion(
   version: number,
   input: RevertVersionInput,
+  boardId?: string,
 ): Promise<{
   version: CanvasVersionSummary;
   document: CanvasDocument;
   affectedWebPreviewIds: string[];
+  skippedConflicts?: RevertConflictInfo[];
+  conflicts?: RevertConflictInfo[];
+  skippedFields?: string[];
+  warning?: string;
 }> {
   if (isOrcaIsolatedFrame()) {
-    return pluginRpc("revertVersion", { version, input });
+    return pluginRpc("revertVersion", { version, input }, boardId);
   }
-  return requestJson(`/api/history/${version}/revert`, {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return requestJson(
+    `/api/history/${version}/revert`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    boardId,
+  );
 }
 
-export function fetchExportContext(focusSession?: string): Promise<{
+export function fetchExportContext(
+  focusSession?: string,
+  boardId?: string,
+): Promise<{
   markdown: string;
   document: CanvasDocument;
   dataDir: string;
 }> {
-  if (isOrcaIsolatedFrame()) return pluginRpc("fetchExportContext", { focusSession });
+  if (isOrcaIsolatedFrame()) return pluginRpc("fetchExportContext", { focusSession }, boardId);
   const qs = focusSession ? `?focus=${encodeURIComponent(focusSession)}` : "";
-  return requestJson(`/api/export/context${qs}`);
+  return requestJson(`/api/export/context${qs}`, undefined, boardId);
 }
 
 // ==================== Multi-Board & Orca Integration ====================
@@ -599,6 +819,7 @@ export async function fetchOrcaContext(): Promise<OrcaBridgeContext | null> {
         serverPort: number;
         configuredPort: number;
         portConflict: boolean;
+        manifestMcpPort?: number;
         mcpUrl: string;
         browserUseAvailable: boolean;
         browserUseReason?: string | null;
@@ -742,7 +963,7 @@ export async function fetchCanvasSelection(boardId?: string): Promise<CanvasSele
   }
   if (!getOrcaBridgeToken()) return null;
   try {
-    return await requestJson<CanvasSelectionState>("/api/orca/selection");
+    return await requestJson<CanvasSelectionState>("/api/orca/selection", undefined, boardId);
   } catch {
     return null;
   }

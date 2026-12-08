@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(html[data-canvas-theme="dark"], html[data-canvas-theme="dark"] *, html.dark:not([data-canvas-theme="light"]), html.dark:not([data-canvas-theme="light"]) *));
 
 :root {
   --dc-bg: var(--orca-background, #f5f6f8);
