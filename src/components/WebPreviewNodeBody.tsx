@@ -1,7 +1,10 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { Play, Snowflake } from "lucide-react";
+import { ExternalLink, Play, RefreshCw, Snowflake } from "lucide-react";
 import type { WebPreviewNode } from "../../shared/types";
-import { getNodeSnapshotUrl } from "../api/client";
+import { fetchPreviewSrcDoc, getNodeSnapshotUrl } from "../api/client";
+import { useResolvedAssetUrl, withBoardQuery } from "../api/assetCache";
+import { isOrcaIsolatedFrame } from "../runtime/env";
+import { useCanvasStore } from "../store/useCanvasStore";
 
 interface WebPreviewNodeBodyProps {
   node: WebPreviewNode;
@@ -22,10 +25,20 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   snapshotRefreshNonce,
   onWakeLive,
 }: WebPreviewNodeBodyProps) {
+  const openInOrcaBrowser = useCanvasStore((s) => s.openInOrcaBrowser);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [snapshotLoaded, setSnapshotLoaded] = useState(false);
   const [snapshotFailed, setSnapshotFailed] = useState(false);
+  const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
+  const [srcDocHtml, setSrcDocHtml] = useState<string | null>(null);
+
+  const isolated = isOrcaIsolatedFrame();
+  // In Orca's zero-network Custom Editor frame, external/localhost URLs cannot load in live iframes;
+  // we display headless-Chrome baked PNG snapshots instead (with a 1-click Live Browser handoff).
+  const isUrlInIsolatedFrame = isolated && node.source.kind === "url";
+  const isHtmlInIsolatedFrame = isolated && node.source.kind === "html";
+  const effectiveMountLive = shouldMountLive && !isUrlInIsolatedFrame;
 
   const isResponsive = node.viewportPreset === "responsive";
   const virtualW = isResponsive ? Math.max(200, Math.round(node.width)) : Math.max(240, node.viewportWidth);
@@ -37,23 +50,45 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
   const iframeSrc =
     node.source.kind === "url"
       ? node.source.url
-      : `/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
+      : withBoardQuery(`/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`);
 
-  const snapshotUrl = getNodeSnapshotUrl(node, snapshotRefreshNonce);
+  const effectiveRefreshNonce = (snapshotRefreshNonce ?? 0) + localRefreshNonce;
+  const rawSnapshotUrl = getNodeSnapshotUrl(node, effectiveRefreshNonce || undefined);
+  const shouldFetchSnapshot = !effectiveMountLive || Boolean(effectiveRefreshNonce);
+  const resolvedSnapshotUrl = useResolvedAssetUrl(shouldFetchSnapshot ? rawSnapshotUrl : null);
+
+  // Fetch inline HTML srcDoc with /assets/* inlined when running inside Orca's zero-network editor frame
+  useEffect(() => {
+    if (!isHtmlInIsolatedFrame || !effectiveMountLive) {
+      setSrcDocHtml(null);
+      return;
+    }
+    let cancelled = false;
+    fetchPreviewSrcDoc(node.id)
+      .then((res) => {
+        if (!cancelled) setSrcDocHtml(res.html);
+      })
+      .catch(() => {
+        if (!cancelled) setSrcDocHtml(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHtmlInIsolatedFrame, effectiveMountLive, node.id, node.revision]);
 
   // Reset loaded state when source revision changes or iframe unmounts
   useEffect(() => {
     setIframeLoaded(false);
-  }, [node.id, node.revision, iframeSrc, shouldMountLive]);
+  }, [node.id, node.revision, iframeSrc, effectiveMountLive, srcDocHtml]);
 
   useEffect(() => {
     setSnapshotLoaded(false);
     setSnapshotFailed(false);
-  }, [snapshotUrl]);
+  }, [rawSnapshotUrl]);
 
   // Zero-reload pause/resume bridge for inline HTML/WebGL previews during pan/zoom gestures
   useEffect(() => {
-    if (!shouldMountLive || !iframeLoaded) return;
+    if (!effectiveMountLive || !iframeLoaded) return;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: "design-canvas:set-active", active: !isNavigating },
@@ -62,20 +97,37 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
     } catch {
       // Ignore cross-origin postMessage restrictions
     }
-  }, [shouldMountLive, iframeLoaded, isNavigating]);
+  }, [effectiveMountLive, iframeLoaded, isNavigating]);
 
-  const showSnapshotLayer = !shouldMountLive || !iframeLoaded;
-  const shouldFetchSnapshot = !shouldMountLive || Boolean(snapshotRefreshNonce);
+  const showSnapshotLayer = !effectiveMountLive || !iframeLoaded;
+
+  const isSameOriginUrl = (() => {
+    if (node.source.kind !== "url" || typeof window === "undefined") return false;
+    try {
+      return new URL(node.source.url, window.location.href).origin === window.location.origin;
+    } catch {
+      return false;
+    }
+  })();
+
+  // Never grant allow-same-origin to inline HTML prototypes or self-pointing URLs so embedded scripts
+  // cannot access window.parent DOM or loopback Orca bridge credentials.
+  const iframeSandbox =
+    node.source.kind === "html" || isSameOriginUrl
+      ? isHtmlInIsolatedFrame
+        ? "allow-scripts allow-forms allow-modals"
+        : "allow-scripts allow-forms allow-popups allow-modals"
+      : "allow-scripts allow-forms allow-popups allow-modals allow-same-origin";
 
   return (
     <div
-      data-preview-state={shouldMountLive ? "live" : "baked"}
+      data-preview-state={effectiveMountLive ? "live" : "baked"}
       className="relative h-full w-full overflow-clip rounded-[11px] bg-white"
     >
-      {/* Baked Static Snapshot Layer (zero GPU/WebGL cost when sleeping, frozen, zoomed out, or loading) */}
-      {showSnapshotLayer && shouldFetchSnapshot && !snapshotFailed && (
+      {/* Baked Static Snapshot Layer (zero GPU/WebGL cost when sleeping, frozen, zoomed out, loading, or URL in isolated frame) */}
+      {showSnapshotLayer && shouldFetchSnapshot && resolvedSnapshotUrl && !snapshotFailed && (
         <img
-          src={snapshotUrl}
+          src={resolvedSnapshotUrl}
           alt={`${node.title} snapshot`}
           draggable={false}
           decoding="async"
@@ -88,25 +140,58 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
       )}
 
       {/* Subtle loading placeholder while first snapshot bakes */}
-      {!shouldMountLive && !snapshotLoaded && (
+      {!effectiveMountLive && !snapshotLoaded && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-50 to-slate-100 px-4 text-center">
           {snapshotFailed ? (
             <>
-              <span className="text-xs font-medium text-slate-600">Preview paused</span>
-              {onWakeLive && (
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onWakeLive();
-                  }}
-                  className="pointer-events-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer"
-                >
-                  <Play className="h-3 w-3" />
-                  <span>Wake Live</span>
-                </button>
-              )}
+              <span className="text-xs font-medium text-slate-600">
+                {isUrlInIsolatedFrame ? "Live URL snapshot unavailable" : "Preview paused"}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {isUrlInIsolatedFrame ? (
+                  <>
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setLocalRefreshNonce((n) => n + 1);
+                      }}
+                      className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-xs hover:bg-slate-50 cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Retry Bake</span>
+                    </button>
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openInOrcaBrowser();
+                      }}
+                      className="pointer-events-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Open Live Browser</span>
+                    </button>
+                  </>
+                ) : (
+                  onWakeLive && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onWakeLive();
+                      }}
+                      className="pointer-events-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-indigo-700 cursor-pointer"
+                    >
+                      <Play className="h-3 w-3" />
+                      <span>Wake Live</span>
+                    </button>
+                  )
+                )}
+              </div>
             </>
           ) : (
             <>
@@ -117,15 +202,16 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
         </div>
       )}
 
-      {/* Live Iframe Layer (unmounted completely when off-screen, frozen, eco-sleeping, or zoomed out) */}
-      {shouldMountLive && (
+      {/* Live Iframe Layer (unmounted completely when off-screen, frozen, eco-sleeping, zoomed out, or URL in isolated frame) */}
+      {effectiveMountLive && (!isHtmlInIsolatedFrame || srcDocHtml !== null) && (
         <iframe
           ref={iframeRef}
-          key={`${node.id}-${node.revision}`}
+          key={`${node.id}-${node.revision}-${isHtmlInIsolatedFrame ? "srcdoc" : "src"}`}
           title={node.title}
-          src={iframeSrc}
+          src={isHtmlInIsolatedFrame ? undefined : iframeSrc}
+          srcDoc={isHtmlInIsolatedFrame ? (srcDocHtml ?? undefined) : undefined}
           onLoad={() => setIframeLoaded(true)}
-          sandbox="allow-scripts allow-forms allow-popups allow-modals allow-same-origin"
+          sandbox={iframeSandbox}
           style={{
             width: virtualW,
             height: virtualH,
@@ -138,8 +224,42 @@ export const WebPreviewNodeBody = memo(function WebPreviewNodeBody({
         />
       )}
 
-      {/* Compact Baked Status Pill (subtle, bottom-right, clickable to wake) */}
-      {!shouldMountLive && snapshotLoaded && snapshotReason && snapshotReason !== "offscreen" && (
+      {/* In Isolated Custom Editor, URL previews offer 1-click refresh & handoff to Orca Live Browser */}
+      {isUrlInIsolatedFrame && snapshotLoaded && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-auto absolute bottom-2 right-2 z-20 flex items-center gap-1 rounded-full bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm backdrop-blur-xs"
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLocalRefreshNonce((n) => n + 1);
+            }}
+            title="Refresh headless-Chrome snapshot"
+            className="inline-flex items-center gap-1 rounded-full px-1 py-0.5 hover:bg-white/15 cursor-pointer"
+          >
+            <RefreshCw className="h-2.5 w-2.5 text-sky-300" />
+            <span>Refresh</span>
+          </button>
+          <span className="text-white/30">·</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void openInOrcaBrowser();
+            }}
+            title="Open this board in Orca Embedded Browser for live clicking & scrolling"
+            className="inline-flex items-center gap-1 rounded-full px-1 py-0.5 text-emerald-300 hover:bg-white/15 cursor-pointer"
+          >
+            <ExternalLink className="h-2.5 w-2.5" />
+            <span>Interact Live</span>
+          </button>
+        </div>
+      )}
+
+      {/* Compact Baked Status Pill (subtle, bottom-right) */}
+      {!effectiveMountLive && !isUrlInIsolatedFrame && snapshotLoaded && snapshotReason && snapshotReason !== "offscreen" && (
         <div className="pointer-events-none absolute bottom-2 right-2 z-10 flex items-center gap-1 rounded-full bg-slate-900/75 px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm backdrop-blur-xs">
           <Snowflake className="h-2.5 w-2.5 text-sky-300" />
           <span>

@@ -27,10 +27,11 @@ import type { ActorContext } from "./sandbox.js";
 
 const SERVER_URL = (process.env.CANVAS_SERVER_URL || "http://localhost:4310").replace(/\/$/, "");
 
-function parseCliActor(): ActorContext {
+function parseCliOptions(): { actor: ActorContext; boardId?: string } {
   const args = process.argv.slice(2);
   let focusFlag: string | undefined;
   let agentFlag: string | undefined;
+  let boardFlag: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -42,17 +43,25 @@ function parseCliActor(): ActorContext {
       agentFlag = args[++i];
     } else if (arg.startsWith("--agent=")) {
       agentFlag = arg.slice("--agent=".length);
+    } else if (arg === "--board" && args[i + 1]) {
+      boardFlag = args[++i];
+    } else if (arg.startsWith("--board=")) {
+      boardFlag = arg.slice("--board=".length);
     }
   }
 
   const boundFocusSession = (focusFlag || process.env.CANVAS_FOCUS)?.trim() || undefined;
   const agentName = (agentFlag || process.env.CANVAS_AGENT)?.trim() || "Design Agent";
+  const boardId = (boardFlag || process.env.DESIGN_CANVAS_BOARD)?.trim() || undefined;
 
   return {
-    role: "agent",
-    agentName,
-    boundFocusSession,
-    isHardBound: Boolean(boundFocusSession),
+    actor: {
+      role: "agent",
+      agentName,
+      boundFocusSession,
+      isHardBound: Boolean(boundFocusSession),
+    },
+    boardId,
   };
 }
 
@@ -65,14 +74,20 @@ async function isHttpServerUp(): Promise<boolean> {
   }
 }
 
+let cliDefaultBoardId: string | undefined;
+
 function buildActorHeaders(
   baseActor: ActorContext,
-  overrides?: { focusSession?: string; agentName?: string },
+  overrides?: { focusSession?: string; agentName?: string; boardId?: string },
 ): Record<string, string> {
   const headers: Record<string, string> = {
     "X-Canvas-Actor": "agent",
     "X-Canvas-Agent": overrides?.agentName?.trim() || baseActor.agentName || "Design Agent",
   };
+  const board = overrides?.boardId?.trim() || cliDefaultBoardId;
+  if (board) {
+    headers["X-Canvas-Board"] = board;
+  }
   if (baseActor.boundFocusSession) {
     headers["X-Canvas-Focus"] = baseActor.boundFocusSession;
   }
@@ -85,7 +100,7 @@ function buildActorHeaders(
 async function apiJson<T>(
   path: string,
   baseActor: ActorContext,
-  overrides?: { focusSession?: string; agentName?: string },
+  overrides?: { focusSession?: string; agentName?: string; boardId?: string },
   init?: RequestInit,
 ): Promise<T> {
   const res = await fetch(`${SERVER_URL}${path}`, {
@@ -111,11 +126,32 @@ function proxyError(err: unknown) {
   };
 }
 
-function createProxiedMcpServer(baseActor: ActorContext): McpServer {
+function createProxiedMcpServer(baseActor: ActorContext, defaultBoardId?: string): McpServer {
+  cliDefaultBoardId = defaultBoardId;
   const server = new McpServer({
     name: "design-canvas",
-    version: "0.4.0",
+    version: "0.6.0",
   });
+
+  const callApi = <T,>(
+    path: string,
+    overrides?: { focusSession?: string; agentName?: string; boardId?: string },
+    init?: RequestInit,
+  ) => apiJson<T>(path, baseActor, overrides, init);
+
+  server.tool(
+    "list_boards",
+    "List all Design Canvas boards available on the local server.",
+    {},
+    async () => {
+      try {
+        const data = await callApi("/api/boards");
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+      } catch (err) {
+        return proxyError(err);
+      }
+    },
+  );
 
   server.tool(
     "get_canvas",
@@ -501,25 +537,39 @@ function createProxiedMcpServer(baseActor: ActorContext): McpServer {
       width: z.number().optional(),
       height: z.number().optional(),
       reload: z.boolean().optional(),
+      expectedVersion: z.number().int().min(1).optional(),
+      boardId: z.string().optional(),
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, url, html, css, reload, focusSession, agentName, ...rest }) => {
+    async ({ nodeId, url, html, css, reload, expectedVersion, boardId, focusSession, agentName, ...rest }) => {
       try {
         let source = undefined;
-        if (url !== undefined) source = { kind: "url", url };
-        else if (html !== undefined || css !== undefined) {
-          source = { kind: "html", html: html ?? "", ...(css !== undefined ? { css } : {}) };
+        if (url !== undefined) {
+          source = { kind: "url", url };
+        } else if (html !== undefined || css !== undefined) {
+          // Fetch existing node first so CSS-only updates preserve existing HTML (and vice versa)
+          const doc = await callApi<CanvasDocument>("/api/canvas", { focusSession, agentName, boardId });
+          const existing = doc.nodes.find((n) => n.id === nodeId);
+          const prevHtml =
+            existing?.type === "web-preview" && existing.source.kind === "html" ? existing.source.html : "";
+          const prevCss =
+            existing?.type === "web-preview" && existing.source.kind === "html" ? existing.source.css : undefined;
+          source = {
+            kind: "html",
+            html: html ?? prevHtml,
+            ...(css !== undefined ? { css } : prevCss !== undefined ? { css: prevCss } : {}),
+          };
         }
-        const node = await apiJson<CanvasNode>(
+        const node = await callApi<CanvasNode>(
           `/api/nodes/${encodeURIComponent(nodeId)}`,
-          baseActor,
-          { focusSession, agentName },
+          { focusSession, agentName, boardId },
           {
             method: "PATCH",
             body: JSON.stringify({
               ...rest,
               ...(source ? { source } : {}),
+              ...(expectedVersion !== undefined ? { expectedVersion } : {}),
               bumpRevision: reload || Boolean(source),
             }),
           },
@@ -1102,11 +1152,11 @@ function createProxiedMcpServer(baseActor: ActorContext): McpServer {
 }
 
 async function main() {
-  const actor = parseCliActor();
+  const { actor, boardId } = parseCliOptions();
   const transport = new StdioServerTransport();
   const useHttpProxy = await isHttpServerUp();
   const server = useHttpProxy
-    ? createProxiedMcpServer(actor)
+    ? createProxiedMcpServer(actor, boardId)
     : createCanvasMcpServer(new CanvasStore(), { actor });
   await server.connect(transport);
 }

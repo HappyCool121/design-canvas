@@ -336,7 +336,105 @@ export interface AgentActivityEvent {
   timestamp: string;
 }
 
+export interface BoardSummary {
+  id: string;
+  name: string;
+  workspaceId?: string | null;
+  workspacePath?: string | null;
+  filePath?: string | null;
+  nodeCount: number;
+  openThreadCount: number;
+  focusSessionCount: number;
+  currentVersion: number;
+  updatedAt: string;
+  isActive?: boolean;
+}
+
+export interface OrcaWorkspaceSummary {
+  workspaceId: string;
+  branch: string;
+  displayName: string;
+  path?: string | null;
+  terminals: { id: string; title?: string }[];
+}
+
+export interface OrcaAgentSummary {
+  terminalId: string | null;
+  title: string | null;
+  agent: string | null;
+  state: "working" | "blocked" | "waiting" | "done";
+  stateStartedAt: number;
+  sessionId?: string | null;
+  task?: { title: string } | null;
+}
+
+export type CanvasNavigateTarget =
+  | { kind: "thread"; threadId: string }
+  | { kind: "node"; nodeId: string }
+  | { kind: "group"; groupId: string };
+
+export interface CanvasSelectionState {
+  boardId: string;
+  selectedNodeIds: string[];
+  selectedGroupId: string | null;
+  activeThreadId: string | null;
+  croppingNodeId: string | null;
+  focusSpotlightDim?: boolean;
+  focusDimMode?: "active-session" | "all-sessions";
+  autoFollowFocus?: boolean;
+  source?: string;
+}
+
+export type CanvasUiAction =
+  | { kind: "setTool"; tool: "select" | "hand" | "comment" | "note" }
+  | { kind: "setCroppingNodeId"; nodeId: string | null }
+  | { kind: "openContextEditor"; target: { kind: "node" | "group"; id: string } }
+  | {
+      kind: "setFocusView";
+      focusSpotlightDim?: boolean;
+      focusDimMode?: "active-session" | "all-sessions";
+      autoFollowFocus?: boolean;
+    }
+  | {
+      kind: "openPanelTab";
+      tab: "inspector" | "comments" | "focus" | "history";
+      entityFilterId?: string | null;
+    }
+  | { kind: "openAgentModal" };
+
+export const ORCA_AGENT_CHOICES: ReadonlyArray<{ id: string; label: string; shortLabel: string }> = [
+  { id: "claude", label: "Claude Code", shortLabel: "Claude" },
+  { id: "codex", label: "Codex", shortLabel: "Codex" },
+  { id: "gemini", label: "Gemini", shortLabel: "Gemini" },
+  { id: "opencode", label: "OpenCode", shortLabel: "OpenCode" },
+  { id: "antigravity", label: "Antigravity", shortLabel: "Antigravity" },
+];
+
+export interface OrcaBridgeContext {
+  inOrca: boolean;
+  workspace: OrcaWorkspaceSummary | null;
+  activeBoardId: string;
+  boards: BoardSummary[];
+  agents: OrcaAgentSummary[];
+  themeScheme: "light" | "dark";
+  themeMode: "orca" | "light" | "dark";
+  defaultOpenMode: "embedded-browser" | "custom-editor";
+  defaultAgent: string;
+  serverPort: number;
+  configuredPort?: number;
+  portConflict?: boolean;
+  manifestMcpPort?: number;
+  mcpUrl: string;
+  browserUseAvailable: boolean;
+  browserUseReason?: string | null;
+}
+
 export type ServerWsMessage =
-  | { type: "canvas:sync"; document: CanvasDocument }
-  | { type: "agent:activity"; activity: AgentActivityEvent }
-  | { type: "history:updated"; latestVersion: CanvasVersionSummary; totalVersions: number };
+  | { type: "canvas:sync"; boardId?: string; document: CanvasDocument; fileWriteError?: string | null }
+  | { type: "agent:activity"; boardId?: string; activity: AgentActivityEvent }
+  | { type: "history:updated"; boardId?: string; latestVersion: CanvasVersionSummary; totalVersions: number }
+  | { type: "orca:theme"; colorScheme: "light" | "dark"; themeMode?: "orca" | "light" | "dark" }
+  | { type: "orca:context"; context: OrcaBridgeContext }
+  | { type: "canvas:navigate"; boardId?: string; target: CanvasNavigateTarget }
+  | { type: "canvas:selection"; boardId?: string; selection: CanvasSelectionState }
+  | { type: "canvas:ui-action"; boardId?: string; action: CanvasUiAction };

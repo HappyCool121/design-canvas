@@ -1,0 +1,182 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export interface OrcaBrowserTabResult {
+  ok: boolean;
+  reused?: boolean;
+  pageId?: string | null;
+  url: string;
+  reason?: "browser_use_disabled" | "cli_unavailable" | "failed";
+  message?: string;
+}
+
+interface OrcaCliResponse {
+  ok?: boolean;
+  result?: {
+    tabs?: Array<{
+      browserPageId?: string;
+      url?: string;
+      index?: number;
+    }>;
+    browserPageId?: string;
+    pageId?: string;
+  };
+  error?: {
+    code?: string;
+    message?: string;
+  };
+}
+
+function resolveOrcaExecutable(): string {
+  const fromEnv = process.env.ORCA_CLI_COMMAND?.trim();
+  if (fromEnv) return fromEnv;
+  if (process.env.ORCA_DEV_REPO_ROOT) return "orca-dev";
+  return "orca";
+}
+
+async function runOrcaCliJson(args: string[], timeoutMs = 4500): Promise<OrcaCliResponse> {
+  const bin = resolveOrcaExecutable();
+  try {
+    const { stdout } = await execFileAsync(bin, [...args, "--json"], {
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return JSON.parse(stdout) as OrcaCliResponse;
+  } catch (err) {
+    const execErr = err as { stdout?: string; stderr?: string; message?: string; code?: string };
+    if (execErr.stdout) {
+      try {
+        return JSON.parse(execErr.stdout) as OrcaCliResponse;
+      } catch {
+        // Fall through
+      }
+    }
+    return {
+      ok: false,
+      error: {
+        code: execErr.code === "ENOENT" ? "cli_unavailable" : "failed",
+        message: execErr.stderr?.trim() || execErr.message || "Failed to execute orca CLI",
+      },
+    };
+  }
+}
+
+export function buildWorktreeSelector(workspacePath?: string | null): string {
+  if (workspacePath && workspacePath.trim()) {
+    return `path:${workspacePath.trim()}`;
+  }
+  return "active";
+}
+
+export async function probeBrowserUseAvailability(workspacePath?: string | null): Promise<{
+  available: boolean;
+  reason?: string | null;
+}> {
+  const selector = buildWorktreeSelector(workspacePath);
+  const res = await runOrcaCliJson(["tab", "list", "--worktree", selector], 2500);
+  if (res.ok) {
+    return { available: true, reason: null };
+  }
+  if (res.error?.code === "browser_use_disabled") {
+    return {
+      available: false,
+      reason: res.error.message || "Enable Settings → Browser → Agent Browser Use to open tabs in Orca.",
+    };
+  }
+  return {
+    available: false,
+    reason: res.error?.message || "Orca Embedded Browser CLI unavailable.",
+  };
+}
+
+/**
+ * Opens or focuses a Design Canvas tab in Orca's Embedded Browser for the given worktree.
+ * Reuses an existing tab matching the local Canvas origin & boardId when found.
+ */
+export async function openOrFocusOrcaBrowserTab(params: {
+  url: string;
+  originPrefix: string;
+  boardId: string;
+  workspacePath?: string | null;
+}): Promise<OrcaBrowserTabResult> {
+  const selector = buildWorktreeSelector(params.workspacePath);
+  const listRes = await runOrcaCliJson(["tab", "list", "--worktree", selector], 4000);
+
+  if (!listRes.ok) {
+    if (listRes.error?.code === "browser_use_disabled") {
+      return {
+        ok: false,
+        url: params.url,
+        reason: "browser_use_disabled",
+        message: listRes.error.message || "Agent Browser Use is turned off in Settings → Browser.",
+      };
+    }
+    if (listRes.error?.code === "cli_unavailable") {
+      return {
+        ok: false,
+        url: params.url,
+        reason: "cli_unavailable",
+        message: listRes.error.message,
+      };
+    }
+  }
+
+  const tabs = listRes.result?.tabs ?? [];
+  const matchingTab = tabs.find((tab) => {
+    if (!tab.url || !tab.url.startsWith(params.originPrefix)) return false;
+    try {
+      const parsed = new URL(tab.url);
+      const tabBoard = parsed.searchParams.get("board");
+      return !tabBoard || tabBoard === params.boardId;
+    } catch {
+      return true;
+    }
+  });
+
+  if (matchingTab?.browserPageId) {
+    const switchRes = await runOrcaCliJson([
+      "tab",
+      "switch",
+      "--page",
+      matchingTab.browserPageId,
+      "--worktree",
+      selector,
+      "--focus",
+    ]);
+    if (switchRes.ok) {
+      return {
+        ok: true,
+        reused: true,
+        pageId: matchingTab.browserPageId,
+        url: params.url,
+      };
+    }
+  }
+
+  const createRes = await runOrcaCliJson([
+    "tab",
+    "create",
+    "--url",
+    params.url,
+    "--worktree",
+    selector,
+    "--focus",
+  ]);
+  if (createRes.ok) {
+    return {
+      ok: true,
+      reused: false,
+      pageId: createRes.result?.browserPageId ?? createRes.result?.pageId ?? null,
+      url: params.url,
+    };
+  }
+
+  return {
+    ok: false,
+    url: params.url,
+    reason: createRes.error?.code === "browser_use_disabled" ? "browser_use_disabled" : "failed",
+    message: createRes.error?.message || "Failed to open Orca browser tab",
+  };
+}

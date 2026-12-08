@@ -1,5 +1,6 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
+  Bot,
   ChevronDown,
   ChevronUp,
   Code2,
@@ -8,15 +9,51 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  Layers,
   Lock,
   Maximize2,
+  Pencil,
   StickyNote,
   Ungroup,
 } from "lucide-react";
 import type { CanvasGroup, CanvasNode, GroupColor, ImageCrop } from "../../shared/types";
 import { normalizeImageCrop } from "../../shared/crop";
 import { FOCUS_COLOR_THEMES, type FocusBadgeInfo } from "../canvas/focusColors";
-import type { CanvasTool } from "../store/useCanvasStore";
+import { computeGroupLayout } from "../canvas/groupLayout";
+import { useResolvedAssetUrl } from "../api/assetCache";
+import type { AgentPresenceEntry, CanvasTool } from "../store/useCanvasStore";
+
+function ResolvedThumbImg({
+  src,
+  alt,
+  crop,
+}: {
+  src: string;
+  alt: string;
+  crop: ImageCrop | null;
+}) {
+  const resolved = useResolvedAssetUrl(src);
+  return (
+    <img
+      src={resolved}
+      alt={alt}
+      style={
+        crop
+          ? {
+              position: "absolute",
+              width: `${100 / crop.width}%`,
+              height: `${100 / crop.height}%`,
+              left: `${-(crop.x / crop.width) * 100}%`,
+              top: `${-(crop.y / crop.height) * 100}%`,
+              maxWidth: "none",
+              maxHeight: "none",
+            }
+          : undefined
+      }
+      className={crop ? "object-fill" : "h-full w-full object-cover"}
+    />
+  );
+}
 
 interface CanvasGroupBoxProps {
   group: CanvasGroup;
@@ -31,11 +68,17 @@ interface CanvasGroupBoxProps {
   activeFocusSessionName?: string;
   isDimmed: boolean;
   isDropTarget: boolean;
+  isDetachSource?: boolean;
+  minWidth?: number;
+  minHeight?: number;
+  isStacked?: boolean;
+  activeAgentPresence?: AgentPresenceEntry;
   onSelect: () => void;
   onBringToFront: () => void;
   onLocalMoveWithMembers: (nextX: number, nextY: number, dx: number, dy: number) => void;
   onLocalPatch: (patch: Partial<CanvasGroup>) => void;
   onPersistPatch: (patch: Record<string, unknown>) => void;
+  onFitToMembers: () => void;
   onToggleCollapse: () => void;
   onToggleFocus: () => void;
   onUngroup: () => void;
@@ -128,21 +171,37 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
   activeFocusSessionName = "Default",
   isDimmed,
   isDropTarget,
+  isDetachSource = false,
+  minWidth = 260,
+  minHeight = 180,
+  isStacked = false,
+  activeAgentPresence,
   onSelect,
   onBringToFront,
   onLocalMoveWithMembers,
   onLocalPatch,
   onPersistPatch,
+  onFitToMembers,
   onToggleCollapse,
   onToggleFocus,
   onUngroup,
   onOpenContextModal,
   onInteractionChange,
 }: CanvasGroupBoxProps) {
+  const titleInputRef = useRef<HTMLInputElement>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(group.title);
   const [descDraft, setDescDraft] = useState(group.description);
   const [contextExpanded, setContextExpanded] = useState(false);
+
+  const startEditingTitle = () => {
+    setTitleDraft(group.title);
+    setEditingTitle(true);
+    window.requestAnimationFrame(() => {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    });
+  };
 
   useEffect(() => {
     setTitleDraft(group.title);
@@ -188,13 +247,14 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
     let totalDy = 0;
     let moved = false;
 
-    onInteractionChange(true);
-
     const onMove = (ev: PointerEvent) => {
       const dx = Math.round((ev.clientX - startX) / zoom);
       const dy = Math.round((ev.clientY - startY) / zoom);
       if (!moved && Math.hypot(dx, dy) < 2) return;
-      moved = true;
+      if (!moved) {
+        moved = true;
+        onInteractionChange(true);
+      }
       const stepDx = dx - prevDx;
       const stepDy = dy - prevDy;
       if (stepDx === 0 && stepDy === 0) return;
@@ -208,8 +268,8 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      onInteractionChange(false);
       if (moved) {
+        onInteractionChange(false);
         onPersistPatch({
           x: origX + totalDx,
           y: origY + totalDy,
@@ -234,6 +294,8 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
     const origY = group.y;
     const origW = group.width;
     const origH = group.height;
+    const clampMinW = Math.max(260, minWidth);
+    const clampMinH = Math.max(180, minHeight);
     let latest = { x: origX, y: origY, width: origW, height: origH };
 
     onInteractionChange(true);
@@ -248,8 +310,8 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
       if (handle.includes("s")) nextH = origH + dy;
       if (handle.includes("n")) nextH = origH - dy;
 
-      nextW = Math.max(260, nextW);
-      nextH = Math.max(180, nextH);
+      nextW = Math.max(clampMinW, nextW);
+      nextH = Math.max(clampMinH, nextH);
 
       const nextX = handle.includes("w") ? origX + (origW - nextW) : origX;
       const nextY = handle.includes("n") ? origY + (origH - nextH) : origY;
@@ -266,7 +328,13 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       onInteractionChange(false);
-      onPersistPatch(latest);
+      const finalLayout = computeGroupLayout(latest, members);
+      const delta = finalLayout.anchorDelta;
+      if (finalLayout.stackFactor === 0 && (delta.dx !== 0 || delta.dy !== 0)) {
+        onPersistPatch({ ...latest, moveMembersDelta: delta });
+      } else {
+        onPersistPatch(latest);
+      }
     };
 
     window.addEventListener("pointermove", onMove);
@@ -327,9 +395,11 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                 <div className="min-w-0">
                   {editingTitle ? (
                     <input
+                      ref={titleInputRef}
                       autoFocus
                       value={titleDraft}
                       onChange={(e) => setTitleDraft(e.target.value)}
+                      onFocus={(e) => e.currentTarget.select()}
                       onBlur={commitTitle}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") commitTitle();
@@ -342,15 +412,31 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                       className="w-full rounded border border-indigo-400 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-900 outline-none"
                     />
                   ) : (
-                    <div
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        setEditingTitle(true);
-                      }}
-                      title="Double-click to rename group"
-                      className="truncate text-sm font-semibold text-slate-900"
-                    >
-                      {group.title}
+                    <div className="group/gtitle flex items-center gap-1">
+                      <span
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          startEditingTitle();
+                        }}
+                        title="Double-click to rename group"
+                        className="truncate rounded px-1 -mx-1 text-sm font-semibold text-slate-900 hover:bg-slate-100 cursor-text"
+                      >
+                        {group.title}
+                      </span>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelect();
+                          startEditingTitle();
+                        }}
+                        title="Rename group"
+                        aria-label="Rename group"
+                        className="shrink-0 rounded p-0.5 text-slate-400 opacity-70 hover:bg-slate-100 hover:text-indigo-600 hover:opacity-100 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
                     </div>
                   )}
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-slate-500">
@@ -360,6 +446,16 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                     {openPinCount > 0 && (
                       <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 font-semibold text-indigo-700">
                         {openPinCount} {openPinCount === 1 ? "pin" : "pins"}
+                      </span>
+                    )}
+                    {activeAgentPresence && (
+                      <span
+                        title={activeAgentPresence.detail}
+                        className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-1.5 py-0.2 font-semibold text-emerald-800"
+                      >
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                        <Bot className="h-2.5 w-2.5" />
+                        <span className="max-w-16 truncate">{activeAgentPresence.agentName}</span>
                       </span>
                     )}
                     {isFocused && focusBadges.length > 0 ? (
@@ -454,24 +550,7 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
                         key={thumb.id}
                         className="relative h-6 w-6 overflow-hidden rounded-md bg-slate-100 ring-2 ring-white"
                       >
-                        <img
-                          src={thumb.src}
-                          alt={thumb.title}
-                          style={
-                            thumb.crop
-                              ? {
-                                  position: "absolute",
-                                  width: `${100 / thumb.crop.width}%`,
-                                  height: `${100 / thumb.crop.height}%`,
-                                  left: `${-(thumb.crop.x / thumb.crop.width) * 100}%`,
-                                  top: `${-(thumb.crop.y / thumb.crop.height) * 100}%`,
-                                  maxWidth: "none",
-                                  maxHeight: "none",
-                                }
-                              : undefined
-                          }
-                          className={thumb.crop ? "object-fill" : "h-full w-full object-cover"}
-                        />
+                        <ResolvedThumbImg src={thumb.src} alt={thumb.title} crop={thumb.crop} />
                       </div>
                     ))}
                   </div>
@@ -529,11 +608,13 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
       } ${
         isDropTarget
           ? "border-indigo-500 border-dashed bg-indigo-500/10 ring-4 ring-indigo-400/25"
-          : isFocused
-            ? "border-amber-500 focus-spotlight-ring"
-            : selected
-              ? theme.borderSelected
-              : `${theme.border} border-dashed hover:border-solid`
+          : isDetachSource
+            ? "border-amber-400 border-dashed bg-amber-500/[0.06] ring-2 ring-amber-400/25"
+            : isFocused
+              ? "border-amber-500 focus-spotlight-ring"
+              : selected
+                ? theme.borderSelected
+                : `${theme.border} border-dashed hover:border-solid`
       } ${isDimmed ? "opacity-35" : "opacity-100"} ${
         tool === "hand" ? "cursor-grab" : "cursor-move"
       }`}
@@ -547,9 +628,11 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
           <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${theme.dot}`} />
           {editingTitle ? (
             <input
+              ref={titleInputRef}
               autoFocus
               value={titleDraft}
               onChange={(e) => setTitleDraft(e.target.value)}
+              onFocus={(e) => e.currentTarget.select()}
               onBlur={commitTitle}
               onKeyDown={(e) => {
                 if (e.key === "Enter") commitTitle();
@@ -562,23 +645,68 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
               className="w-40 rounded border border-indigo-400 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-900 outline-none"
             />
           ) : (
-            <span
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                setEditingTitle(true);
-              }}
-              title="Double-click to rename group"
-              className={`max-w-52 truncate text-xs font-semibold ${theme.headerText}`}
-            >
-              {group.title}
-            </span>
+            <div className="flex min-w-0 items-center gap-1">
+              <span
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  startEditingTitle();
+                }}
+                title="Double-click to rename group"
+                className={`max-w-52 truncate rounded px-1 -mx-1 text-xs font-semibold hover:bg-slate-100/90 cursor-text ${theme.headerText}`}
+              >
+                {group.title}
+              </span>
+              <button
+                type="button"
+                data-group-rename-btn={group.id}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelect();
+                  startEditingTitle();
+                }}
+                title="Rename group"
+                aria-label="Rename group"
+                className={`shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-indigo-600 transition-opacity cursor-pointer ${
+                  selected ? "opacity-100" : "opacity-60 group-hover/groupbox:opacity-100"
+                }`}
+              >
+                <Pencil className="h-3 w-3" />
+              </button>
+            </div>
           )}
-          <span className="rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] font-semibold text-slate-500">
+          <span className="shrink-0 whitespace-nowrap rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] font-semibold text-slate-500">
             {members.length} {members.length === 1 ? "item" : "items"}
           </span>
+          {isStacked && (
+            <button
+              type="button"
+              data-group-stacked-badge={group.id}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onFitToMembers();
+              }}
+              title="Cards are stacked to fit — click to expand group back to full spacing"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-violet-100 px-1.5 py-0.2 text-[10px] font-semibold text-violet-700 hover:bg-violet-200/80 transition-colors cursor-pointer"
+            >
+              <Layers className="h-2.5 w-2.5" />
+              <span>Stacked</span>
+            </button>
+          )}
           {openPinCount > 0 && (
-            <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700">
+            <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700">
               {openPinCount} {openPinCount === 1 ? "pin" : "pins"}
+            </span>
+          )}
+          {activeAgentPresence && (
+            <span
+              title={activeAgentPresence.detail}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-800"
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+              <Bot className="h-2.5 w-2.5" />
+              <span className="max-w-20 truncate">{activeAgentPresence.agentName}</span>
             </span>
           )}
           {isFocused && focusBadges.length > 0 ? (
@@ -667,11 +795,18 @@ export const CanvasGroupBox = memo(function CanvasGroupBox({
         </div>
       </div>
 
-      {/* Drop Target Hint */}
+      {/* Drop Target / Detach Hint */}
       {isDropTarget && (
         <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
           <span className="rounded-full bg-indigo-600 px-3 py-1 text-[11px] font-semibold text-white shadow-md">
             Drop to add into &ldquo;{group.title}&rdquo;
+          </span>
+        </div>
+      )}
+      {isDetachSource && !isDropTarget && (
+        <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+          <span className="rounded-full bg-amber-500 px-3 py-1 text-[11px] font-semibold text-white shadow-md">
+            Release to remove from &ldquo;{group.title}&rdquo;
           </span>
         </div>
       )}

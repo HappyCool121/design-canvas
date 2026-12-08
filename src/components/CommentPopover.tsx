@@ -13,7 +13,7 @@ interface CommentPopoverProps {
   targetNode?: CanvasNode;
   onClose: () => void;
   onSubmitNew?: (body: string) => Promise<void>;
-  onReply?: (threadId: string, body: string) => Promise<void>;
+  onReply?: (threadId: string, body: string) => Promise<boolean | void>;
   onToggleStatus?: (threadId: string, nextStatus: "open" | "resolved") => Promise<void>;
   onDelete?: (threadId: string) => Promise<void>;
 }

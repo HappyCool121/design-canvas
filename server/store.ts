@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { nanoid } from "nanoid";
-import sharp from "sharp";
+import { isValidImageBuffer, probeImageDimensions } from "./image-meta.js";
 import {
   VIEWPORT_PRESET_SIZES,
   type AgentActivityEvent,
@@ -51,8 +51,10 @@ import {
   remapPinForCropChange,
 } from "../shared/crop.js";
 import {
+  VIDEO_EXT_TO_MIME,
   extractVideoPoster,
   formatVideoTimestamp,
+  hasValidVideoSignature,
   probeVideoMetadata,
   resolveVideoMimeAndExt,
 } from "./video-meta.js";
@@ -154,11 +156,11 @@ function syncLegacyFocusProjection(doc: CanvasDocument): void {
   };
 }
 
-function createEmptyDocument(): CanvasDocument {
+export function createEmptyCanvasDocument(id = "default", name = "Untitled Design Board"): CanvasDocument {
   const defaultSession = createDefaultFocusSession();
   return {
-    id: "default",
-    name: "Untitled Design Board",
+    id,
+    name,
     nextPinNumber: 1,
     nodes: [],
     groups: [],
@@ -174,6 +176,85 @@ function createEmptyDocument(): CanvasDocument {
     currentVersion: 1,
     updatedAt: defaultSession.updatedAt,
   };
+}
+
+export function normalizeCanvasDocument(
+  parsed: Partial<CanvasDocument> | null | undefined,
+  fallbackId = "default",
+  fallbackName = "Untitled Design Board",
+): CanvasDocument {
+  if (!parsed || typeof parsed !== "object") {
+    return createEmptyCanvasDocument(fallbackId, fallbackName);
+  }
+  const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+  const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
+  const nodeIdSet = new Set(nodes.map((n) => n.id));
+  const groupIdSet = new Set(groups.map((g) => g.id));
+  const now = parsed.updatedAt || new Date().toISOString();
+
+  let focusSessions: FocusSession[] = [];
+  if (Array.isArray(parsed.focusSessions) && parsed.focusSessions.length > 0) {
+    focusSessions = parsed.focusSessions.map((rawS, idx) => ({
+      id: typeof rawS?.id === "string" && rawS.id.trim() ? rawS.id : idx === 0 ? "default" : nanoid(8),
+      name: typeof rawS?.name === "string" && rawS.name.trim() ? rawS.name.trim() : `Focus ${idx + 1}`,
+      color: FOCUS_COLOR_CYCLE.includes(rawS?.color as FocusColor)
+        ? (rawS.color as FocusColor)
+        : FOCUS_COLOR_CYCLE[idx % FOCUS_COLOR_CYCLE.length],
+      nodeIds: Array.isArray(rawS?.nodeIds)
+        ? Array.from(new Set(rawS.nodeIds.filter((id) => nodeIdSet.has(id))))
+        : [],
+      groupIds: Array.isArray(rawS?.groupIds)
+        ? Array.from(new Set(rawS.groupIds.filter((id) => groupIdSet.has(id))))
+        : [],
+      note: typeof rawS?.note === "string" ? rawS.note : "",
+      restrictionMode:
+        rawS?.restrictionMode === "write-scoped" || rawS?.restrictionMode === "isolated"
+          ? rawS.restrictionMode
+          : "unrestricted",
+      allowCreate: typeof rawS?.allowCreate === "boolean" ? rawS.allowCreate : true,
+      exclusiveWriteLock: Boolean(rawS?.exclusiveWriteLock),
+      assignedAgent:
+        typeof rawS?.assignedAgent === "string" && rawS.assignedAgent.trim() ? rawS.assignedAgent.trim() : null,
+      createdAt: rawS?.createdAt || now,
+      updatedAt: rawS?.updatedAt || now,
+    }));
+  } else {
+    const rawFocus = parsed.focus;
+    const migrated = createDefaultFocusSession({
+      nodeIds: Array.isArray(rawFocus?.nodeIds)
+        ? Array.from(new Set(rawFocus.nodeIds.filter((id) => nodeIdSet.has(id))))
+        : [],
+      groupIds: Array.isArray(rawFocus?.groupIds)
+        ? Array.from(new Set(rawFocus.groupIds.filter((id) => groupIdSet.has(id))))
+        : [],
+      note: typeof rawFocus?.note === "string" ? rawFocus.note : "",
+      updatedAt: rawFocus?.updatedAt || now,
+    });
+    focusSessions = [migrated];
+  }
+
+  const activeId =
+    typeof parsed.activeFocusSessionId === "string" &&
+    focusSessions.some((s) => s.id === parsed.activeFocusSessionId)
+      ? parsed.activeFocusSessionId
+      : focusSessions[0].id;
+
+  const doc: CanvasDocument = {
+    id: typeof parsed.id === "string" && parsed.id.trim() && parsed.id !== "__new__" ? parsed.id.trim() : fallbackId,
+    name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : fallbackName,
+    nextPinNumber:
+      typeof parsed.nextPinNumber === "number" ? parsed.nextPinNumber : (parsed.threads?.length || 0) + 1,
+    nodes,
+    groups,
+    threads: Array.isArray(parsed.threads) ? parsed.threads : [],
+    focus: createEmptyFocus(),
+    focusSessions,
+    activeFocusSessionId: activeId,
+    currentVersion: typeof parsed.currentVersion === "number" ? parsed.currentVersion : 1,
+    updatedAt: now,
+  };
+  syncLegacyFocusProjection(doc);
+  return doc;
 }
 
 function defaultAuthorName(role: AuthorRole): string {
@@ -195,14 +276,18 @@ function fitInitialCanvasSize(naturalWidth: number, naturalHeight: number): {
 }
 
 export class CanvasStore {
+  public readonly boardId: string;
   public readonly dataDir: string;
   public readonly assetsDir: string;
   public readonly history: HistoryManager;
   private readonly docPath: string;
+  private readonly defaultName: string;
   private readonly events = new EventEmitter();
   private doc: CanvasDocument;
 
-  constructor(dataDir?: string) {
+  constructor(dataDir?: string, options?: { boardId?: string; defaultName?: string }) {
+    this.boardId = options?.boardId?.trim() || "default";
+    this.defaultName = options?.defaultName?.trim() || "Untitled Design Board";
     this.dataDir = path.resolve(dataDir || process.env.CANVAS_DATA_DIR || path.join(process.cwd(), "data"));
     this.assetsDir = path.join(this.dataDir, "assets");
     this.docPath = path.join(this.dataDir, "canvas.json");
@@ -218,86 +303,66 @@ export class CanvasStore {
 
   private loadFromDisk(): CanvasDocument {
     if (!fs.existsSync(this.docPath)) {
-      const initial = createEmptyDocument();
+      const initial = createEmptyCanvasDocument(this.boardId, this.defaultName);
       this.saveToDisk(initial);
       return initial;
     }
     try {
       const raw = fs.readFileSync(this.docPath, "utf-8");
       const parsed = JSON.parse(raw) as Partial<CanvasDocument>;
-      const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
-      const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
-      const nodeIdSet = new Set(nodes.map((n) => n.id));
-      const groupIdSet = new Set(groups.map((g) => g.id));
-      const now = parsed.updatedAt || new Date().toISOString();
-
-      let focusSessions: FocusSession[] = [];
-      if (Array.isArray(parsed.focusSessions) && parsed.focusSessions.length > 0) {
-        focusSessions = parsed.focusSessions.map((rawS, idx) => ({
-          id: typeof rawS?.id === "string" && rawS.id.trim() ? rawS.id : idx === 0 ? "default" : nanoid(8),
-          name: typeof rawS?.name === "string" && rawS.name.trim() ? rawS.name.trim() : `Focus ${idx + 1}`,
-          color: FOCUS_COLOR_CYCLE.includes(rawS?.color as FocusColor)
-            ? (rawS.color as FocusColor)
-            : FOCUS_COLOR_CYCLE[idx % FOCUS_COLOR_CYCLE.length],
-          nodeIds: Array.isArray(rawS?.nodeIds)
-            ? Array.from(new Set(rawS.nodeIds.filter((id) => nodeIdSet.has(id))))
-            : [],
-          groupIds: Array.isArray(rawS?.groupIds)
-            ? Array.from(new Set(rawS.groupIds.filter((id) => groupIdSet.has(id))))
-            : [],
-          note: typeof rawS?.note === "string" ? rawS.note : "",
-          restrictionMode:
-            rawS?.restrictionMode === "write-scoped" || rawS?.restrictionMode === "isolated"
-              ? rawS.restrictionMode
-              : "unrestricted",
-          allowCreate: typeof rawS?.allowCreate === "boolean" ? rawS.allowCreate : true,
-          exclusiveWriteLock: Boolean(rawS?.exclusiveWriteLock),
-          assignedAgent: typeof rawS?.assignedAgent === "string" && rawS.assignedAgent.trim() ? rawS.assignedAgent.trim() : null,
-          createdAt: rawS?.createdAt || now,
-          updatedAt: rawS?.updatedAt || now,
-        }));
-      } else {
-        const rawFocus = parsed.focus;
-        const migrated = createDefaultFocusSession({
-          nodeIds: Array.isArray(rawFocus?.nodeIds)
-            ? Array.from(new Set(rawFocus.nodeIds.filter((id) => nodeIdSet.has(id))))
-            : [],
-          groupIds: Array.isArray(rawFocus?.groupIds)
-            ? Array.from(new Set(rawFocus.groupIds.filter((id) => groupIdSet.has(id))))
-            : [],
-          note: typeof rawFocus?.note === "string" ? rawFocus.note : "",
-          updatedAt: rawFocus?.updatedAt || now,
-        });
-        focusSessions = [migrated];
-      }
-
-      const activeId =
-        typeof parsed.activeFocusSessionId === "string" &&
-        focusSessions.some((s) => s.id === parsed.activeFocusSessionId)
-          ? parsed.activeFocusSessionId
-          : focusSessions[0].id;
-
-      const doc: CanvasDocument = {
-        id: parsed.id || "default",
-        name: parsed.name || "Untitled Design Board",
-        nextPinNumber:
-          typeof parsed.nextPinNumber === "number" ? parsed.nextPinNumber : (parsed.threads?.length || 0) + 1,
-        nodes,
-        groups,
-        threads: Array.isArray(parsed.threads) ? parsed.threads : [],
-        focus: createEmptyFocus(),
-        focusSessions,
-        activeFocusSessionId: activeId,
-        currentVersion: typeof parsed.currentVersion === "number" ? parsed.currentVersion : 1,
-        updatedAt: now,
-      };
-      syncLegacyFocusProjection(doc);
-      return doc;
+      return normalizeCanvasDocument(parsed, this.boardId, this.defaultName);
     } catch {
-      const fallback = createEmptyDocument();
+      const fallback = createEmptyCanvasDocument(this.boardId, this.defaultName);
       this.saveToDisk(fallback);
       return fallback;
     }
+  }
+
+  /**
+   * Synchronizes an externally loaded or edited CanvasDocument (e.g. from an Orca .canvas.json
+   * custom editor session or disk edit) into this live store without creating noisy no-op versions.
+   */
+  public hydrateDocument(incoming: Partial<CanvasDocument>, options?: { recordHistory?: boolean }): CanvasDocument {
+    const normalized = normalizeCanvasDocument(incoming, this.boardId, this.defaultName);
+    const beforeDoc = structuredClone(this.doc);
+    const changes = computeDocumentChanges(beforeDoc, normalized);
+    if (changes.length === 0) {
+      return this.getCanvas();
+    }
+    this.doc = normalized;
+    if (options?.recordHistory) {
+      return this.commit(beforeDoc, {
+        action: "node:updated",
+        actor: HUMAN_ACTOR,
+        summary: `Synced external edit to "${normalized.name}"`,
+      }).doc;
+    }
+    // Preserve incoming updatedAt during hydration so attaching an existing .canvas.json
+    // does not churn timestamps or mark clean editor tabs dirty.
+    this.doc.updatedAt = normalized.updatedAt || new Date().toISOString();
+    syncLegacyFocusProjection(this.doc);
+    this.saveToDisk(this.doc);
+    const snapshot = structuredClone(this.doc);
+    this.events.emit("change", snapshot);
+    return snapshot;
+  }
+
+  private assertExpectedVersion(expectedVersion?: number): void {
+    if (expectedVersion === undefined) return;
+    if (this.doc.currentVersion === expectedVersion) return;
+    let diffHint = "";
+    try {
+      const cmp = this.compareVersions(expectedVersion, this.doc.currentVersion);
+      const actors = cmp.actors.length > 0 ? ` by ${cmp.actors.join(", ")}` : "";
+      diffHint = ` Intervening changes${actors}: ${cmp.summary}. Call get_canvas or compare_versions(${expectedVersion}, ${this.doc.currentVersion}) before retrying.`;
+    } catch {
+      diffHint = " Call get_canvas to refresh before retrying.";
+    }
+    throw new SandboxError(
+      `Version conflict: expected canvas v${expectedVersion}, but current board "${this.doc.name}" is at v${this.doc.currentVersion}.${diffHint}`,
+      409,
+      "VERSION_CONFLICT",
+    );
   }
 
   private saveToDisk(doc: CanvasDocument): void {
@@ -671,14 +736,10 @@ export class CanvasStore {
 
     let naturalWidth = 800;
     let naturalHeight = 600;
-    try {
-      const meta = await sharp(params.buffer).metadata();
-      if (meta.width && meta.height) {
-        naturalWidth = meta.width;
-        naturalHeight = meta.height;
-      }
-    } catch {
-      // Keep safe defaults for non-raster or unusual formats
+    const probed = probeImageDimensions(params.buffer);
+    if (probed && probed.width > 0 && probed.height > 0) {
+      naturalWidth = probed.width;
+      naturalHeight = probed.height;
     }
 
     const fitted = fitInitialCanvasSize(naturalWidth, naturalHeight);
@@ -738,10 +799,25 @@ export class CanvasStore {
     if (!fs.existsSync(resolved)) {
       throw new Error(`Image file not found: ${resolved}`);
     }
-    const buffer = fs.readFileSync(resolved);
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      throw new Error(`Image path is not a regular file: ${resolved}`);
+    }
+    if (stat.size > 50 * 1024 * 1024) {
+      throw new Error(`Image file exceeds maximum allowed size of 50 MiB`);
+    }
     const filename = path.basename(resolved);
     const ext = path.extname(filename).toLowerCase();
-    const mimeType = EXT_TO_MIME[ext] || "image/png";
+    const mimeType = EXT_TO_MIME[ext];
+    if (!mimeType) {
+      throw new Error(
+        `Unsupported image file extension "${ext || "(none)"}". Allowed: ${Object.keys(EXT_TO_MIME).join(", ")}`,
+      );
+    }
+    const buffer = fs.readFileSync(resolved);
+    if (!isValidImageBuffer(buffer)) {
+      throw new Error(`File "${filename}" does not contain a valid image header`);
+    }
     return this.addImageNodeFromBuffer(
       {
         buffer,
@@ -994,7 +1070,30 @@ export class CanvasStore {
     if (!fs.existsSync(resolved)) {
       throw new Error(`Video file not found: ${resolved}`);
     }
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      throw new Error(`Video path is not a regular file: ${resolved}`);
+    }
+    if (stat.size > 250 * 1024 * 1024) {
+      throw new Error(`Video file exceeds maximum allowed size of 250 MiB`);
+    }
     const filename = path.basename(resolved);
+    const ext = path.extname(filename).toLowerCase();
+    if (!(ext in VIDEO_EXT_TO_MIME)) {
+      throw new Error(
+        `Unsupported video file extension "${ext || "(none)"}". Allowed: ${Object.keys(VIDEO_EXT_TO_MIME).join(", ")}`,
+      );
+    }
+    const headerBuf = Buffer.alloc(Math.min(stat.size, 64));
+    const fd = fs.openSync(resolved, "r");
+    try {
+      fs.readSync(fd, headerBuf, 0, headerBuf.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (!hasValidVideoSignature(headerBuf)) {
+      throw new Error(`File "${filename}" does not contain a valid video container header`);
+    }
     return this.addVideoNodeFromFile(
       {
         sourceFilePath: resolved,
@@ -1214,11 +1313,36 @@ export class CanvasStore {
 </html>`;
   }
 
+  /**
+   * Renders an inline HTML prototype with local `/assets/<filename>` URLs inlined as data URIs
+   * so it can render offline inside zero-network isolated plugin frames via `<iframe srcDoc>`.
+   */
+  public renderInlineSrcDocHtml(node: WebPreviewNode): string {
+    const html = this.renderPreviewHtmlDocument(node);
+    const MAX_INLINE_BYTES = 10 * 1024 * 1024;
+    return html.replace(/(["'(])\/assets\/([a-zA-Z0-9._-]+)(["')])/g, (full, open, fileName, close) => {
+      try {
+        const safeName = path.basename(fileName);
+        const diskPath = path.join(this.assetsDir, safeName);
+        if (!fs.existsSync(diskPath)) return full;
+        const stat = fs.statSync(diskPath);
+        if (!stat.isFile() || stat.size > MAX_INLINE_BYTES) return full;
+        const ext = path.extname(safeName).toLowerCase();
+        const mime = EXT_TO_MIME[ext] || "application/octet-stream";
+        const b64 = fs.readFileSync(diskPath).toString("base64");
+        return `${open}data:${mime};base64,${b64}${close}`;
+      } catch {
+        return full;
+      }
+    });
+  }
+
   public updateNode(nodeId: string, patch: UpdateNodeInput, actor?: ActorContext): CanvasNode | null {
     const node = this.doc.nodes.find((n) => n.id === nodeId);
     if (!node) return null;
 
     assertCanMutateNode(this.doc, actor, nodeId, { targetGroupId: patch.groupId });
+    this.assertExpectedVersion(patch.expectedVersion);
 
     const beforeDoc = structuredClone(this.doc);
 
@@ -1449,6 +1573,7 @@ export class CanvasStore {
       addNodeIds: patch.addNodeIds,
       removeNodeIds: patch.removeNodeIds,
     });
+    this.assertExpectedVersion(patch.expectedVersion);
 
     const beforeDoc = structuredClone(this.doc);
     const now = new Date().toISOString();

@@ -11,6 +11,12 @@
     "build": "pnpm build:web && pnpm build:server",
     "build:web": "tsc --noEmit && vite build",
     "build:server": "tsc -p tsconfig.server.json",
+    "build:plugin": "node scripts/build-plugin.mjs",
+    "plugin:validate": "orca plugin validate ./orca-plugin --json",
+    "plugin:inspect": "orca plugin inspect ./orca-plugin --json",
+    "plugin:check": "orca plugin check ./orca-plugin --json",
+    "plugin:test": "orca plugin test ./orca-plugin --json",
+    "plugin:dev": "orca plugin dev watch ./orca-plugin --check --json",
     "start": "node dist-server/server/index.js",
     "test": "vitest run"
   },
@@ -29,6 +35,7 @@
     "zustand": "^5.0.5"
   },
   "devDependencies": {
+    "@resvg/resvg-wasm": "^2.6.2",
     "@tailwindcss/vite": "^4.1.7",
     "@types/cors": "^2.8.18",
     "@types/express": "^5.0.2",
@@ -39,6 +46,7 @@
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^4.5.0",
     "concurrently": "^9.1.2",
+    "esbuild": "^0.28.2",
     "tailwindcss": "^4.1.7",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",

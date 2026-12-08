@@ -24,6 +24,28 @@ export const VIDEO_EXT_TO_MIME: Record<string, string> = {
   ".mkv": "video/x-matroska",
 };
 
+export function hasValidVideoSignature(buffer: Buffer): boolean {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
+  // ISO BMFF (MP4 / MOV / M4V): box type at bytes 4..8
+  const boxType = buffer.subarray(4, 8).toString("ascii");
+  if (boxType === "ftyp" || boxType === "moov" || boxType === "mdat" || boxType === "wide" || boxType === "free") {
+    return true;
+  }
+  // EBML (WebM / MKV): 0x1A 0x45 0xDF 0xA3
+  if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+    return true;
+  }
+  // Ogg container (OGV / OGG)
+  if (buffer.subarray(0, 4).toString("ascii") === "OggS") {
+    return true;
+  }
+  // AVI / RIFF fallback
+  if (buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "AVI ") {
+    return true;
+  }
+  return false;
+}
+
 export function isVideoMimeOrExt(mimeType?: string, filename?: string): boolean {
   const normalizedMime = (mimeType || "").toLowerCase().split(";")[0].trim();
   if (normalizedMime.startsWith("video/")) return true;

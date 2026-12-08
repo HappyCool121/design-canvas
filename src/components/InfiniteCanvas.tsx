@@ -10,8 +10,14 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import type { CanvasNode, CommentAnchor, CommentThread, WebPreviewNode } from "../../shared/types";
+import type { CanvasGroup, CanvasNode, CommentAnchor, CommentThread, WebPreviewNode } from "../../shared/types";
 import type { FocusBadgeInfo } from "../canvas/focusColors";
+import {
+  computeGroupLayout,
+  expandGroupBoundsToFitNode,
+  type GroupLayoutResult,
+  type GroupMemberRenderSlot,
+} from "../canvas/groupLayout";
 import { isSupportedMediaFile } from "../canvas/media";
 import { useCanvasStore } from "../store/useCanvasStore";
 import {
@@ -57,6 +63,7 @@ export function InfiniteCanvas({
     videoSeekRequest,
     focusSpotlightDim,
     focusDimMode,
+    activeAgentPresence,
     setViewport,
     setLivePreviewCount,
     setTool,
@@ -87,6 +94,7 @@ export function InfiniteCanvas({
     focusCurrentSelection,
     toggleFocusItems,
     undoLastVersion,
+    redoLastVersion,
     submitDraftPin,
     replyThread,
     setThreadStatus,
@@ -111,6 +119,13 @@ export function InfiniteCanvas({
     endY: number;
   } | null>(null);
   const [dropTargetGroupId, setDropTargetGroupId] = useState<string | null>(null);
+  const [draggingMember, setDraggingMember] = useState<{
+    id: string;
+    groupId: string;
+    x: number;
+    y: number;
+    detaching: boolean;
+  } | null>(null);
   const [interactivePreviewIds, setInteractivePreviewIds] = useState<Set<string>>(() => new Set());
   const [hoveredPreviewId, setHoveredPreviewId] = useState<string | null>(null);
 
@@ -200,9 +215,19 @@ export function InfiniteCanvas({
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z") && !e.shiftKey) {
+      if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z")) {
         e.preventDefault();
-        void undoLastVersion();
+        if (e.shiftKey) {
+          void redoLastVersion();
+        } else {
+          void undoLastVersion();
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && (e.key === "y" || e.key === "Y") && !e.shiftKey) {
+        e.preventDefault();
+        void redoLastVersion();
         return;
       }
 
@@ -300,6 +325,7 @@ export function InfiniteCanvas({
     setTool,
     setWebPreviewModalOpen,
     undoLastVersion,
+    redoLastVersion,
   ]);
 
   // Global Cmd/Ctrl+V image or video paste directly onto viewport center
@@ -474,8 +500,28 @@ export function InfiniteCanvas({
       const currentDoc = useCanvasStore.getState().document;
       if (!currentDoc) return;
       const collapsedIds = new Set(currentDoc.groups.filter((g) => g.collapsed).map((g) => g.id));
+      const membersMap = new Map<string, CanvasNode[]>();
+      for (const n of currentDoc.nodes) {
+        if (!n.groupId) continue;
+        const list = membersMap.get(n.groupId) ?? [];
+        list.push(n);
+        membersMap.set(n.groupId, list);
+      }
+      const renderPosMap = new Map<string, { x: number; y: number }>();
+      for (const g of currentDoc.groups) {
+        if (g.collapsed) continue;
+        const layout = computeGroupLayout(g, membersMap.get(g.id) ?? []);
+        for (const [id, slot] of layout.positions.entries()) {
+          renderPosMap.set(id, { x: slot.x, y: slot.y });
+        }
+      }
       const hitNodeIds = currentDoc.nodes
-        .filter((n) => (!n.groupId || !collapsedIds.has(n.groupId)) && rectsIntersect(selBox, n))
+        .filter((n) => {
+          if (n.groupId && collapsedIds.has(n.groupId)) return false;
+          const pos = renderPosMap.get(n.id);
+          const rect = pos ? { x: pos.x, y: pos.y, width: n.width, height: n.height } : n;
+          return rectsIntersect(selBox, rect);
+        })
         .map((n) => n.id);
 
       if (hitNodeIds.length > 0) {
@@ -648,6 +694,30 @@ export function InfiniteCanvas({
     return map;
   }, [membersByGroup, threadsByNode]);
 
+  // Progressive card-stacking layouts for expanded groups (non-destructive)
+  const groupLayouts = useMemo(() => {
+    const map = new Map<string, GroupLayoutResult>();
+    for (const group of groups) {
+      if (group.collapsed) continue;
+      const members = membersByGroup.get(group.id) ?? [];
+      map.set(group.id, computeGroupLayout(group, members));
+    }
+    return map;
+  }, [groups, membersByGroup]);
+
+  const memberRenderSlots = useMemo(() => {
+    const map = new Map<string, { group: CanvasGroup; slot: GroupMemberRenderSlot }>();
+    for (const group of groups) {
+      if (group.collapsed) continue;
+      const layout = groupLayouts.get(group.id);
+      if (!layout) continue;
+      for (const [nodeId, slot] of layout.positions.entries()) {
+        map.set(nodeId, { group, slot });
+      }
+    }
+    return map;
+  }, [groups, groupLayouts]);
+
   // Visible nodes (exclude members hidden inside collapsed groups)
   const uncollapsedNodes = useMemo(
     () => nodes.filter((n) => !n.groupId || !collapsedGroupIds.has(n.groupId)),
@@ -674,9 +744,12 @@ export function InfiniteCanvas({
       if (node.type !== "web-preview") continue;
       const isInteractiveNow = interactivePreviewIds.has(node.id);
       const isHoveredNow = hoveredPreviewId === node.id;
+      const slot = memberRenderSlots.get(node.id)?.slot;
+      const nodeX = slot?.x ?? node.x;
+      const nodeY = slot?.y ?? node.y;
       const inView = rectsIntersect(visibleWorldBounds, {
-        x: node.x,
-        y: node.y,
+        x: nodeX,
+        y: nodeY,
         width: node.width,
         height: node.height + 80,
       });
@@ -715,8 +788,8 @@ export function InfiniteCanvas({
       }
 
       // Auto mode: rank visible previews and keep up to MAX_AUTO_LIVE_PREVIEWS mounted live
-      const cx = node.x + node.width / 2;
-      const cy = node.y + node.height / 2;
+      const cx = nodeX + node.width / 2;
+      const cy = nodeY + node.height / 2;
       const dist = Math.hypot(cx - viewportCenterWorld.x, cy - viewportCenterWorld.y);
       let priority = 0;
       if (isInteractiveNow) priority += 1000;
@@ -744,6 +817,7 @@ export function InfiniteCanvas({
     return { liveIds, reasonById };
   }, [
     uncollapsedNodes,
+    memberRenderSlots,
     visibleWorldBounds,
     viewport.zoom,
     viewportCenterWorld.x,
@@ -783,10 +857,35 @@ export function InfiniteCanvas({
         return;
       }
 
+      const draggedNode = doc.nodes.find((n) => n.id === draggedId);
+      if (draggedNode?.groupId) {
+        // Keep siblings & group layout completely stationary while dragging any group member;
+        // allow dragging freely past the border to detach or move into another group.
+        const parentGroup = doc.groups.find((g) => g.id === draggedNode.groupId);
+        const cx = nextX + draggedNode.width / 2;
+        const cy = nextY + draggedNode.height / 2;
+        const stillInsideParent = parentGroup ? pointInRect(cx, cy, parentGroup) : false;
+        if (!stillInsideParent) {
+          const hitOtherGroup = doc.groups.find(
+            (g) => g.id !== draggedNode.groupId && !g.collapsed && pointInRect(cx, cy, g),
+          );
+          setDropTargetGroupId(hitOtherGroup?.id ?? null);
+        } else {
+          setDropTargetGroupId(null);
+        }
+        setDraggingMember({
+          id: draggedId,
+          groupId: draggedNode.groupId,
+          x: nextX,
+          y: nextY,
+          detaching: !stillInsideParent,
+        });
+        return;
+      }
+
       updateNodeLocal(draggedId, { x: nextX, y: nextY });
 
       // Check if an ungrouped node is hovering inside an expanded group
-      const draggedNode = doc.nodes.find((n) => n.id === draggedId);
       if (draggedNode && !draggedNode.groupId) {
         const cx = nextX + draggedNode.width / 2;
         const cy = nextY + draggedNode.height / 2;
@@ -804,6 +903,7 @@ export function InfiniteCanvas({
       const state = useCanvasStore.getState();
       const doc = state.document;
       setDropTargetGroupId(null);
+      setDraggingMember(null);
 
       if (multiDragOriginsRef.current.size > 1) {
         const moves: Array<{ id: string; x: number; y: number }> = [];
@@ -817,24 +917,104 @@ export function InfiniteCanvas({
       multiDragOriginsRef.current.clear();
 
       const draggedNode = doc?.nodes.find((n) => n.id === draggedId);
-      let adoptGroupId: string | undefined;
+      if (doc && draggedNode?.groupId) {
+        const parentGroup = doc.groups.find((g) => g.id === draggedNode.groupId);
+        const stackedEntry = memberRenderSlots.get(draggedId);
+        const wasStacked = Boolean(stackedEntry && stackedEntry.slot.stackFactor > 0.04);
+        const cx = finalX + draggedNode.width / 2;
+        const cy = finalY + draggedNode.height / 2;
+        const stillInsideParent = parentGroup ? pointInRect(cx, cy, parentGroup) : false;
+
+        if (!stillInsideParent) {
+          // Dragged past the group border: detach onto canvas or move into another group
+          const targetGroup = doc.groups.find(
+            (g) => g.id !== draggedNode.groupId && !g.collapsed && pointInRect(cx, cy, g),
+          );
+          const nextGroupId = targetGroup?.id ?? null;
+          updateNodeLocal(draggedId, { x: finalX, y: finalY, groupId: nextGroupId });
+          void persistNodePatch(draggedId, {
+            x: finalX,
+            y: finalY,
+            groupId: nextGroupId,
+            bringToFront: true,
+          });
+          if (targetGroup && !groupLayouts.get(targetGroup.id)?.isStacked) {
+            const expanded = expandGroupBoundsToFitNode(targetGroup, {
+              ...draggedNode,
+              x: finalX,
+              y: finalY,
+            });
+            if (expanded) {
+              updateGroupLocal(targetGroup.id, expanded);
+              void persistGroupPatch(targetGroup.id, expanded);
+            }
+          }
+          return;
+        }
+
+        if (wasStacked) {
+          // Released inside stacked group: keep saved expanded layout intact, stay on top of stack
+          void persistNodePatch(draggedId, { bringToFront: true });
+          return;
+        }
+
+        // Released inside an expanded group: commit new coordinates and auto-expand the box
+        // if dropped near an edge so siblings never shift and card stacking never triggers unexpectedly.
+        updateNodeLocal(draggedId, { x: finalX, y: finalY });
+        void persistNodePatch(draggedId, {
+          x: finalX,
+          y: finalY,
+          bringToFront: true,
+        });
+        if (parentGroup) {
+          const expanded = expandGroupBoundsToFitNode(parentGroup, {
+            ...draggedNode,
+            x: finalX,
+            y: finalY,
+          });
+          if (expanded) {
+            updateGroupLocal(parentGroup.id, expanded);
+            void persistGroupPatch(parentGroup.id, expanded);
+          }
+        }
+        return;
+      }
+
+      let adoptGroup: CanvasGroup | undefined;
       if (doc && draggedNode && !draggedNode.groupId) {
         const cx = finalX + draggedNode.width / 2;
         const cy = finalY + draggedNode.height / 2;
-        const hitGroup = doc.groups.find((g) => !g.collapsed && pointInRect(cx, cy, g));
-        if (hitGroup) {
-          adoptGroupId = hitGroup.id;
-        }
+        adoptGroup = doc.groups.find((g) => !g.collapsed && pointInRect(cx, cy, g));
       }
 
       void persistNodePatch(draggedId, {
         x: finalX,
         y: finalY,
         bringToFront: true,
-        ...(adoptGroupId ? { groupId: adoptGroupId } : {}),
+        ...(adoptGroup ? { groupId: adoptGroup.id } : {}),
       });
+
+      if (adoptGroup && draggedNode && !groupLayouts.get(adoptGroup.id)?.isStacked) {
+        const expanded = expandGroupBoundsToFitNode(adoptGroup, {
+          ...draggedNode,
+          x: finalX,
+          y: finalY,
+        });
+        if (expanded) {
+          updateGroupLocal(adoptGroup.id, expanded);
+          void persistGroupPatch(adoptGroup.id, expanded);
+        }
+      }
     },
-    [persistBatchMoveNodes, persistNodePatch],
+    [
+      groupLayouts,
+      memberRenderSlots,
+      persistBatchMoveNodes,
+      persistGroupPatch,
+      persistNodePatch,
+      updateGroupLocal,
+      updateNodeLocal,
+    ],
   );
 
   const canvasThreads = useMemo(
@@ -864,9 +1044,10 @@ export function InfiniteCanvas({
       };
     }
 
+    const slot = memberRenderSlots.get(node.id)?.slot;
     const headerOffset = node.type === "web-preview" ? 68 : 28;
-    const worldX = node.x + anchor.nx * node.width;
-    const worldY = node.y + headerOffset + anchor.ny * node.height;
+    const worldX = (slot?.x ?? node.x) + anchor.nx * node.width;
+    const worldY = (slot?.y ?? node.y) + headerOffset + anchor.ny * node.height;
     return worldToScreen(worldX, worldY, viewport);
   };
 
@@ -944,6 +1125,7 @@ export function InfiniteCanvas({
         {/* Collapsible Bounding-Box Groups */}
         {groups.map((group) => {
           const members = membersByGroup.get(group.id) ?? [];
+          const layout = groupLayouts.get(group.id);
           const groupBadges = focusBadgesByGroup.get(group.id) ?? [];
           const isGroupInDimTarget =
             focusGroupSet.has(group.id) || members.some((m) => focusNodeSet.has(m.id));
@@ -963,6 +1145,11 @@ export function InfiniteCanvas({
               activeFocusSessionName={activeFocusSession?.name ?? "Default"}
               isDimmed={isDimmed}
               isDropTarget={dropTargetGroupId === group.id}
+              isDetachSource={Boolean(draggingMember?.detaching && draggingMember.groupId === group.id)}
+              minWidth={layout?.minWidth}
+              minHeight={layout?.minHeight}
+              isStacked={layout?.isStacked ?? false}
+              activeAgentPresence={activeAgentPresence[group.id]}
               onSelect={() => selectGroup(group.id)}
               onBringToFront={() => {
                 const maxZ = Math.max(0, ...groups.map((g) => g.zIndex));
@@ -975,6 +1162,7 @@ export function InfiniteCanvas({
               }
               onLocalPatch={(patch) => updateGroupLocal(group.id, patch)}
               onPersistPatch={(patch) => void persistGroupPatch(group.id, patch)}
+              onFitToMembers={() => void persistGroupPatch(group.id, { fitToMembers: true })}
               onToggleCollapse={() => void toggleGroupCollapse(group.id)}
               onToggleFocus={() => void toggleFocusItems({ groupIds: [group.id], mode: "toggle" })}
               onUngroup={() => void deleteGroup(group.id, false)}
@@ -996,6 +1184,26 @@ export function InfiniteCanvas({
             node.type === "web-preview" ? previewRenderPlan.liveIds.has(node.id) : false;
           const snapshotReason =
             node.type === "web-preview" ? (previewRenderPlan.reasonById.get(node.id) ?? null) : null;
+          const memberSlot = memberRenderSlots.get(node.id)?.slot;
+          const isDraggingThisMember = draggingMember?.id === node.id;
+          const renderPosition = isDraggingThisMember
+            ? { x: draggingMember.x, y: draggingMember.y }
+            : memberSlot
+              ? { x: memberSlot.x, y: memberSlot.y }
+              : undefined;
+          const stackDepth =
+            memberSlot && memberSlot.stackFactor > 0.04 && !isDraggingThisMember
+              ? {
+                  index: memberSlot.stackIndex,
+                  count: memberSlot.stackCount,
+                  factor: memberSlot.stackFactor,
+                }
+              : undefined;
+          const zIndexOverride = isDraggingThisMember
+            ? 900
+            : memberSlot && memberSlot.stackFactor > 0.04
+              ? memberSlot.stackZIndex
+              : undefined;
 
           return (
             <CanvasNodeCard
@@ -1026,17 +1234,49 @@ export function InfiniteCanvas({
                   : null
               }
               isCropping={node.type === "image" && croppingNodeId === node.id}
+              renderPosition={renderPosition}
+              stackDepth={stackDepth}
+              zIndexOverride={zIndexOverride}
+              activeAgentPresence={activeAgentPresence[node.id]}
               onStartCrop={() => setCroppingNodeId(node.id)}
               onExitCrop={() => setCroppingNodeId(null)}
               onSelect={(additive) => selectNode(node.id, additive)}
               onBringToFront={() => {
                 const maxZ = Math.max(0, ...nodes.map((n) => n.zIndex));
-                if (node.zIndex < maxZ) {
+                const isTiedAtTop = nodes.some((n) => n.id !== node.id && n.zIndex === maxZ);
+                if (node.zIndex < maxZ || (node.zIndex === maxZ && isTiedAtTop)) {
                   updateNodeLocal(node.id, { zIndex: maxZ + 1 });
+                  if (memberSlot && memberSlot.stackFactor > 0.04) {
+                    void persistNodePatch(node.id, { bringToFront: true });
+                  }
                 }
               }}
               onLocalPatch={(patch) => updateNodeLocal(node.id, patch)}
-              onPersistPatch={(patch) => void persistNodePatch(node.id, patch)}
+              onPersistPatch={(patch) => {
+                void persistNodePatch(node.id, patch);
+                if (
+                  node.groupId &&
+                  (patch.width !== undefined ||
+                    patch.height !== undefined ||
+                    patch.x !== undefined ||
+                    patch.y !== undefined)
+                ) {
+                  const parentGroup = groups.find((g) => g.id === node.groupId);
+                  if (parentGroup && !parentGroup.collapsed && !groupLayouts.get(parentGroup.id)?.isStacked) {
+                    const expanded = expandGroupBoundsToFitNode(parentGroup, {
+                      ...node,
+                      ...(typeof patch.x === "number" ? { x: patch.x } : {}),
+                      ...(typeof patch.y === "number" ? { y: patch.y } : {}),
+                      ...(typeof patch.width === "number" ? { width: patch.width } : {}),
+                      ...(typeof patch.height === "number" ? { height: patch.height } : {}),
+                    });
+                    if (expanded) {
+                      updateGroupLocal(parentGroup.id, expanded);
+                      void persistGroupPatch(parentGroup.id, expanded);
+                    }
+                  }
+                }
+              }}
               onDragMove={handleNodeDragMove}
               onDragEnd={handleNodeDragEnd}
               onDelete={() => void deleteNode(node.id)}

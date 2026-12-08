@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, RotateCcw, X } from "lucide-react";
 import type { ImageCrop, ImageNode } from "../../shared/types";
+import { useResolvedAssetUrl } from "../api/assetCache";
 import {
   FULL_IMAGE_CROP,
   MIN_CROP_FRACTION,
@@ -254,6 +255,7 @@ export function ImageCropOverlay({
   const cropWidthPx = draft.width * fullW;
   const cropHeightPx = draft.height * fullH;
   const isDraftFull = normalizeImageCrop(draft) === null;
+  const resolvedSrc = useResolvedAssetUrl(node.assetUrl);
 
   return (
     <div
@@ -272,7 +274,7 @@ export function ImageCropOverlay({
       {/* Full uncropped original image behind the mask */}
       <div className="relative h-full w-full overflow-hidden rounded-[11px] bg-slate-900 shadow-2xl ring-1 ring-slate-900/20">
         <img
-          src={node.assetUrl}
+          src={resolvedSrc}
           alt={node.title}
           draggable={false}
           className="h-full w-full object-fill pointer-events-none select-none"

@@ -1,5 +1,6 @@
 import { ExternalLink, Pause, Play, Repeat, Volume2, VolumeX } from "lucide-react";
 import type { CommentThread, VideoNode } from "../../shared/types";
+import { openExternalOrSave } from "../api/assetCache";
 import { formatMediaTime } from "../canvas/media";
 
 interface VideoTransportBarProps {
@@ -124,17 +125,16 @@ export function VideoTransportBar({
         <Repeat className="h-3 w-3" />
       </button>
 
-      {/* Open in New Tab */}
+      {/* Open / Save Video */}
       {!isCompact && (
-        <a
-          href={node.assetUrl}
-          target="_blank"
-          rel="noreferrer"
-          title="Open video in new tab"
-          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+        <button
+          type="button"
+          onClick={() => void openExternalOrSave(node.assetUrl, node.filename)}
+          title="Open or save video file"
+          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
         >
           <ExternalLink className="h-3 w-3" />
-        </a>
+        </button>
       )}
     </div>
   );

@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { AlertCircle, X } from "lucide-react";
 import { useCanvasStore } from "./store/useCanvasStore";
 import { screenToWorld } from "./canvas/viewport";
+import { initOrcaThemeSync } from "./runtime/theme";
 import { InfiniteCanvas } from "./components/InfiniteCanvas";
 import { TopBar } from "./components/TopBar";
 import { Toolbar } from "./components/Toolbar";
@@ -11,14 +12,45 @@ import { AddWebPreviewModal } from "./components/AddWebPreviewModal";
 import { ContextEditorModal } from "./components/ContextEditorModal";
 
 export function App() {
-  const { connect, uploadMedia, errorMessage, clearError } = useCanvasStore();
+  const {
+    runtimeMode,
+    connect,
+    uploadMedia,
+    errorMessage,
+    clearError,
+    pendingNavigation,
+    clearPendingNavigation,
+    focusThread,
+    panToNode,
+    panToGroup,
+  } = useCanvasStore();
   const canvasContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    return connect();
+    const disposeTheme = initOrcaThemeSync();
+    const disposeConn = connect();
+    return () => {
+      disposeConn();
+      disposeTheme();
+    };
   }, [connect]);
+
+  useEffect(() => {
+    if (!pendingNavigation) return;
+    const el = canvasContainerRef.current;
+    const w = el?.clientWidth ?? 1100;
+    const h = el?.clientHeight ?? 750;
+    if (pendingNavigation.kind === "thread") {
+      focusThread(pendingNavigation.threadId, w, h);
+    } else if (pendingNavigation.kind === "node") {
+      panToNode(pendingNavigation.nodeId, w, h);
+    } else if (pendingNavigation.kind === "group") {
+      panToGroup(pendingNavigation.groupId, w, h);
+    }
+    clearPendingNavigation();
+  }, [pendingNavigation, clearPendingNavigation, focusThread, panToNode, panToGroup]);
 
   const handleRequestFileUpload = () => {
     fileInputRef.current?.click();
@@ -49,7 +81,7 @@ export function App() {
   };
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#F5F6F8]">
+    <div className="relative h-screen w-screen overflow-hidden bg-[var(--dc-bg)] text-[var(--dc-text)]">
       <input
         ref={fileInputRef}
         type="file"
@@ -82,7 +114,7 @@ export function App() {
         onRequestVideoUpload={handleRequestVideoUpload}
       />
 
-      <InspectorDrawer containerRef={canvasContainerRef} />
+      {runtimeMode === "standalone" && <InspectorDrawer containerRef={canvasContainerRef} />}
 
       <AgentConnectModal />
 
@@ -91,13 +123,13 @@ export function App() {
       <ContextEditorModal />
 
       {errorMessage && (
-        <div className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-800 shadow-lg">
-          <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
+        <div className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-800 shadow-lg dark:border-rose-800/70 dark:bg-rose-950/90 dark:text-rose-200">
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
           <span>{errorMessage}</span>
           <button
             type="button"
             onClick={clearError}
-            className="ml-1 rounded-md p-0.5 text-rose-500 hover:bg-rose-100 cursor-pointer"
+            className="ml-1 rounded-md p-0.5 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/60 cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>

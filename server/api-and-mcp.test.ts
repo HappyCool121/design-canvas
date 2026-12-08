@@ -7,6 +7,7 @@ import sharp from "sharp";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCanvasApp } from "./app.js";
+import { BoardManager } from "./board-manager.js";
 import type { ServerWsMessage } from "../shared/types.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -342,7 +343,14 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
       );
       hasFfmpeg = true;
     } catch {
-      fs.writeFileSync(sampleMp4Path, Buffer.from("fake-mp4-video-content"));
+      // Minimal valid ISO BMFF ftyp box so magic-byte video validation passes without ffmpeg
+      fs.writeFileSync(
+        sampleMp4Path,
+        Buffer.from([
+          0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+          0x00, 0x00, 0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
+        ]),
+      );
     }
 
     const videoForm = new FormData();
@@ -659,4 +667,222 @@ describe("REST API, WebSocket sync, and MCP Streamable HTTP", () => {
     };
     expect(finalDoc.nodes.find((n) => n.id === sidebarNode.id)?.content).toBe("Original Sidebar");
   }, 20_000);
+
+  it("blocks cross-origin / DNS-rebinding requests, rejects invalid local media paths, supports MCP boardId routing, optimistic concurrency, and surgical patch_web_preview", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-hardening-test-"));
+    const boardManager = new BoardManager({ rootDir: dataDir });
+    const { httpServer, wss } = createCanvasApp({ boardManager, serveStaticDist: false });
+
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    cleanups.push(async () => {
+      wss.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    // 1. Security: block external Origin on REST and MCP endpoints
+    const evilOriginRest = await fetch(`${baseUrl}/api/canvas`, {
+      headers: { Origin: "https://evil.example" },
+    });
+    expect(evilOriginRest.status).toBe(403);
+
+    const evilOriginMcp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Origin: "https://evil.example",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(evilOriginMcp.status).toBe(403);
+
+    // Security: block non-loopback WebSocket Origin
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+          origin: "https://evil.example",
+        });
+        ws.once("open", () => {
+          ws.close();
+          resolve();
+        });
+        ws.once("error", (err) => reject(err));
+      }),
+    ).rejects.toThrow();
+
+    // 2. Security: reject non-image / spoofed local files in add_image & add_video
+    const secretTxtPath = path.join(dataDir, "secret.txt");
+    const fakePngPath = path.join(dataDir, "spoofed.png");
+    const fakeMp4Path = path.join(dataDir, "spoofed.mp4");
+    fs.writeFileSync(secretTxtPath, "SECRET_API_TOKEN=12345");
+    fs.writeFileSync(fakePngPath, "NOT_A_REAL_PNG_FILE");
+    fs.writeFileSync(fakeMp4Path, "NOT_A_REAL_VIDEO_FILE");
+
+    const badExtImg = await callMcp(baseUrl, "tools/call", {
+      name: "add_image",
+      arguments: { filePath: secretTxtPath },
+    });
+    expect(badExtImg.result.isError).toBe(true);
+
+    const spoofedImg = await callMcp(baseUrl, "tools/call", {
+      name: "add_image",
+      arguments: { filePath: fakePngPath },
+    });
+    expect(spoofedImg.result.isError).toBe(true);
+
+    const spoofedVid = await callMcp(baseUrl, "tools/call", {
+      name: "add_video",
+      arguments: { filePath: fakeMp4Path },
+    });
+    expect(spoofedVid.result.isError).toBe(true);
+
+    // 3. Multi-board MCP routing via explicit boardId argument even when Board A is active
+    const boardBRes = await fetch(`${baseUrl}/api/boards`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Secondary Board B", setActive: false }),
+    });
+    expect(boardBRes.status).toBe(201);
+    const boardB = (await boardBRes.json()) as { id: string };
+
+    // Board A is still the active board; target Board B explicitly via boardId
+    const addedToB = await callMcp(baseUrl, "tools/call", {
+      name: "add_note",
+      arguments: {
+        boardId: boardB.id,
+        title: "Note on Board B",
+        content: "Isolated to B",
+        agentName: "codex-b",
+      },
+    });
+    expect(addedToB.result.isError).toBeFalsy();
+    const noteB = JSON.parse(addedToB.result.content[0].text) as { id: string };
+
+    const boardADoc = (await (await fetch(`${baseUrl}/api/canvas`)).json()) as {
+      nodes: Array<{ id: string }>;
+    };
+    expect(boardADoc.nodes.some((n) => n.id === noteB.id)).toBe(false);
+
+    const boardBDocRes = await callMcp(baseUrl, "tools/call", {
+      name: "get_canvas",
+      arguments: { boardId: boardB.id },
+    });
+    expect(boardBDocRes.result.isError).toBeFalsy();
+    const boardBMarkdown = String(boardBDocRes.result.content[0].text);
+    expect(boardBMarkdown).toContain("Secondary Board B");
+    expect(boardBMarkdown).toContain(noteB.id);
+    expect(boardBMarkdown).toContain("Note on Board B");
+
+    // 4. Optimistic concurrency (expectedVersion) blocks stale writes
+    const staleUpdate = await callMcp(baseUrl, "tools/call", {
+      name: "update_node",
+      arguments: {
+        boardId: boardB.id,
+        nodeId: noteB.id,
+        content: "Should conflict",
+        expectedVersion: 1,
+        agentName: "codex-b",
+      },
+    });
+    expect(staleUpdate.result.isError).toBe(true);
+    expect(staleUpdate.result.content[0].text).toContain("VERSION_CONFLICT");
+
+    // 5. Surgical patch_web_preview updates HTML and CSS while bumping revision
+    const createdPreview = await callMcp(baseUrl, "tools/call", {
+      name: "add_web_preview",
+      arguments: {
+        boardId: boardB.id,
+        title: "CTA Card",
+        html: "<button class='cta'>Buy Now</button>",
+        css: ".cta { color: blue; }",
+        agentName: "claude-ui",
+      },
+    });
+    expect(createdPreview.result.isError).toBeFalsy();
+    const previewNode = JSON.parse(createdPreview.result.content[0].text) as {
+      id: string;
+      revision: number;
+    };
+
+    const patchedHtml = await callMcp(baseUrl, "tools/call", {
+      name: "patch_web_preview",
+      arguments: {
+        boardId: boardB.id,
+        nodeId: previewNode.id,
+        target: "html",
+        find: "Buy Now",
+        replace: "Start Free Trial",
+        agentName: "claude-ui",
+      },
+    });
+    expect(patchedHtml.result.isError).toBeFalsy();
+    const patchedNode = JSON.parse(patchedHtml.result.content[0].text) as {
+      source: { kind: string; html: string; css?: string };
+      revision: number;
+    };
+    expect(patchedNode.source.html).toContain("Start Free Trial");
+    expect(patchedNode.source.css).toBe(".cta { color: blue; }");
+    expect(patchedNode.revision).toBeGreaterThan(previewNode.revision);
+
+    // Delete Board B via REST and confirm deleting last board is rejected
+    const delBRes = await fetch(`${baseUrl}/api/boards/${encodeURIComponent(boardB.id)}`, {
+      method: "DELETE",
+    });
+    expect(delBRes.status).toBe(200);
+
+    const remainingBoards = (await (await fetch(`${baseUrl}/api/boards`)).json()) as {
+      boards: Array<{ id: string }>;
+    };
+    expect(remainingBoards.boards.length).toBe(1);
+    const delLastRes = await fetch(
+      `${baseUrl}/api/boards/${encodeURIComponent(remainingBoards.boards[0].id)}`,
+      { method: "DELETE" },
+    );
+    expect(delLastRes.status).toBe(400);
+  }, 20_000);
+
+  it("serves built Vite frontend /assets/* alongside uploaded board /assets/* without hijacking static bundles", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-static-assets-test-"));
+    const staticDistDir = path.join(dataDir, "web-dist");
+    fs.mkdirSync(path.join(staticDistDir, "assets"), { recursive: true });
+    fs.writeFileSync(
+      path.join(staticDistDir, "index.html"),
+      '<!doctype html><html><head><script type="module" src="/assets/index-test.js"></script></head><body><div id="root"></div></body></html>',
+    );
+    fs.writeFileSync(
+      path.join(staticDistDir, "assets", "index-test.js"),
+      'console.log("design-canvas-bundle");',
+    );
+
+    const boardManager = new BoardManager({ rootDir: dataDir });
+    const { httpServer, wss } = createCanvasApp({
+      boardManager,
+      serveStaticDist: true,
+      staticDistDir,
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    cleanups.push(async () => {
+      wss.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const htmlRes = await fetch(`${baseUrl}/`);
+    expect(htmlRes.status).toBe(200);
+    expect(await htmlRes.text()).toContain("/assets/index-test.js");
+
+    const jsRes = await fetch(`${baseUrl}/assets/index-test.js`);
+    expect(jsRes.status).toBe(200);
+    expect(await jsRes.text()).toContain("design-canvas-bundle");
+
+    const missingRes = await fetch(`${baseUrl}/assets/does-not-exist.png`);
+    expect(missingRes.status).toBe(404);
+  });
 });

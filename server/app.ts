@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import fs from "node:fs";
@@ -5,29 +6,103 @@ import express, { type Express } from "express";
 import cors from "cors";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { WebSocketServer } from "ws";
+import type {
+  CanvasNavigateTarget,
+  CanvasSelectionState,
+  CanvasUiAction,
+  OrcaBridgeContext,
+} from "../shared/types.js";
 import { CanvasStore } from "./store.js";
+import { BoardManager } from "./board-manager.js";
 import { createApiRouter } from "./routes.js";
-import { attachWebSocketHub } from "./ws.js";
+import { attachWebSocketHub, type CanvasWebSocketHub } from "./ws.js";
 import { createCanvasMcpServer } from "./mcp.js";
-import { SnapshotCache } from "./snapshot-cache.js";
 import type { ActorContext } from "./sandbox.js";
+
+export interface OrcaServerBridge {
+  getContext: () => Promise<OrcaBridgeContext>;
+  getTheme: () => { colorScheme: "light" | "dark"; themeMode?: "orca" | "light" | "dark" };
+  launchAgent: (input: {
+    agent: string;
+    boardId?: string;
+    focusSessionRef?: string;
+    prompt?: string;
+  }) => Promise<{ terminalId: string }>;
+  sendToAgent: (input: {
+    terminalId: string;
+    boardId?: string;
+    threadId?: string;
+    focusSessionRef?: string;
+    text?: string;
+    allOpenPins?: boolean;
+    rawText?: boolean;
+    enter?: boolean;
+  }) => Promise<{ accepted: boolean }>;
+  focusTerminal: (terminalId: string) => Promise<{ focused: boolean }>;
+  openBoardInEditor: (boardId?: string) => Promise<{ opened: boolean; path?: string; error?: string }>;
+  openBoardInBrowser: (boardId?: string) => Promise<{ opened: boolean; url: string; reason?: string }>;
+  getSelection?: (boardId?: string) => CanvasSelectionState;
+  setSelection?: (selection: CanvasSelectionState) => void;
+  dispatchUiAction?: (boardId: string | undefined, action: CanvasUiAction) => void;
+}
 
 export interface CanvasAppInstance {
   app: Express;
   httpServer: http.Server;
   wss: WebSocketServer;
+  wsHub: CanvasWebSocketHub;
   store: CanvasStore;
+  boardManager: BoardManager;
+  bridgeToken: string | null;
+  broadcastTheme: (colorScheme: "light" | "dark", themeMode?: "orca" | "light" | "dark") => void;
+  broadcastContext: (context: OrcaBridgeContext) => void;
+  broadcastNavigate: (boardId: string, target: CanvasNavigateTarget) => void;
+  broadcastSelection: (boardId: string, selection: CanvasSelectionState) => void;
+  broadcastUiAction: (boardId: string, action: CanvasUiAction) => void;
+  close: () => Promise<void>;
+}
+
+function isLoopbackHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  const trimmed = hostHeader.trim().toLowerCase();
+  // Strip IPv6 brackets and optional port
+  const host = trimmed.startsWith("[")
+    ? trimmed.slice(0, trimmed.indexOf("]") + 1)
+    : trimmed.split(":")[0];
+  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+}
+
+export function isLoopbackOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const h = parsed.hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch {
+    return false;
+  }
 }
 
 export function createCanvasApp(options?: {
   store?: CanvasStore;
+  boardManager?: BoardManager;
   dataDir?: string;
   serveStaticDist?: boolean;
+  staticDistDir?: string;
+  orcaBridge?: OrcaServerBridge;
 }): CanvasAppInstance {
-  const store = options?.store ?? new CanvasStore(options?.dataDir);
-  const snapshotCache = new SnapshotCache(store.dataDir);
+  const boardManager =
+    options?.boardManager ??
+    new BoardManager({
+      singleStore: options?.store ?? new CanvasStore(options?.dataDir),
+    });
+  const defaultBoard = boardManager.resolveBoard();
+  const store = defaultBoard.store;
   const app = express();
   const httpServer = http.createServer(app);
+  const bridgeToken = options?.orcaBridge ? crypto.randomBytes(24).toString("hex") : null;
+
   const getBaseUrl = () => {
     const addr = httpServer.address();
     if (addr && typeof addr === "object") {
@@ -36,29 +111,244 @@ export function createCanvasApp(options?: {
     return `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`;
   };
 
-  app.use(cors());
+  const resolveRequestBoard = (req: express.Request) => {
+    const qBoard = typeof req.query.board === "string" ? req.query.board.trim() : "";
+    const hBoard = req.header("x-canvas-board")?.trim() || "";
+    const envBoard = process.env.DESIGN_CANVAS_BOARD?.trim() || "";
+    return boardManager.resolveBoard(qBoard || hBoard || envBoard || undefined);
+  };
+
+  // Defense-in-depth: block DNS rebinding & cross-origin browser attacks from external websites
+  app.use((req, res, next) => {
+    if (!isLoopbackHost(req.header("host"))) {
+      res.status(403).json({ error: "Forbidden host" });
+      return;
+    }
+    const origin = req.header("origin");
+    if (origin && !isLoopbackOrigin(origin)) {
+      res.status(403).json({ error: "Forbidden cross-origin request" });
+      return;
+    }
+    next();
+  });
+
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || isLoopbackOrigin(origin)) {
+          callback(null, true);
+        } else {
+          callback(null, false);
+        }
+      },
+    }),
+  );
   app.use(express.json({ limit: "10mb" }));
 
-  // Serve uploaded assets directly
-  app.use("/assets", express.static(store.assetsDir));
+  // Serve uploaded assets for the requested or active board (with fallback across registered boards).
+  // Falls through via next() when not an uploaded board asset so express.static can serve Vite's
+  // built frontend bundles under /assets/*.js and /assets/*.css.
+  app.get("/assets/:filename", (req, res, next) => {
+    const safeFile = path.basename(req.params.filename);
+    const sendSafeAsset = (diskPath: string) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (path.extname(diskPath).toLowerCase() === ".svg") {
+        res.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+      }
+      res.sendFile(diskPath);
+    };
+    const primary = resolveRequestBoard(req);
+    const primaryPath = path.join(primary.store.assetsDir, safeFile);
+    if (fs.existsSync(primaryPath)) {
+      sendSafeAsset(primaryPath);
+      return;
+    }
+    // Check other boards if the URL omitted ?board=
+    for (const summary of boardManager.listBoards()) {
+      if (summary.id === primary.id) continue;
+      const candidate = boardManager.getOrLoadBoard(summary.id);
+      const candidatePath = path.join(candidate.store.assetsDir, safeFile);
+      if (fs.existsSync(candidatePath)) {
+        sendSafeAsset(candidatePath);
+        return;
+      }
+    }
+    next();
+  });
 
-  // Serve inline HTML website prototypes on same origin so they can also reference /assets/*
+  // Serve inline HTML website prototypes (framed without allow-same-origin so prototype scripts cannot touch parent DOM or bridge tokens)
   app.get("/previews/:id", (req, res) => {
-    const node = store.getNode(req.params.id);
+    const managed = resolveRequestBoard(req);
+    const node = managed.store.getNode(req.params.id);
     if (!node || node.type !== "web-preview" || node.source.kind !== "html") {
       res.status(404).send("Preview not found");
       return;
     }
-    const html = store.renderPreviewHtmlDocument(node);
+    const html = managed.store.renderPreviewHtmlDocument(node);
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
+    res.setHeader(
+      "Content-Security-Policy",
+      "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*",
+    );
     res.send(html);
   });
 
-  // REST API
-  app.use("/api", createApiRouter(store, { getBaseUrl, snapshotCache }));
+  // Authenticated loopback Orca Bridge routes (mounted only when running inside the Orca plugin worker)
+  if (options?.orcaBridge && bridgeToken) {
+    const bridge = options.orcaBridge;
+    const requireOrcaAuth: express.RequestHandler = (req, res, next) => {
+      if (!isLoopbackHost(req.header("host"))) {
+        res.status(403).json({ error: "Forbidden host" });
+        return;
+      }
+      const token = req.header("x-orca-bridge-token") || (typeof req.query.token === "string" ? req.query.token : "");
+      if (token !== bridgeToken) {
+        res.status(401).json({ error: "Invalid Orca bridge token" });
+        return;
+      }
+      next();
+    };
 
-  // MCP Streamable HTTP endpoint (stateless per request; supports optional scoped focus/agent binding)
+    app.get("/api/orca/context", requireOrcaAuth, async (_req, res) => {
+      try {
+        res.json(await bridge.getContext());
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to read Orca context" });
+      }
+    });
+
+    app.post("/api/orca/launch-agent", requireOrcaAuth, async (req, res) => {
+      try {
+        const agent = typeof req.body?.agent === "string" && req.body.agent.trim() ? req.body.agent.trim() : "claude";
+        const result = await bridge.launchAgent({
+          agent,
+          boardId: typeof req.body?.boardId === "string" ? req.body.boardId : undefined,
+          focusSessionRef: typeof req.body?.focusSessionRef === "string" ? req.body.focusSessionRef : undefined,
+          prompt: typeof req.body?.prompt === "string" ? req.body.prompt : undefined,
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to launch agent" });
+      }
+    });
+
+    app.post("/api/orca/send-to-agent", requireOrcaAuth, async (req, res) => {
+      try {
+        const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId.trim() : "";
+        if (!terminalId) {
+          res.status(400).json({ error: "terminalId is required" });
+          return;
+        }
+        const result = await bridge.sendToAgent({
+          terminalId,
+          boardId: typeof req.body?.boardId === "string" ? req.body.boardId : undefined,
+          threadId: typeof req.body?.threadId === "string" ? req.body.threadId : undefined,
+          focusSessionRef: typeof req.body?.focusSessionRef === "string" ? req.body.focusSessionRef : undefined,
+          text: typeof req.body?.text === "string" ? req.body.text : undefined,
+          allOpenPins: typeof req.body?.allOpenPins === "boolean" ? req.body.allOpenPins : undefined,
+          rawText: typeof req.body?.rawText === "boolean" ? req.body.rawText : undefined,
+          enter: typeof req.body?.enter === "boolean" ? req.body.enter : true,
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to send text to agent" });
+      }
+    });
+
+    app.post("/api/orca/focus-terminal", requireOrcaAuth, async (req, res) => {
+      try {
+        const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId.trim() : "";
+        if (!terminalId) {
+          res.status(400).json({ error: "terminalId is required" });
+          return;
+        }
+        res.json(await bridge.focusTerminal(terminalId));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to focus terminal" });
+      }
+    });
+
+    app.post("/api/orca/open-editor", requireOrcaAuth, async (req, res) => {
+      try {
+        const boardId = typeof req.body?.boardId === "string" ? req.body.boardId : undefined;
+        res.json(await bridge.openBoardInEditor(boardId));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to open custom editor" });
+      }
+    });
+
+    app.post("/api/orca/open-browser", requireOrcaAuth, async (req, res) => {
+      try {
+        const boardId = typeof req.body?.boardId === "string" ? req.body.boardId : undefined;
+        res.json(await bridge.openBoardInBrowser(boardId));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to open Orca browser tab" });
+      }
+    });
+
+    app.get("/api/orca/selection", requireOrcaAuth, (req, res) => {
+      const boardId = typeof req.query.board === "string" ? req.query.board : undefined;
+      if (!bridge.getSelection) {
+        res.json({
+          boardId: boardId || boardManager.getActiveBoardId(),
+          selectedNodeIds: [],
+          selectedGroupId: null,
+          activeThreadId: null,
+          croppingNodeId: null,
+        });
+        return;
+      }
+      res.json(bridge.getSelection(boardId));
+    });
+
+    app.post("/api/orca/selection", requireOrcaAuth, (req, res) => {
+      try {
+        const managed = resolveRequestBoard(req);
+        const body = (req.body ?? {}) as Partial<CanvasSelectionState>;
+        const selection: CanvasSelectionState = {
+          boardId: typeof body.boardId === "string" && body.boardId.trim() ? body.boardId : managed.id,
+          selectedNodeIds: Array.isArray(body.selectedNodeIds)
+            ? body.selectedNodeIds.filter((x): x is string => typeof x === "string")
+            : [],
+          selectedGroupId: typeof body.selectedGroupId === "string" ? body.selectedGroupId : null,
+          activeThreadId: typeof body.activeThreadId === "string" ? body.activeThreadId : null,
+          croppingNodeId: typeof body.croppingNodeId === "string" ? body.croppingNodeId : null,
+          focusSpotlightDim: typeof body.focusSpotlightDim === "boolean" ? body.focusSpotlightDim : undefined,
+          focusDimMode:
+            body.focusDimMode === "active-session" || body.focusDimMode === "all-sessions"
+              ? body.focusDimMode
+              : undefined,
+          autoFollowFocus: typeof body.autoFollowFocus === "boolean" ? body.autoFollowFocus : undefined,
+          source: typeof body.source === "string" ? body.source : "orca-browser",
+        };
+        bridge.setSelection?.(selection);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to sync selection" });
+      }
+    });
+
+    app.post("/api/orca/ui-action", requireOrcaAuth, (req, res) => {
+      try {
+        const boardId = typeof req.body?.boardId === "string" ? req.body.boardId : undefined;
+        const action = req.body?.action as CanvasUiAction | undefined;
+        if (!action || typeof action !== "object" || typeof action.kind !== "string") {
+          res.status(400).json({ error: "action is required" });
+          return;
+        }
+        bridge.dispatchUiAction?.(boardId, action);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to dispatch UI action" });
+      }
+    });
+  }
+
+  // REST API
+  app.use("/api", createApiRouter(boardManager, { getBaseUrl }));
+
+  // MCP Streamable HTTP endpoint (stateless per request; supports optional scoped focus/agent/board binding)
   const handleMcpPost: express.RequestHandler = async (req, res) => {
     const paramFocus = typeof req.params?.sessionRef === "string" ? req.params.sessionRef : undefined;
     const queryFocus = typeof req.query.focus === "string" ? req.query.focus : undefined;
@@ -69,6 +359,11 @@ export function createCanvasApp(options?: {
     const headerAgent = req.header("x-canvas-agent") ?? undefined;
     const agentName = (queryAgent || headerAgent)?.trim() || undefined;
 
+    const qBoard = typeof req.query.board === "string" ? req.query.board.trim() : "";
+    const hBoard = req.header("x-canvas-board")?.trim() || "";
+    const isBoardHardBound = Boolean(qBoard || hBoard);
+
+    const managed = resolveRequestBoard(req);
     const actor: ActorContext = {
       role: "agent",
       agentName,
@@ -76,7 +371,13 @@ export function createCanvasApp(options?: {
       isHardBound: Boolean(boundFocusSession),
     };
 
-    const mcpServer = createCanvasMcpServer(store, { getBaseUrl, snapshotCache, actor });
+    const mcpServer = createCanvasMcpServer(managed.store, {
+      getBaseUrl,
+      snapshotCache: managed.snapshotCache,
+      actor,
+      boardManager,
+      isBoardHardBound,
+    });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -120,11 +421,30 @@ export function createCanvasApp(options?: {
     });
   });
 
-  // Optionally serve built Vite frontend in production mode
+  // Optionally serve built Vite frontend in production / Orca Embedded Browser mode
   if (options?.serveStaticDist !== false) {
-    const distDir = path.resolve(process.cwd(), "dist");
-    if (fs.existsSync(path.join(distDir, "index.html"))) {
-      app.use(express.static(distDir));
+    const distDir = path.resolve(options?.staticDistDir ?? path.join(process.cwd(), "dist"));
+    const indexPath = path.join(distDir, "index.html");
+    if (fs.existsSync(indexPath)) {
+      const renderIndexHtml = () => {
+        const raw = fs.readFileSync(indexPath, "utf-8");
+        if (!bridgeToken) return raw;
+        const metaTags = [
+          `<meta name="orca-bridge-token" content="${bridgeToken}" />`,
+          `<meta name="orca-canvas-mode" content="orca-browser" />`,
+        ].join("\n    ");
+        return raw.replace("</head>", `    ${metaTags}\n  </head>`);
+      };
+
+      app.get("/", (_req, res) => {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.send(renderIndexHtml());
+      });
+      app.use(express.static(distDir, { index: false }));
+      app.use("/assets", (_req, res) => {
+        res.status(404).send("Asset not found");
+      });
       app.get("/{*splat}", (req, res, next) => {
         if (
           req.path.startsWith("/api") ||
@@ -135,12 +455,46 @@ export function createCanvasApp(options?: {
           next();
           return;
         }
-        res.sendFile(path.join(distDir, "index.html"));
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.send(renderIndexHtml());
       });
     }
+  } else {
+    app.use("/assets", (_req, res) => {
+      res.status(404).send("Asset not found");
+    });
   }
 
-  const wss = attachWebSocketHub(httpServer, store);
+  const wsHub = attachWebSocketHub(httpServer, boardManager, {
+    getInitialTheme: options?.orcaBridge ? () => options.orcaBridge!.getTheme() : undefined,
+    getInitialContext: options?.orcaBridge ? () => options.orcaBridge!.getContext() : undefined,
+  });
 
-  return { app, httpServer, wss, store };
+  const close = async () => {
+    await wsHub.close();
+    await new Promise<void>((resolve) => {
+      if (!httpServer.listening) {
+        resolve();
+        return;
+      }
+      httpServer.close(() => resolve());
+    });
+  };
+
+  return {
+    app,
+    httpServer,
+    wss: wsHub.wss,
+    wsHub,
+    store,
+    boardManager,
+    bridgeToken,
+    broadcastTheme: wsHub.broadcastTheme,
+    broadcastContext: wsHub.broadcastContext,
+    broadcastNavigate: wsHub.broadcastNavigate,
+    broadcastSelection: wsHub.broadcastSelection,
+    broadcastUiAction: wsHub.broadcastUiAction,
+    close,
+  };
 }

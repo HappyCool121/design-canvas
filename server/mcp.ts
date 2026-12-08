@@ -13,6 +13,7 @@ import {
 } from "../shared/schemas.js";
 import { getCroppedPixelRect, normalizeImageCrop } from "../shared/crop.js";
 import type { CanvasStore } from "./store.js";
+import type { BoardManager } from "./board-manager.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
 import { extractVideoFrameBuffer, formatVideoTimestamp } from "./video-meta.js";
@@ -150,27 +151,103 @@ function formatChangesMarkdown(changes: EntityChange[]): string {
 }
 
 export function createCanvasMcpServer(
-  store: CanvasStore,
-  options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache; actor?: ActorContext },
+  defaultStore: CanvasStore,
+  options?: {
+    getBaseUrl?: () => string;
+    snapshotCache?: SnapshotCache;
+    actor?: ActorContext;
+    boardManager?: BoardManager;
+    isBoardHardBound?: boolean;
+  },
 ): McpServer {
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
-  const snapshotCache = options?.snapshotCache ?? new SnapshotCache(store.dataDir);
+  const defaultSnapshotCache = options?.snapshotCache ?? new SnapshotCache(defaultStore.dataDir);
+  const boardManager = options?.boardManager;
+  const isBoardHardBound = Boolean(options?.isBoardHardBound);
   const baseActor: ActorContext = options?.actor ?? {
     role: "agent",
     agentName: "Design Agent",
     isHardBound: false,
   };
 
+  const boardIdField = z
+    .string()
+    .optional()
+    .describe("Optional target board ID or name (from list_boards); defaults to active workspace board");
+
+  const expectedVersionField = z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe(
+      "Optional optimistic concurrency guard: rejects with VERSION_CONFLICT if the board version moved past this number",
+    );
+
+  function resolveCallBoard(boardId?: string): { store: CanvasStore; snapshotCache: SnapshotCache } {
+    const trimmed = boardId?.trim();
+    if (!trimmed || !boardManager) {
+      return { store: defaultStore, snapshotCache: defaultSnapshotCache };
+    }
+    if (isBoardHardBound && trimmed !== defaultStore.boardId) {
+      const target = boardManager.resolveBoard(trimmed);
+      if (target.id !== defaultStore.boardId) {
+        throw new SandboxError(
+          `This MCP connection is bound to board "${defaultStore.boardId}" and cannot access board "${trimmed}".`,
+          403,
+          "SANDBOX_ESCAPE_DENIED",
+        );
+      }
+    }
+    const managed = boardManager.resolveBoard(trimmed);
+    return { store: managed.store, snapshotCache: managed.snapshotCache };
+  }
+
   const server = new McpServer({
     name: "design-canvas",
-    version: "0.4.0",
+    version: "0.6.0",
   });
+
+  if (boardManager) {
+    server.tool(
+      "list_boards",
+      "List all Design Canvas boards available in the current Orca workspace and globally, showing which board is currently active. Pass any board's id as `boardId` in subsequent tools to target it reliably.",
+      {},
+      async () => {
+        try {
+          const boards = boardManager.listBoards();
+          const activeBoardId = boardManager.getActiveBoardId();
+          const ws = boardManager.getActiveWorkspace();
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    activeBoardId,
+                    activeWorkspaceId: ws.workspaceId,
+                    currentRequestBoardId: defaultStore.boardId,
+                    boards,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        } catch (err) {
+          return mcpError(err);
+        }
+      },
+    );
+  }
 
   function resolveCallActor(args?: { focusSession?: string; agentName?: string }): ActorContext {
     return normalizeAgentActor(baseActor, args);
   }
 
   function emitScopedActivity(
+    targetStore: CanvasStore,
     action: string,
     detail: string,
     actor: ActorContext,
@@ -179,7 +256,7 @@ export function createCanvasMcpServer(
     let focusSessionId: string | undefined;
     let focusSessionName: string | undefined;
     try {
-      const s = resolveEffectiveFocusSession(store.getCanvas(), actor);
+      const s = resolveEffectiveFocusSession(targetStore.getCanvas(), actor);
       if (s) {
         focusSessionId = s.id;
         focusSessionName = s.name;
@@ -189,7 +266,7 @@ export function createCanvasMcpServer(
     }
     const label = actor.agentName || "Agent";
     const prefix = focusSessionName ? `${label} [${focusSessionName}]` : label;
-    store.emitAgentActivity(action, `${prefix}: ${detail}`, {
+    targetStore.emitAgentActivity(action, `${prefix}: ${detail}`, {
       ...extra,
       agentName: label,
       focusSessionId,
@@ -198,15 +275,17 @@ export function createCanvasMcpServer(
   }
 
   async function renderVisualForNode(
+    targetStore: CanvasStore,
+    targetSnapshotCache: SnapshotCache,
     node: CanvasNode,
     includePins: boolean,
     actor: ActorContext,
     timestampSec?: number,
   ): Promise<{ data: string; mimeType: string; annotated: boolean } | null> {
-    const threads = store.getThreadsForNode(node.id, actor);
+    const threads = targetStore.getThreadsForNode(node.id, actor);
     if (node.type === "image") {
       const rendered = await renderAnnotatedImage({
-        diskPath: store.getAssetDiskPath(node),
+        diskPath: targetStore.getAssetDiskPath(node),
         node,
         threads,
         includePins,
@@ -220,14 +299,14 @@ export function createCanvasMcpServer(
     if (node.type === "video") {
       let frameBuffer: Buffer | null = null;
       if (timestampSec !== undefined && Number.isFinite(timestampSec) && timestampSec >= 0) {
-        frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), timestampSec);
+        frameBuffer = await extractVideoFrameBuffer(targetStore.getAssetDiskPath(node), timestampSec);
       }
       if (!frameBuffer) {
-        const posterPath = store.getPosterDiskPath(node);
+        const posterPath = targetStore.getPosterDiskPath(node);
         if (posterPath && fs.existsSync(posterPath)) {
           frameBuffer = fs.readFileSync(posterPath);
         } else {
-          frameBuffer = await extractVideoFrameBuffer(store.getAssetDiskPath(node), 0);
+          frameBuffer = await extractVideoFrameBuffer(targetStore.getAssetDiskPath(node), 0);
         }
       }
       if (!frameBuffer) return null;
@@ -250,8 +329,8 @@ export function createCanvasMcpServer(
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
-          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
-      const shot = await snapshotCache.getOrBakeSnapshot({
+          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(targetStore.boardId)}`;
+      const shot = await targetSnapshotCache.getOrBakeSnapshot({
         node,
         targetUrl,
       });
@@ -277,15 +356,17 @@ export function createCanvasMcpServer(
     "get_canvas",
     "Read the design canvas: named focus sessions, sandbox rules, groups (with shared context), images/videos/notes/web previews, and pinned comment threads. If bound to an isolated focus session, returns only items in that session.",
     {
+      boardId: boardIdField,
       focusSession: z.string().optional().describe("Optional focus session ID or name to operate under"),
       agentName: z.string().optional().describe("Optional display name for this agent"),
     },
-    async ({ focusSession, agentName }) => {
+    async ({ boardId, focusSession, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const doc = store.getCanvas(actor);
         const markdown = store.buildAgentMarkdownContext(actor, focusSession);
-        emitScopedActivity("canvas:read", "read the canvas overview", actor);
+        emitScopedActivity(store, "canvas:read", "read the canvas overview", actor);
         return {
           content: [
             {
@@ -293,6 +374,7 @@ export function createCanvasMcpServer(
               text: `${markdown}\n\n---\nJSON Summary:\n${JSON.stringify(
                 {
                   id: doc.id,
+                  boardId: store.boardId,
                   name: doc.name,
                   currentVersion: doc.currentVersion,
                   activeFocusSessionId: doc.activeFocusSessionId,
@@ -374,11 +456,13 @@ export function createCanvasMcpServer(
       nodeId: z.string().min(1).describe("The ID of the node to inspect"),
       includePins: z.boolean().optional().default(true),
       timestamp: z.number().min(0).optional().describe("Optional timestamp in seconds for video nodes"),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, includePins, timestamp, focusSession, agentName }) => {
+    async ({ nodeId, includePins, timestamp, boardId, focusSession, agentName }) => {
       try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const node = store.getNode(nodeId, actor);
         if (!node) {
@@ -389,7 +473,7 @@ export function createCanvasMcpServer(
         }
 
         const threads = store.getThreadsForNode(node.id, actor);
-        emitScopedActivity("node:inspected", `inspected "${node.title}"`, actor, { nodeId: node.id });
+        emitScopedActivity(store, "node:inspected", `inspected "${node.title}"`, actor, { nodeId: node.id });
         const textSummary = formatNodeDetails(store, node, threads);
 
         if (node.type === "image") {
@@ -419,7 +503,7 @@ export function createCanvasMcpServer(
         }
 
         if (node.type === "video") {
-          const visual = await renderVisualForNode(node, includePins, actor, timestamp);
+          const visual = await renderVisualForNode(store, snapshotCache, node, includePins, actor, timestamp);
           if (visual) {
             const tsLabel =
               timestamp !== undefined ? ` at ${formatVideoTimestamp(timestamp)}` : " (poster frame)";
@@ -455,7 +539,7 @@ export function createCanvasMcpServer(
           const targetUrl =
             node.source.kind === "url"
               ? node.source.url
-              : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
+              : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(store.boardId)}`;
           try {
             const shot = await snapshotCache.getOrBakeSnapshot({ node, targetUrl });
             const rendered = await renderAnnotatedBuffer({
@@ -513,11 +597,13 @@ export function createCanvasMcpServer(
     {
       nodeId: z.string().optional(),
       status: z.enum(["open", "resolved", "all"]).optional().default("all"),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, status, focusSession, agentName }) => {
+    async ({ nodeId, status, boardId, focusSession, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const doc = store.getCanvas(actor);
         let threads = doc.threads;
@@ -549,10 +635,12 @@ export function createCanvasMcpServer(
       y: z.number().optional(),
       body: z.string().min(1),
       authorName: z.string().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
     },
-    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName, focusSession }) => {
+    async ({ nodeId, nx, ny, timestamp, x, y, body, authorName, boardId, focusSession }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName: authorName });
         const anchor = nodeId
           ? {
@@ -572,7 +660,7 @@ export function createCanvasMcpServer(
           },
           actor,
         );
-        emitScopedActivity("thread:created", `dropped pin #${thread.pinNumber}`, actor, {
+        emitScopedActivity(store, "thread:created", `dropped pin #${thread.pinNumber}`, actor, {
           threadId: thread.id,
           nodeId,
         });
@@ -592,10 +680,12 @@ export function createCanvasMcpServer(
       threadId: z.string().min(1),
       body: z.string().min(1),
       authorName: z.string().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
     },
-    async ({ threadId, body, authorName, focusSession }) => {
+    async ({ threadId, body, authorName, boardId, focusSession }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName: authorName });
         const updated = store.replyToThread(
           threadId,
@@ -608,7 +698,7 @@ export function createCanvasMcpServer(
             content: [{ type: "text", text: `Thread not found: ${threadId}` }],
           };
         }
-        emitScopedActivity("thread:replied", `replied to pin #${updated.pinNumber}`, actor, {
+        emitScopedActivity(store, "thread:replied", `replied to pin #${updated.pinNumber}`, actor, {
           threadId: updated.id,
           nodeId: updated.anchor.kind === "node-point" ? updated.anchor.nodeId : undefined,
         });
@@ -627,11 +717,13 @@ export function createCanvasMcpServer(
     {
       threadId: z.string().min(1),
       status: z.enum(["open", "resolved"]),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ threadId, status, focusSession, agentName }) => {
+    async ({ threadId, status, boardId, focusSession, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const updated = store.updateThread(threadId, { status }, actor);
         if (!updated) {
@@ -640,7 +732,7 @@ export function createCanvasMcpServer(
             content: [{ type: "text", text: `Thread not found: ${threadId}` }],
           };
         }
-        emitScopedActivity("thread:status", `marked pin #${updated.pinNumber} as ${status}`, actor, {
+        emitScopedActivity(store, "thread:status", `marked pin #${updated.pinNumber} as ${status}`, actor, {
           threadId: updated.id,
         });
         return {
@@ -665,17 +757,19 @@ export function createCanvasMcpServer(
       width: z.number().optional(),
       height: z.number().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const node = store.addNoteNode(
           { ...args, createdBy: "agent", createdByName: actor.agentName },
           actor,
         );
-        emitScopedActivity("node:added", `added note "${node.title}"`, actor, { nodeId: node.id });
+        emitScopedActivity(store, "node:added", `added note "${node.title}"`, actor, { nodeId: node.id });
         return {
           content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
         };
@@ -697,17 +791,19 @@ export function createCanvasMcpServer(
       width: z.number().optional(),
       height: z.number().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const node = await store.addImageNodeFromPath(
           { ...args, createdBy: "agent", createdByName: actor.agentName },
           actor,
         );
-        emitScopedActivity("node:added", `placed image "${node.title}"`, actor, { nodeId: node.id });
+        emitScopedActivity(store, "node:added", `placed image "${node.title}"`, actor, { nodeId: node.id });
         return {
           content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
         };
@@ -731,17 +827,19 @@ export function createCanvasMcpServer(
       loop: z.boolean().optional(),
       muted: z.boolean().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const node = await store.addVideoNodeFromPath(
           { ...args, createdBy: "agent", createdByName: actor.agentName },
           actor,
         );
-        emitScopedActivity("node:added", `placed video "${node.title}"`, actor, { nodeId: node.id });
+        emitScopedActivity(store, "node:added", `placed video "${node.title}"`, actor, { nodeId: node.id });
         return {
           content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
         };
@@ -768,10 +866,11 @@ export function createCanvasMcpServer(
       width: z.number().optional(),
       height: z.number().optional(),
       groupId: z.string().nullable().optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ url, html, css, focusSession, agentName, ...rest }) => {
+    async ({ url, html, css, boardId, focusSession, agentName, ...rest }) => {
       try {
         if (!url && !html) {
           return {
@@ -779,6 +878,7 @@ export function createCanvasMcpServer(
             content: [{ type: "text", text: "Provide either 'url' or 'html' to create a web preview." }],
           };
         }
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const source = url
           ? ({ kind: "url", url } as const)
@@ -788,7 +888,7 @@ export function createCanvasMcpServer(
           { source, ...rest, createdBy: "agent", createdByName: actor.agentName },
           actor,
         );
-        emitScopedActivity("node:added", `added web preview "${node.title}"`, actor, { nodeId: node.id });
+        emitScopedActivity(store, "node:added", `added web preview "${node.title}"`, actor, { nodeId: node.id });
         return {
           content: [{ type: "text", text: JSON.stringify(node, null, 2) }],
         };
@@ -800,7 +900,7 @@ export function createCanvasMcpServer(
 
   server.tool(
     "update_web_preview",
-    "Update an existing website preview's URL, HTML/CSS source, viewport preset/dimensions, title, or description.",
+    "Update an existing website preview's URL, HTML/CSS source, viewport preset/dimensions, title, or description. Supports optional expectedVersion for multi-agent concurrency safety.",
     {
       nodeId: z.string().min(1),
       url: httpUrlSchema.optional(),
@@ -814,11 +914,14 @@ export function createCanvasMcpServer(
       width: z.number().optional(),
       height: z.number().optional(),
       reload: z.boolean().optional(),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, url, html, css, reload, focusSession, agentName, ...rest }) => {
+    async ({ nodeId, url, html, css, reload, expectedVersion, boardId, focusSession, agentName, ...rest }) => {
       try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const existing = store.getNode(nodeId, actor);
         if (!existing || existing.type !== "web-preview") {
@@ -846,6 +949,7 @@ export function createCanvasMcpServer(
           {
             ...rest,
             ...(nextSource ? { source: nextSource } : {}),
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
             bumpRevision: reload || Boolean(nextSource),
           },
           actor,
@@ -857,7 +961,80 @@ export function createCanvasMcpServer(
           };
         }
         snapshotCache.invalidateNode(updated.id);
-        emitScopedActivity("node:updated", `updated preview "${updated.title}"`, actor, {
+        emitScopedActivity(store, "node:updated", `updated preview "${updated.title}"`, actor, {
+          nodeId: updated.id,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
+        };
+      } catch (err) {
+        return mcpError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "patch_web_preview",
+    "Surgically find-and-replace a snippet inside an inline HTML or CSS web preview without rewriting the entire file. Safer for concurrent multi-agent edits; supports optional expectedVersion.",
+    {
+      nodeId: z.string().min(1),
+      target: z.enum(["html", "css"]).optional().default("html"),
+      find: z.string().min(1).describe("Exact existing substring to match"),
+      replace: z.string().describe("Replacement text"),
+      replaceAll: z.boolean().optional().default(false),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
+      focusSession: z.string().optional(),
+      agentName: z.string().optional(),
+    },
+    async ({ nodeId, target, find, replace, replaceAll, expectedVersion, boardId, focusSession, agentName }) => {
+      try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
+        const actor = resolveCallActor({ focusSession, agentName });
+        const existing = store.getNode(nodeId, actor);
+        if (!existing || existing.type !== "web-preview" || existing.source.kind !== "html") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Inline HTML web preview node not found: ${nodeId}` }],
+          };
+        }
+
+        const currentText = target === "css" ? (existing.source.css ?? "") : existing.source.html;
+        if (!currentText.includes(find)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Target snippet not found in ${target} of "${existing.title}" (${nodeId}). Call inspect_node to check current source.`,
+              },
+            ],
+          };
+        }
+        const nextText = replaceAll ? currentText.split(find).join(replace) : currentText.replace(find, replace);
+        const nextSource =
+          target === "css"
+            ? { kind: "html" as const, html: existing.source.html, css: nextText }
+            : {
+                kind: "html" as const,
+                html: nextText,
+                ...(existing.source.css !== undefined ? { css: existing.source.css } : {}),
+              };
+
+        const updated = store.updateNode(
+          nodeId,
+          {
+            source: nextSource,
+            bumpRevision: true,
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          },
+          actor,
+        );
+        if (!updated) {
+          return { isError: true, content: [{ type: "text", text: `Failed to patch preview: ${nodeId}` }] };
+        }
+        snapshotCache.invalidateNode(updated.id);
+        emitScopedActivity(store, "node:updated", `patched ${target.toUpperCase()} on "${updated.title}"`, actor, {
           nodeId: updated.id,
         });
         return {
@@ -871,7 +1048,7 @@ export function createCanvasMcpServer(
 
   server.tool(
     "update_node",
-    "Update an existing node's title, description, content (for notes), color, groupId, crop (for images: normalized {x,y,width,height} or null to reset), position, or size.",
+    "Update an existing node's title, description, content (for notes), color, groupId, crop (for images: normalized {x,y,width,height} or null to reset), position, or size. Supports optional expectedVersion for multi-agent concurrency safety.",
     {
       nodeId: z.string().min(1),
       title: z.string().optional(),
@@ -884,11 +1061,14 @@ export function createCanvasMcpServer(
       y: z.number().optional(),
       width: z.number().optional(),
       height: z.number().optional(),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, focusSession, agentName, ...patch }) => {
+    async ({ nodeId, boardId, focusSession, agentName, ...patch }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const updated = store.updateNode(nodeId, patch, actor);
         if (!updated) {
@@ -897,7 +1077,7 @@ export function createCanvasMcpServer(
             content: [{ type: "text", text: `Node not found: ${nodeId}` }],
           };
         }
-        emitScopedActivity("node:updated", `updated "${updated.title}"`, actor, { nodeId: updated.id });
+        emitScopedActivity(store, "node:updated", `updated "${updated.title}"`, actor, { nodeId: updated.id });
         return {
           content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
         };
@@ -912,11 +1092,13 @@ export function createCanvasMcpServer(
     "Delete a node from the canvas (recoverable via Version History). Respects focus-session sandboxing and exclusive write-locks.",
     {
       nodeId: z.string().min(1),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ nodeId, focusSession, agentName }) => {
+    async ({ nodeId, boardId, focusSession, agentName }) => {
       try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const existing = store.getNode(nodeId, actor);
         if (!existing) {
@@ -927,7 +1109,7 @@ export function createCanvasMcpServer(
           return { isError: true, content: [{ type: "text", text: `Node not found: ${nodeId}` }] };
         }
         snapshotCache.invalidateNode(nodeId);
-        emitScopedActivity("node:deleted", `deleted "${existing.title}"`, actor, { nodeId });
+        emitScopedActivity(store, "node:deleted", `deleted "${existing.title}"`, actor, { nodeId });
         return {
           content: [{ type: "text", text: JSON.stringify({ deleted: true, nodeId, title: existing.title }) }],
         };
@@ -943,11 +1125,13 @@ export function createCanvasMcpServer(
     "list_focus_sessions",
     "List all named Focus Sessions on the canvas, including their item counts, sandbox restriction modes (unrestricted / write-scoped / isolated), exclusive write-locks, and assigned agents.",
     {
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName }) => {
+    async ({ boardId, focusSession, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const result = store.listFocusSessions(actor);
         return {
@@ -969,10 +1153,12 @@ export function createCanvasMcpServer(
         .describe("Focus session ID or name (optional; defaults to your bound session or active focus session)"),
       includeVisuals: z.boolean().optional().default(true),
       includePins: z.boolean().optional().default(true),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ focusSession, includeVisuals, includePins, agentName }) => {
+    async ({ focusSession, includeVisuals, includePins, boardId, agentName }) => {
       try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const session = store.getFocusSession(focusSession, actor);
         if (!session) {
@@ -995,22 +1181,23 @@ export function createCanvasMcpServer(
             content: [
               {
                 type: "text",
-                text: `Focus session "${session.name}" (id: ${session.id}, sandbox: ${session.restrictionMode}${
+                text: `Focus session "${session.name}" (id: ${session.id}, board: "${doc.name}" / ${store.boardId}, v${doc.currentVersion}, sandbox: ${session.restrictionMode}${
                   session.exclusiveWriteLock ? ", exclusively write-locked" : ""
-                }) currently has no highlighted items. Use list_focus_sessions or get_canvas to inspect other sessions/items.`,
+                }${session.note.trim() ? `, cue: ${session.note.trim()}` : ""}) currently has no highlighted items. Use list_focus_sessions or get_canvas to inspect other sessions/items.`,
               },
             ],
           };
         }
 
         emitScopedActivity(
+          store,
           "focus:read",
           `read focus "${session.name}" (${focusedGroups.length + directNodes.length} targets)`,
           actor,
         );
 
         const lines: string[] = [];
-        lines.push(`# 🎯 Focus Session: ${session.name} (id: ${session.id})`);
+        lines.push(`# 🎯 Focus Session: ${session.name} (id: ${session.id}, board: "${doc.name}" / \`${store.boardId}\`, v${doc.currentVersion})`);
         lines.push(
           `**Sandbox Policy:** \`${session.restrictionMode}\` | **Allow Create:** ${session.allowCreate ? "yes" : "no"} | **Exclusive Write-Lock:** ${session.exclusiveWriteLock ? "LOCKED 🔒" : "no"}${
             session.assignedAgent ? ` | **Assigned Agent:** ${session.assignedAgent}` : ""
@@ -1058,7 +1245,7 @@ export function createCanvasMcpServer(
             if (attached >= 4) break;
             if (candidate.type !== "image" && candidate.type !== "video" && candidate.type !== "web-preview") continue;
             try {
-              const visual = await renderVisualForNode(candidate, includePins, actor);
+              const visual = await renderVisualForNode(store, snapshotCache, candidate, includePins, actor);
               if (visual) {
                 content.push({
                   type: "text",
@@ -1098,13 +1285,15 @@ export function createCanvasMcpServer(
       exclusiveWriteLock: z.boolean().optional().default(false),
       assignedAgent: z.string().max(80).nullable().optional(),
       setActive: z.boolean().optional().default(false),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ agentName, ...input }) => {
+    async ({ boardId, agentName, ...input }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ agentName });
         const created = store.createFocusSession(input, actor);
-        emitScopedActivity("focus:created", `created focus session "${created.name}"`, actor);
+        emitScopedActivity(store, "focus:created", `created focus session "${created.name}"`, actor);
         return {
           content: [{ type: "text", text: JSON.stringify(created, null, 2) }],
         };
@@ -1122,14 +1311,17 @@ export function createCanvasMcpServer(
       nodeIds: z.array(z.string().min(1)).optional(),
       groupIds: z.array(z.string().min(1)).optional(),
       note: z.string().max(1000).optional(),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ focusSession, nodeIds, groupIds, note, agentName }) => {
+    async ({ focusSession, nodeIds, groupIds, note, boardId, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const updated = store.setFocus({ sessionRef: focusSession, nodeIds, groupIds, note }, actor);
         const count = updated.nodeIds.length + updated.groupIds.length;
         emitScopedActivity(
+          store,
           "focus:updated",
           count > 0 ? `focused ${count} item${count === 1 ? "" : "s"}` : "cleared focus",
           actor,
@@ -1149,15 +1341,17 @@ export function createCanvasMcpServer(
     {
       focusSession: z.string().min(1).describe("Focus session ID or name to claim"),
       agentName: z.string().min(1).describe("Agent name claiming this session (e.g. 'claude-hero')"),
+      boardId: boardIdField,
     },
-    async ({ focusSession, agentName }) => {
+    async ({ focusSession, agentName, boardId }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const updated = store.updateFocusSession(focusSession, { assignedAgent: agentName }, actor);
         if (!updated) {
           return { isError: true, content: [{ type: "text", text: `Focus session not found: ${focusSession}` }] };
         }
-        emitScopedActivity("focus:claimed", `claimed focus session "${updated.name}"`, actor);
+        emitScopedActivity(store, "focus:claimed", `claimed focus session "${updated.name}"`, actor);
         return {
           content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
         };
@@ -1172,16 +1366,18 @@ export function createCanvasMcpServer(
     "Delete a named Focus Session (blocked for hard-bound sandboxed agents or exclusively locked sessions).",
     {
       focusSession: z.string().min(1),
+      boardId: boardIdField,
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName }) => {
+    async ({ focusSession, boardId, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ agentName });
         const ok = store.deleteFocusSession(focusSession, actor);
         if (!ok) {
           return { isError: true, content: [{ type: "text", text: `Focus session not found: ${focusSession}` }] };
         }
-        emitScopedActivity("focus:deleted", `deleted focus session "${focusSession}"`, actor);
+        emitScopedActivity(store, "focus:deleted", `deleted focus session "${focusSession}"`, actor);
         return {
           content: [{ type: "text", text: JSON.stringify({ deleted: true, focusSession }) }],
         };
@@ -1206,17 +1402,19 @@ export function createCanvasMcpServer(
       width: z.number().optional(),
       height: z.number().optional(),
       collapsed: z.boolean().optional().default(false),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ focusSession, agentName, ...args }) => {
+    async ({ boardId, focusSession, agentName, ...args }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const group = store.addGroup(
           { ...args, createdBy: "agent", createdByName: actor.agentName },
           actor,
         );
-        emitScopedActivity("group:added", `created group "${group.title}"`, actor, { groupId: group.id });
+        emitScopedActivity(store, "group:added", `created group "${group.title}"`, actor, { groupId: group.id });
         return {
           content: [{ type: "text", text: JSON.stringify(group, null, 2) }],
         };
@@ -1228,7 +1426,7 @@ export function createCanvasMcpServer(
 
   server.tool(
     "update_group",
-    "Update a group's title, shared context description, color, collapsed state, bounds, or member nodes.",
+    "Update a group's title, shared context description, color, collapsed state, bounds, or member nodes. Supports optional expectedVersion for multi-agent concurrency safety.",
     {
       groupId: z.string().min(1),
       title: z.string().optional(),
@@ -1242,17 +1440,20 @@ export function createCanvasMcpServer(
       addNodeIds: z.array(z.string().min(1)).optional(),
       removeNodeIds: z.array(z.string().min(1)).optional(),
       fitToMembers: z.boolean().optional(),
+      expectedVersion: expectedVersionField,
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ groupId, focusSession, agentName, ...patch }) => {
+    async ({ groupId, boardId, focusSession, agentName, ...patch }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const updated = store.updateGroup(groupId, patch, actor);
         if (!updated) {
           return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
         }
-        emitScopedActivity("group:updated", `updated group "${updated.title}"`, actor, { groupId: updated.id });
+        emitScopedActivity(store, "group:updated", `updated group "${updated.title}"`, actor, { groupId: updated.id });
         return {
           content: [{ type: "text", text: JSON.stringify(updated, null, 2) }],
         };
@@ -1268,11 +1469,13 @@ export function createCanvasMcpServer(
     {
       groupId: z.string().min(1),
       deleteMembers: z.boolean().optional().default(false),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ groupId, deleteMembers, focusSession, agentName }) => {
+    async ({ groupId, deleteMembers, boardId, focusSession, agentName }) => {
       try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const existing = store.getGroup(groupId, actor);
         if (!existing) {
@@ -1282,6 +1485,7 @@ export function createCanvasMcpServer(
         store.deleteGroup(groupId, { deleteMembers }, actor);
         for (const id of memberIds) snapshotCache.invalidateNode(id);
         emitScopedActivity(
+          store,
           "group:deleted",
           `${deleteMembers ? "deleted" : "ungrouped"} "${existing.title}"`,
           actor,
@@ -1302,18 +1506,20 @@ export function createCanvasMcpServer(
       groupId: z.string().min(1),
       includeVisuals: z.boolean().optional().default(true),
       includePins: z.boolean().optional().default(true),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ groupId, includeVisuals, includePins, focusSession, agentName }) => {
+    async ({ groupId, includeVisuals, includePins, boardId, focusSession, agentName }) => {
       try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const group = store.getGroup(groupId, actor);
         if (!group) {
           return { isError: true, content: [{ type: "text", text: `Group not found: ${groupId}` }] };
         }
         const members = store.getNodesInGroup(groupId, actor);
-        emitScopedActivity("group:inspected", `inspected group "${group.title}"`, actor, { groupId: group.id });
+        emitScopedActivity(store, "group:inspected", `inspected group "${group.title}"`, actor, { groupId: group.id });
 
         const lines: string[] = [];
         lines.push(
@@ -1345,7 +1551,7 @@ export function createCanvasMcpServer(
             if (attached >= 4) break;
             if (member.type !== "image" && member.type !== "video" && member.type !== "web-preview") continue;
             try {
-              const visual = await renderVisualForNode(member, includePins, actor);
+              const visual = await renderVisualForNode(store, snapshotCache, member, includePins, actor);
               if (visual) {
                 content.push({
                   type: "text",
@@ -1384,6 +1590,7 @@ export function createCanvasMcpServer(
       filterFocusSession: z.string().optional().describe("Filter history to a specific focus session ID or name"),
       entityId: z.string().optional().describe("Filter history to changes affecting a specific node, group, or thread ID"),
       checkpointsOnly: z.boolean().optional().default(false),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
@@ -1395,10 +1602,12 @@ export function createCanvasMcpServer(
       filterFocusSession,
       entityId,
       checkpointsOnly,
+      boardId,
       focusSession,
       agentName,
     }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const result = store.listHistory(
           {
@@ -1426,11 +1635,13 @@ export function createCanvasMcpServer(
     "Inspect exact field-level and line-level diff documentation for a specific canvas version number (e.g. v12) to understand precisely what changed and deconflict concurrent edits.",
     {
       version: z.number().int().min(1).describe("Version number to inspect"),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ version, focusSession, agentName }) => {
+    async ({ version, boardId, focusSession, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const detail = store.getVersion(version, { includeSnapshot: false }, actor);
         if (!detail) {
@@ -1468,11 +1679,13 @@ export function createCanvasMcpServer(
     {
       fromVersion: z.number().int().min(1),
       toVersion: z.number().int().min(1),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ fromVersion, toVersion, focusSession, agentName }) => {
+    async ({ fromVersion, toVersion, boardId, focusSession, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const cmp = store.compareVersions(fromVersion, toVersion, actor);
         const md = [
@@ -1501,14 +1714,17 @@ export function createCanvasMcpServer(
     {
       label: z.string().min(1).max(120).describe("Short checkpoint name, e.g. 'Before Hero refactor'"),
       note: z.string().max(1000).optional(),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ label, note, focusSession, agentName }) => {
+    async ({ label, note, boardId, focusSession, agentName }) => {
       try {
+        const { store } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const checkpoint = store.createCheckpoint({ label, note }, actor);
         emitScopedActivity(
+          store,
           "checkpoint:created",
           `saved checkpoint "${label}" (v${checkpoint.version})`,
           actor,
@@ -1539,11 +1755,13 @@ export function createCanvasMcpServer(
         .default("undo-change")
         .describe("'undo-change' inverts only the fields modified in that version; 'restore-snapshot' resets the entity to its exact state at that version"),
       includeFocus: z.boolean().optional().default(false).describe("For full revert: also restore focus sessions"),
+      boardId: boardIdField,
       focusSession: z.string().optional(),
       agentName: z.string().optional(),
     },
-    async ({ version, mode, entityKind, entityId, restoreMode, includeFocus, focusSession, agentName }) => {
+    async ({ version, mode, entityKind, entityId, restoreMode, includeFocus, boardId, focusSession, agentName }) => {
       try {
+        const { store, snapshotCache } = resolveCallBoard(boardId);
         const actor = resolveCallActor({ focusSession, agentName });
         const result = store.revertVersion(
           version,
@@ -1554,6 +1772,7 @@ export function createCanvasMcpServer(
           snapshotCache.invalidateNode(id);
         }
         emitScopedActivity(
+          store,
           "version:reverted",
           `reverted v${version} (${mode}) → v${result.version.version}`,
           actor,

@@ -14,7 +14,8 @@ export type SandboxErrorCode =
   | "SANDBOX_CREATE_DENIED"
   | "EXCLUSIVE_LOCK_CONFLICT"
   | "SANDBOX_ESCAPE_DENIED"
-  | "SESSION_NOT_FOUND";
+  | "SESSION_NOT_FOUND"
+  | "VERSION_CONFLICT";
 
 export class SandboxError extends Error {
   public readonly statusCode: number;

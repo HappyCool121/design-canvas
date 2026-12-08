@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
 import {
+  Bot,
   ChevronDown,
   ChevronUp,
   Code2,
@@ -39,7 +40,8 @@ import {
 } from "../../shared/crop";
 import { FOCUS_COLOR_THEMES, type FocusBadgeInfo } from "../canvas/focusColors";
 import { formatMediaTime } from "../canvas/media";
-import type { CanvasTool } from "../store/useCanvasStore";
+import { openExternalOrSave, useResolvedAssetUrl } from "../api/assetCache";
+import type { AgentPresenceEntry, CanvasTool } from "../store/useCanvasStore";
 import { CommentPin } from "./CommentPin";
 import { ImageCropOverlay } from "./ImageCropOverlay";
 import { VideoTransportBar } from "./VideoTransportBar";
@@ -64,6 +66,10 @@ interface CanvasNodeCardProps {
   snapshotReason: "frozen" | "eco" | "lod" | "budget" | "offscreen" | null;
   videoSeekRequest?: { timestamp: number; nonce: number } | null;
   isCropping?: boolean;
+  renderPosition?: { x: number; y: number };
+  stackDepth?: { index: number; count: number; factor: number };
+  zIndexOverride?: number;
+  activeAgentPresence?: AgentPresenceEntry;
   onStartCrop?: () => void;
   onExitCrop?: () => void;
   onSelect: (additive: boolean) => void;
@@ -141,6 +147,10 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   snapshotReason,
   videoSeekRequest,
   isCropping = false,
+  renderPosition,
+  stackDepth,
+  zIndexOverride,
+  activeAgentPresence,
   onStartCrop,
   onExitCrop,
   onSelect,
@@ -172,6 +182,13 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [videoCurrentTime, setVideoCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(node.type === "video" ? node.duration : 0);
+
+  const resolvedMediaUrl = useResolvedAssetUrl(
+    node.type === "image" || node.type === "video" ? node.assetUrl : null,
+  );
+  const resolvedPosterUrl = useResolvedAssetUrl(
+    node.type === "video" ? node.posterUrl ?? null : null,
+  );
 
   useEffect(() => {
     if (node.type === "video" && node.duration > 0 && videoDuration === 0) {
@@ -244,6 +261,10 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
       ? Boolean(node.aspectLocked)
       : node.type === "image" || node.type === "video";
 
+  const displayX = renderPosition?.x ?? node.x;
+  const displayY = renderPosition?.y ?? node.y;
+  const isStackedMember = Boolean(stackDepth && stackDepth.factor > 0.04);
+
   const startDrag = (e: React.PointerEvent) => {
     if (e.button !== 0 || tool === "hand" || tool === "comment") return;
     e.stopPropagation();
@@ -256,8 +277,8 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
 
     const startX = e.clientX;
     const startY = e.clientY;
-    const origX = node.x;
-    const origY = node.y;
+    const origX = displayX;
+    const origY = displayY;
     let moved = false;
     let latestX = origX;
     let latestY = origY;
@@ -570,14 +591,15 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
       onMouseEnter={node.type === "web-preview" ? () => onHoverChange?.(node.id, true) : undefined}
       onMouseLeave={node.type === "web-preview" ? () => onHoverChange?.(node.id, false) : undefined}
       style={{
-        left: node.x,
-        top: node.y,
+        left: displayX,
+        top: displayY,
         width: node.width,
-        zIndex: effectiveCropping ? 950 : 20 + node.zIndex,
+        zIndex: effectiveCropping ? 950 : (zIndexOverride ?? 20 + node.zIndex),
       }}
+      data-stacked-member={isStackedMember ? "true" : undefined}
       className={`${effectiveCropping ? "" : "canvas-node-contain "}group/node absolute select-none transition-opacity ${
         isDimmed ? "opacity-35" : "opacity-100"
-      }`}
+      } ${isStackedMember ? "drop-shadow-[0_10px_22px_rgba(15,23,42,0.14)]" : ""}`}
     >
       {/* Floating Node Header */}
       <div
@@ -635,6 +657,17 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
           {openThreadCount > 0 && (
             <span className="inline-flex shrink-0 items-center rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
               {openThreadCount} {openThreadCount === 1 ? "pin" : "pins"}
+            </span>
+          )}
+
+          {activeAgentPresence && (
+            <span
+              title={activeAgentPresence.detail}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+              <Bot className="h-2.5 w-2.5" />
+              <span className="max-w-20 truncate">{activeAgentPresence.agentName}</span>
             </span>
           )}
 
@@ -816,15 +849,14 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                   <RefreshCw className="h-3 w-3" />
                 </button>
                 {previewOpenHref && (
-                  <a
-                    href={previewOpenHref}
-                    target="_blank"
-                    rel="noreferrer"
-                    title="Open preview in new tab"
-                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                  <button
+                    type="button"
+                    onClick={() => void openExternalOrSave(previewOpenHref, `${node.title}.html`)}
+                    title="Open preview in browser"
+                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
                   >
                     <ExternalLink className="h-3 w-3" />
-                  </a>
+                  </button>
                 )}
               </div>
             )}
@@ -944,14 +976,16 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                     ? "Interacting inside live preview — click (or click outside) to exit"
                     : "Click to interact inside this preview (or double-click the preview)"
                 }
-                className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded-lg py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  node.width >= 310 ? "px-2" : "px-1.5"
+                } ${
                   effectiveInteractive
                     ? "bg-emerald-600 text-white shadow-xs"
                     : "bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700"
                 }`}
               >
                 <MousePointerClick className="h-3 w-3" />
-                <span>{effectiveInteractive ? "Interacting" : "Interact"}</span>
+                {node.width >= 310 && <span>{effectiveInteractive ? "Interacting" : "Interact"}</span>}
               </button>
 
               {!isNarrowPreview && (
@@ -969,15 +1003,14 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
                   </button>
 
                   {previewOpenHref && (
-                    <a
-                      href={previewOpenHref}
-                      target="_blank"
-                      rel="noreferrer"
-                      title="Open preview in new tab"
-                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                    <button
+                      type="button"
+                      onClick={() => void openExternalOrSave(previewOpenHref, `${node.title}.html`)}
+                      title="Open preview in browser"
+                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
                     >
                       <ExternalLink className="h-3 w-3" />
-                    </a>
+                    </button>
                   )}
                 </>
               )}
@@ -1052,7 +1085,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
           ) : activeImageCrop ? (
             <div className="relative h-full w-full overflow-hidden rounded-[11px]">
               <img
-                src={node.assetUrl}
+                src={resolvedMediaUrl}
                 alt={node.title}
                 draggable={false}
                 style={{
@@ -1069,7 +1102,7 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
             </div>
           ) : (
             <img
-              src={node.assetUrl}
+              src={resolvedMediaUrl}
               alt={node.title}
               draggable={false}
               className="h-full w-full rounded-[11px] object-fill pointer-events-none select-none"
@@ -1079,8 +1112,8 @@ export const CanvasNodeCard = memo(function CanvasNodeCard({
           <div className="relative h-full w-full overflow-hidden rounded-[11px] bg-slate-950">
             <video
               ref={videoRef}
-              src={node.assetUrl}
-              poster={node.posterUrl ?? undefined}
+              src={resolvedMediaUrl}
+              poster={resolvedPosterUrl}
               loop={node.loop ?? true}
               muted={node.muted ?? true}
               playsInline

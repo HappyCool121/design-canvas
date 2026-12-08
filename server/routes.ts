@@ -24,6 +24,7 @@ import {
   updateThreadSchema,
 } from "../shared/schemas.js";
 import type { CanvasStore } from "./store.js";
+import type { BoardManager } from "./board-manager.js";
 import { renderAnnotatedBuffer, renderAnnotatedImage } from "./annotator.js";
 import { SnapshotCache } from "./snapshot-cache.js";
 import { extractVideoFrameBuffer, isVideoMimeOrExt } from "./video-meta.js";
@@ -75,20 +76,125 @@ function handleRouteError(res: Response, err: unknown, fallbackStatus = 400): vo
   });
 }
 
+function isBoardManager(source: CanvasStore | BoardManager): source is BoardManager {
+  return typeof (source as BoardManager).resolveBoard === "function";
+}
+
+function extractBoardRef(req: Request): string | undefined {
+  const q = typeof req.query.board === "string" ? req.query.board.trim() : "";
+  const h = req.header("x-canvas-board")?.trim() || "";
+  return q || h || undefined;
+}
+
 export function createApiRouter(
-  store: CanvasStore,
+  source: CanvasStore | BoardManager,
   options?: { getBaseUrl?: () => string; snapshotCache?: SnapshotCache },
 ): Router {
   const router = express.Router();
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
-  const snapshotCache = options?.snapshotCache ?? new SnapshotCache(store.dataDir);
+  const fallbackStore = isBoardManager(source) ? null : source;
+  const fallbackSnapshotCache = fallbackStore
+    ? options?.snapshotCache ?? new SnapshotCache(fallbackStore.dataDir)
+    : null;
 
-  router.get("/health", (_req, res) => {
-    res.json({ ok: true, dataDir: store.dataDir });
+  const resolveBoard = (req: Request): { store: CanvasStore; snapshotCache: SnapshotCache; boardId: string } => {
+    if (isBoardManager(source)) {
+      const managed = source.resolveBoard(extractBoardRef(req));
+      return { store: managed.store, snapshotCache: managed.snapshotCache, boardId: managed.id };
+    }
+    return {
+      store: fallbackStore!,
+      snapshotCache: fallbackSnapshotCache!,
+      boardId: fallbackStore!.boardId,
+    };
+  };
+
+  router.get("/health", (req, res) => {
+    const { store, boardId } = resolveBoard(req);
+    res.json({ ok: true, boardId, dataDir: store.dataDir });
+  });
+
+  // ==================== Multi-Board Management ====================
+
+  router.get("/boards", (_req, res) => {
+    if (isBoardManager(source)) {
+      res.json({
+        activeBoardId: source.getActiveBoardId(),
+        boards: source.listBoards(),
+      });
+      return;
+    }
+    const doc = fallbackStore!.getCanvas();
+    res.json({
+      activeBoardId: doc.id,
+      boards: [
+        {
+          id: doc.id,
+          name: doc.name,
+          nodeCount: doc.nodes.length,
+          openThreadCount: doc.threads.filter((t) => t.status === "open").length,
+          focusSessionCount: doc.focusSessions.length,
+          currentVersion: doc.currentVersion,
+          updatedAt: doc.updatedAt,
+          isActive: true,
+        },
+      ],
+    });
+  });
+
+  router.post("/boards", (req, res) => {
+    if (!isBoardManager(source)) {
+      res.status(400).json({ error: "Multi-board creation is only enabled in multi-board/Orca mode." });
+      return;
+    }
+    try {
+      const name = typeof req.body?.name === "string" && req.body.name.trim() ? req.body.name.trim() : undefined;
+      const managed = source.createBoard({ name, setActive: req.body?.setActive !== false });
+      const doc = managed.store.getCanvas();
+      res.status(201).json({
+        id: managed.id,
+        name: doc.name,
+        document: doc,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post("/boards/:id/activate", (req, res) => {
+    if (!isBoardManager(source)) {
+      res.json({ activeBoardId: fallbackStore!.getCanvas().id });
+      return;
+    }
+    try {
+      const managed = source.setActiveBoard(req.params.id);
+      res.json({ activeBoardId: managed.id, document: managed.store.getCanvas() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.delete("/boards/:id", (req, res) => {
+    if (!isBoardManager(source)) {
+      res.status(400).json({ error: "Cannot delete the sole board in standalone mode." });
+      return;
+    }
+    try {
+      const result = source.deleteBoard(req.params.id);
+      if (!result.deleted) {
+        res.status(404).json({ error: "Board not found" });
+        return;
+      }
+      const next = source.resolveBoard(result.nextActiveBoardId);
+      res.json({ deleted: true, activeBoardId: next.id, document: next.store.getCanvas() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.get("/canvas", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       res.json(store.getCanvas(actor));
     } catch (err) {
@@ -103,6 +209,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const updated = store.renameCanvas(parsed.data.name, actor);
       res.json(updated);
@@ -118,6 +225,8 @@ export function createApiRouter(
         res.status(400).json({ error: "Missing uploaded file under field 'file'" });
         return;
       }
+
+      const { store } = resolveBoard(req);
 
       const isVideo = isVideoMimeOrExt(req.file.mimetype, req.file.originalname);
       const createdBy = (req.body?.createdBy === "agent" ? "agent" : "human") as "agent" | "human";
@@ -174,6 +283,7 @@ export function createApiRouter(
 
   router.post("/nodes", async (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       if (req.body?.type === "image-from-path") {
         const parsed = createImageFromPathSchema.safeParse(req.body);
         if (!parsed.success) {
@@ -255,6 +365,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const updated = store.batchMoveNodes(parsed.data.moves, actor);
       res.json({ nodes: updated });
@@ -270,6 +381,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store, snapshotCache } = resolveBoard(req);
       const actor = extractActor(req);
       const updated = store.updateNode(req.params.id, parsed.data, actor);
       if (!updated) {
@@ -294,6 +406,7 @@ export function createApiRouter(
 
   router.delete("/nodes/:id", (req, res) => {
     try {
+      const { store, snapshotCache } = resolveBoard(req);
       const actor = extractActor(req);
       const ok = store.deleteNode(req.params.id, actor);
       if (!ok) {
@@ -309,6 +422,7 @@ export function createApiRouter(
 
   router.get("/nodes/:id/snapshot", async (req, res) => {
     try {
+      const { store, snapshotCache, boardId } = resolveBoard(req);
       const actor = extractActor(req);
       const node = store.getNode(req.params.id, actor);
       if (!node || node.type !== "web-preview") {
@@ -318,7 +432,7 @@ export function createApiRouter(
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
-          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
+          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(boardId)}`;
       const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
       const result = await snapshotCache.getOrBakeSnapshot({
         node,
@@ -340,6 +454,7 @@ export function createApiRouter(
 
   router.get("/nodes/:id/annotated", async (req, res) => {
     try {
+      const { store, snapshotCache, boardId } = resolveBoard(req);
       const actor = extractActor(req);
       const node = store.getNode(req.params.id, actor);
       if (!node || (node.type !== "image" && node.type !== "video" && node.type !== "web-preview")) {
@@ -396,7 +511,7 @@ export function createApiRouter(
       const targetUrl =
         node.source.kind === "url"
           ? node.source.url
-          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}`;
+          : `${getBaseUrl()}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(boardId)}`;
       const forceRefresh = req.query.fresh === "true" || req.query.fresh === "1";
       const shot = await snapshotCache.getOrBakeSnapshot({
         node,
@@ -427,6 +542,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req, { role: parsed.data.createdBy, agentName: parsed.data.createdByName });
       const group = store.addGroup(parsed.data, actor);
       if (actor.role === "agent") {
@@ -448,6 +564,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const updated = store.updateGroup(req.params.id, parsed.data, actor);
       if (!updated) {
@@ -462,6 +579,7 @@ export function createApiRouter(
 
   router.delete("/groups/:id", (req, res) => {
     try {
+      const { store, snapshotCache } = resolveBoard(req);
       const actor = extractActor(req);
       const deleteMembers = req.query.deleteMembers === "true" || req.query.deleteMembers === "1";
       const memberIds = deleteMembers ? store.getNodesInGroup(req.params.id, actor).map((n) => n.id) : [];
@@ -483,6 +601,7 @@ export function createApiRouter(
 
   router.get("/focus-sessions", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       res.json(store.listFocusSessions(actor));
     } catch (err) {
@@ -497,6 +616,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const created = store.createFocusSession(parsed.data, actor);
       res.status(201).json(created);
@@ -507,6 +627,7 @@ export function createApiRouter(
 
   router.get("/focus-sessions/:ref", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const session = store.getFocusSession(req.params.ref, actor);
       if (!session) {
@@ -526,6 +647,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const updated = store.updateFocusSession(req.params.ref, parsed.data, actor);
       if (!updated) {
@@ -545,6 +667,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const updated = store.toggleFocusSessionItems(req.params.ref, parsed.data, actor);
       if (!updated) {
@@ -559,6 +682,7 @@ export function createApiRouter(
 
   router.delete("/focus-sessions/:ref", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const ok = store.deleteFocusSession(req.params.ref, actor);
       if (!ok) {
@@ -574,6 +698,7 @@ export function createApiRouter(
   // Legacy single-focus endpoints (operate on ?session=<ref> or active focus session)
   router.get("/focus", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const sessionRef = typeof req.query.session === "string" ? req.query.session : undefined;
       if (sessionRef) {
@@ -598,6 +723,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const focus = store.setFocus(parsed.data, actor);
       res.json(focus);
@@ -613,6 +739,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const focus = store.toggleFocus(parsed.data, actor);
       res.json(focus);
@@ -623,6 +750,7 @@ export function createApiRouter(
 
   router.delete("/focus", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const sessionRef = typeof req.query.session === "string" ? req.query.session : undefined;
       const focus = store.clearFocus(sessionRef, actor);
@@ -641,6 +769,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
       const thread = store.createThread(parsed.data, actor);
       if (actor.role === "agent") {
@@ -667,6 +796,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req, { role: parsed.data.author, agentName: parsed.data.authorName });
       const updated = store.replyToThread(req.params.id, parsed.data, actor);
       if (!updated) {
@@ -697,6 +827,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const updated = store.updateThread(req.params.id, parsed.data, actor);
       if (!updated) {
@@ -711,6 +842,7 @@ export function createApiRouter(
 
   router.delete("/threads/:id", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const ok = store.deleteThread(req.params.id, actor);
       if (!ok) {
@@ -727,6 +859,7 @@ export function createApiRouter(
 
   router.get("/history", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const role = req.query.role === "human" || req.query.role === "agent" ? req.query.role : undefined;
       const result = store.listHistory(
@@ -753,6 +886,7 @@ export function createApiRouter(
 
   router.get("/history/compare", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const from = parseOptionalNumber(req.query.from);
       const to = parseOptionalNumber(req.query.to);
       if (from === undefined || to === undefined) {
@@ -769,6 +903,7 @@ export function createApiRouter(
 
   router.get("/history/:version", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const version = Number(req.params.version);
       if (!Number.isInteger(version) || version < 1) {
         res.status(400).json({ error: "Invalid version number" });
@@ -794,6 +929,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const checkpoint = store.createCheckpoint(parsed.data, actor);
       if (actor.role === "agent") {
@@ -821,6 +957,7 @@ export function createApiRouter(
       return;
     }
     try {
+      const { store, snapshotCache } = resolveBoard(req);
       const actor = extractActor(req);
       const result = store.revertVersion(version, parsed.data, actor);
       for (const id of result.affectedWebPreviewIds) {
@@ -845,6 +982,7 @@ export function createApiRouter(
 
   router.get("/export/context", (req, res) => {
     try {
+      const { store } = resolveBoard(req);
       const actor = extractActor(req);
       const focusRef = typeof req.query.focus === "string" && req.query.focus.trim() ? req.query.focus : undefined;
       const document = store.getCanvas(actor);

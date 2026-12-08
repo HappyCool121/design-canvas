@@ -1,9 +1,13 @@
 import { create } from "zustand";
 import type {
   AgentActivityEvent,
+  BoardSummary,
   CanvasDocument,
   CanvasGroup,
+  CanvasNavigateTarget,
   CanvasNode,
+  CanvasSelectionState,
+  CanvasUiAction,
   CanvasVersionDetail,
   CanvasVersionSummary,
   CommentAnchor,
@@ -14,6 +18,7 @@ import type {
   GroupColor,
   HistoryEntityKind,
   NoteColor,
+  OrcaBridgeContext,
   ServerWsMessage,
   ViewportPreset,
   WebPreviewSource,
@@ -26,6 +31,17 @@ import type {
   UpdateNodeInput,
 } from "../../shared/schemas";
 import * as api from "../api/client";
+import {
+  getActiveBoardId,
+  getOrcaFrame,
+  getRuntimeMode,
+  isOrcaIsolatedFrame,
+  isOrcaSidebarMode,
+  setActiveBoardId,
+  type CanvasRuntimeMode,
+} from "../runtime/env";
+import { startOrcaEditorDocumentSync, type EditorSyncHandle } from "../runtime/editorDocumentSync";
+import { applyCanvasTheme } from "../runtime/theme";
 import {
   centerOnWorldPoint,
   computeFitViewport,
@@ -65,6 +81,18 @@ function getActiveSessionFromDoc(doc: CanvasDocument | null): FocusSession | nul
   );
 }
 
+export interface AgentPresenceEntry {
+  agentName: string;
+  action: string;
+  detail: string;
+  expiresAt: number;
+}
+
+interface RedoStackItem {
+  sourceVersion: number;
+  revertVersion: number;
+}
+
 interface CanvasStoreState {
   document: CanvasDocument | null;
   connectionStatus: "connecting" | "connected" | "disconnected";
@@ -89,15 +117,28 @@ interface CanvasStoreState {
   focusDimMode: FocusDimMode;
   autoFollowFocus: boolean;
   recentActivity: AgentActivityEvent | null;
+  activeAgentPresence: Record<string, AgentPresenceEntry>;
   errorMessage: string | null;
+
+  // Orca & multi-board state
+  runtimeMode: CanvasRuntimeMode;
+  isReadOnlyEditor: boolean;
+  activeBoardId: string | null;
+  boards: BoardSummary[];
+  orcaContext: OrcaBridgeContext | null;
+  pendingNavigation: CanvasNavigateTarget | null;
 
   // Version History state
   historyEntries: CanvasVersionSummary[];
+  undoHistoryEntries: CanvasVersionSummary[];
   historyConflicts: EntityConflictSummary[];
   historyTotal: number;
   historyLoading: boolean;
   historyEntityFilterId: string | null;
   versionDetailsByNumber: Record<number, CanvasVersionDetail>;
+  undoneSourceVersions: number[];
+  redoStack: RedoStackItem[];
+  undoRedoInFlight: boolean;
 
   // Lifecycle & sync
   connect: () => () => void;
@@ -183,7 +224,7 @@ interface CanvasStoreState {
 
   // Mutations — Comments
   submitDraftPin: (body: string) => Promise<CommentThread | null>;
-  replyThread: (threadId: string, body: string) => Promise<void>;
+  replyThread: (threadId: string, body: string) => Promise<boolean>;
   setThreadStatus: (threadId: string, status: CommentThreadStatus) => Promise<void>;
   deleteThread: (threadId: string) => Promise<void>;
 
@@ -208,9 +249,64 @@ interface CanvasStoreState {
     },
   ) => Promise<boolean>;
   undoLastVersion: () => Promise<boolean>;
+  redoLastVersion: () => Promise<boolean>;
+
+  // Orca & Multi-Board Actions
+  clearPendingNavigation: () => void;
+  refreshOrcaContext: () => Promise<void>;
+  switchBoard: (boardId: string) => Promise<void>;
+  createNewBoard: (name?: string) => Promise<void>;
+  deleteBoard: (boardId: string) => Promise<void>;
+  launchOrcaAgent: (input: {
+    agent?: string;
+    focusSessionRef?: string;
+    prompt?: string;
+  }) => Promise<{ terminalId: string } | null>;
+  sendToOrcaAgent: (input: {
+    terminalId: string;
+    threadId?: string;
+    focusSessionRef?: string;
+    text?: string;
+    allOpenPins?: boolean;
+    rawText?: boolean;
+  }) => Promise<boolean>;
+  focusOrcaTerminal: (terminalId: string) => Promise<void>;
+  openInOrcaBrowser: () => Promise<{ opened: boolean; url: string; reason?: string } | null>;
+  openInOrcaEditor: () => Promise<void>;
 }
 
 let activityTimer: ReturnType<typeof setTimeout> | null = null;
+let presencePruneTimer: ReturnType<typeof setTimeout> | null = null;
+let conflictRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let selectionSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let activeReconnectTrigger: (() => void) | null = null;
+let activeEditorSync: EditorSyncHandle | null = null;
+let activeEditorFileBacked = false;
+const CLIENT_SOURCE_ID = `surface-${Math.random().toString(36).slice(2, 9)}`;
+const PRESENCE_TTL_MS = 18_000;
+
+function scheduleSelectionBroadcast(get: () => CanvasStoreState): void {
+  const mode = get().runtimeMode;
+  if (mode === "standalone") return;
+  if (selectionSyncTimer) clearTimeout(selectionSyncTimer);
+  selectionSyncTimer = setTimeout(() => {
+    const state = get();
+    const boardId = state.document?.id ?? getActiveBoardId();
+    if (!boardId) return;
+    const payload: CanvasSelectionState = {
+      boardId,
+      selectedNodeIds: state.selectedNodeIds,
+      selectedGroupId: state.selectedGroupId,
+      activeThreadId: state.activeThreadId,
+      croppingNodeId: state.croppingNodeId,
+      focusSpotlightDim: state.focusSpotlightDim,
+      focusDimMode: state.focusDimMode,
+      autoFollowFocus: state.autoFollowFocus,
+      source: CLIENT_SOURCE_ID,
+    };
+    void api.pushCanvasSelection(payload).catch(() => {});
+  }, 20);
+}
 
 function syncAutoFollow(
   get: () => CanvasStoreState,
@@ -246,49 +342,481 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   focusDimMode: "active-session",
   autoFollowFocus: false,
   recentActivity: null,
+  activeAgentPresence: {},
   errorMessage: null,
 
+  runtimeMode: getRuntimeMode(),
+  isReadOnlyEditor: false,
+  activeBoardId: getActiveBoardId(),
+  boards: [],
+  orcaContext: null,
+  pendingNavigation: null,
+
   historyEntries: [],
+  undoHistoryEntries: [],
   historyConflicts: [],
   historyTotal: 0,
   historyLoading: false,
   historyEntityFilterId: null,
   versionDetailsByNumber: {},
+  undoneSourceVersions: [],
+  redoStack: [],
+  undoRedoInFlight: false,
 
   connect: () => {
     let closed = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const runtimeMode = getRuntimeMode();
+    set({ runtimeMode });
 
-    api
-      .fetchCanvas()
-      .then((doc) => {
-        if (!closed) set({ document: doc });
-      })
-      .catch((err) => {
-        if (!closed) set({ errorMessage: err instanceof Error ? err.message : "Failed to load canvas" });
+    const applySyncedDocument = (doc: CanvasDocument, mirrorToEditor = true) => {
+      set((state) => {
+        const nodeIds = new Set(doc.nodes.map((n) => n.id));
+        const groupIds = new Set((doc.groups ?? []).map((g) => g.id));
+        const remainingSelected = state.selectedNodeIds.filter((id) => nodeIds.has(id));
+        const selectedGroupStillExists =
+          state.selectedGroupId && groupIds.has(state.selectedGroupId);
+        const activeThreadStillExists =
+          state.activeThreadId && doc.threads.some((t) => t.id === state.activeThreadId);
+        return {
+          document: doc,
+          activeBoardId: doc.id,
+          selectedNodeIds: remainingSelected,
+          selectedNodeId: remainingSelected.length === 1 ? remainingSelected[0] : null,
+          selectedGroupId: selectedGroupStillExists ? state.selectedGroupId : null,
+          activeThreadId: activeThreadStillExists ? state.activeThreadId : null,
+          croppingNodeId:
+            state.croppingNodeId && nodeIds.has(state.croppingNodeId)
+              ? state.croppingNodeId
+              : null,
+        };
       });
+      if (mirrorToEditor && activeEditorSync) {
+        activeEditorSync.pushDocument(doc);
+      }
+    };
 
-    api
-      .fetchHistory({ limit: 80 })
-      .then((hist) => {
-        if (!closed) {
-          set({
-            historyEntries: hist.entries,
-            historyConflicts: hist.conflicts,
-            historyTotal: hist.total,
-          });
+    const handleActivity = (activity: AgentActivityEvent) => {
+      const now = Date.now();
+      const targetIds: string[] = [];
+      if (activity.nodeId) targetIds.push(activity.nodeId);
+      if (activity.groupId) targetIds.push(activity.groupId);
+
+      set((state) => {
+        const nextPresence: Record<string, AgentPresenceEntry> = {};
+        for (const [k, v] of Object.entries(state.activeAgentPresence)) {
+          if (v.expiresAt > now) nextPresence[k] = v;
         }
-      })
-      .catch(() => {
-        // Non-fatal on boot
+        for (const id of targetIds) {
+          nextPresence[id] = {
+            agentName: activity.agentName || "Agent",
+            action: activity.action,
+            detail: activity.detail,
+            expiresAt: now + PRESENCE_TTL_MS,
+          };
+        }
+        return {
+          recentActivity: activity,
+          activeAgentPresence: nextPresence,
+        };
       });
+
+      if (activityTimer) clearTimeout(activityTimer);
+      activityTimer = setTimeout(() => {
+        set({ recentActivity: null });
+      }, 6000);
+
+      if (targetIds.length > 0) {
+        if (presencePruneTimer) clearTimeout(presencePruneTimer);
+        presencePruneTimer = setTimeout(() => {
+          const cutoff = Date.now();
+          set((state) => {
+            const pruned: Record<string, AgentPresenceEntry> = {};
+            for (const [k, v] of Object.entries(state.activeAgentPresence)) {
+              if (v.expiresAt > cutoff) pruned[k] = v;
+            }
+            return { activeAgentPresence: pruned };
+          });
+        }, PRESENCE_TTL_MS + 250);
+      }
+    };
+
+    const handleHistoryUpdate = (latestVersion: CanvasVersionSummary, totalVersions: number) => {
+      const isNewHumanEdit =
+        latestVersion.actor.role === "human" &&
+        latestVersion.action !== "canvas:init" &&
+        latestVersion.action !== "checkpoint:created" &&
+        latestVersion.action !== "change:reverted" &&
+        latestVersion.action !== "version:reverted";
+
+      set((state) => {
+        const withoutDup = state.historyEntries.filter((e) => e.version !== latestVersion.version);
+        return {
+          historyEntries: [latestVersion, ...withoutDup].slice(0, 120),
+          historyTotal: totalVersions,
+          ...(isNewHumanEdit ? { redoStack: [] } : {}),
+        };
+      });
+
+      // Refresh conflict summaries even when History tab is closed (e.g. Canvas tab in Orca mode)
+      if (conflictRefreshTimer) clearTimeout(conflictRefreshTimer);
+      conflictRefreshTimer = setTimeout(() => {
+        if (closed) return;
+        const st = get();
+        if (st.activePanelTab === "history" && st.inspectorOpen) {
+          void st.loadHistory({
+            limit: 80,
+            entityId: st.historyEntityFilterId ?? undefined,
+          });
+        } else {
+          void api
+            .fetchHistory({ limit: 40 })
+            .then((res) => {
+              if (!closed) {
+                set({ historyConflicts: res.conflicts, historyTotal: res.total });
+              }
+            })
+            .catch(() => {});
+        }
+      }, 300);
+    };
+
+    const applyRemoteSelection = (selection: CanvasSelectionState) => {
+      if (selection.source === CLIENT_SOURCE_ID) return;
+      const currentBoard = get().document?.id ?? getActiveBoardId();
+      if (selection.boardId && currentBoard && selection.boardId !== currentBoard) return;
+      const doc = get().document;
+      const nodeIds = doc ? new Set(doc.nodes.map((n) => n.id)) : null;
+      const validSelected = nodeIds
+        ? selection.selectedNodeIds.filter((id) => nodeIds.has(id))
+        : selection.selectedNodeIds;
+      set((state) => ({
+        selectedNodeIds: validSelected,
+        selectedNodeId: validSelected.length === 1 ? validSelected[0] : null,
+        selectedGroupId: selection.selectedGroupId,
+        activeThreadId: selection.activeThreadId,
+        croppingNodeId: selection.croppingNodeId,
+        focusSpotlightDim: selection.focusSpotlightDim ?? state.focusSpotlightDim,
+        focusDimMode: selection.focusDimMode ?? state.focusDimMode,
+        autoFollowFocus: selection.autoFollowFocus ?? state.autoFollowFocus,
+      }));
+    };
+
+    const applyRemoteUiAction = (action: CanvasUiAction) => {
+      const mode = get().runtimeMode;
+      if (action.kind === "openPanelTab") {
+        if (mode === "orca-sidebar") {
+          set({
+            activePanelTab: action.tab,
+            ...(action.entityFilterId !== undefined ? { historyEntityFilterId: action.entityFilterId } : {}),
+          });
+          if (action.tab === "history") {
+            void get().loadHistory({
+              limit: 80,
+              entityId: action.entityFilterId ?? get().historyEntityFilterId ?? undefined,
+            });
+          }
+        }
+        return;
+      }
+      // Canvas-side UI actions triggered from Orca's native right sidebar
+      if (mode === "orca-sidebar") return;
+      if (action.kind === "setTool") {
+        set((state) => ({
+          tool: action.tool,
+          draftPin: null,
+          croppingNodeId: action.tool === "select" ? state.croppingNodeId : null,
+        }));
+      } else if (action.kind === "setCroppingNodeId") {
+        set((state) => ({
+          croppingNodeId: action.nodeId,
+          ...(action.nodeId
+            ? {
+                tool: "select" as const,
+                selectedNodeId: action.nodeId,
+                selectedNodeIds: [action.nodeId],
+                selectedGroupId: null,
+                activeThreadId: null,
+                draftPin: null,
+              }
+            : { tool: state.tool }),
+        }));
+      } else if (action.kind === "openContextEditor") {
+        set({ contextEditorTarget: action.target });
+      } else if (action.kind === "setFocusView") {
+        set((state) => ({
+          focusSpotlightDim: action.focusSpotlightDim ?? state.focusSpotlightDim,
+          focusDimMode: action.focusDimMode ?? state.focusDimMode,
+          autoFollowFocus: action.autoFollowFocus ?? state.autoFollowFocus,
+        }));
+      } else if (action.kind === "openAgentModal") {
+        set({ agentModalOpen: true });
+      }
+    };
+
+    // ===== Mode 1: Orca Isolated Frames (Custom Editor OR Native Right Sidebar) =====
+    if (isOrcaIsolatedFrame()) {
+      const orca = getOrcaFrame();
+      const subs: Array<{ dispose(): void }> = [];
+      let unsubExternal: (() => void) | null = null;
+      const isSidebar = runtimeMode === "orca-sidebar";
+
+      set({ connectionStatus: "connecting" });
+
+      const loadSidebarBoard = async (targetBoardId?: string | null) => {
+        if (targetBoardId) setActiveBoardId(targetBoardId);
+        const doc = await api.fetchCanvas();
+        if (closed) return;
+        setActiveBoardId(doc.id);
+        applySyncedDocument(doc, false);
+        const sel = await api.fetchCanvasSelection(doc.id);
+        if (!closed && sel) applyRemoteSelection(sel);
+        if (!closed) {
+          set({ connectionStatus: "connected", errorMessage: null });
+          void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
+        }
+      };
+
+      void (async () => {
+        try {
+          if (isSidebar) {
+            const ctx = await api.fetchOrcaContext();
+            if (closed) return;
+            if (ctx) {
+              set({ orcaContext: ctx, boards: ctx.boards });
+            }
+            await loadSidebarBoard(ctx?.activeBoardId ?? null);
+          } else {
+            const editorSync = await startOrcaEditorDocumentSync();
+            if (closed) {
+              editorSync?.dispose();
+              return;
+            }
+            activeEditorSync = editorSync;
+
+            if (editorSync && orca?.plugin) {
+              const attached = (await orca.plugin.request("canvas.attach", {
+                boardId: editorSync.initialDocument.id,
+                document: editorSync.initialDocument,
+              })) as { boardId: string; document: CanvasDocument; fileBacked?: boolean };
+
+              if (closed) return;
+              activeEditorFileBacked = Boolean(attached.fileBacked);
+              setActiveBoardId(attached.boardId);
+              // Only push back to Orca's document session on initial attach when initializing a
+              // brand-new __new__ template file; opening an existing .canvas.json stays clean!
+              if (editorSync.isFromNewTemplate) {
+                applySyncedDocument(attached.document, true);
+              } else {
+                editorSync.syncBaseline(attached.document);
+                applySyncedDocument(attached.document, false);
+              }
+              set({ connectionStatus: "connected", errorMessage: null });
+
+              unsubExternal = editorSync.onExternalReplace((replacedDoc) => {
+                if (closed) return;
+                void orca.plugin
+                  ?.request("canvas.attach", {
+                    boardId: replacedDoc.id,
+                    document: replacedDoc,
+                  })
+                  .then((res) => {
+                    const next = res as { document: CanvasDocument; fileBacked?: boolean };
+                    if (next.fileBacked !== undefined) activeEditorFileBacked = Boolean(next.fileBacked);
+                    if (!closed) {
+                      editorSync.syncBaseline(next.document);
+                      applySyncedDocument(next.document, false);
+                    }
+                  })
+                  .catch(() => {});
+              });
+            } else {
+              const doc = await api.fetchCanvas();
+              if (!closed) {
+                setActiveBoardId(doc.id);
+                applySyncedDocument(doc, false);
+                set({ connectionStatus: "connected", errorMessage: null });
+              }
+            }
+
+            if (!closed) {
+              void get().loadHistory({ limit: 80 });
+              void get().refreshOrcaContext();
+            }
+          }
+
+          if (orca?.plugin && !closed) {
+            subs.push(
+              orca.plugin.on("canvas:sync", (raw) => {
+                const msg = raw as { boardId?: string; document?: CanvasDocument; truncated?: boolean };
+                const currentBoard = getActiveBoardId();
+                if (msg.boardId && currentBoard && msg.boardId !== currentBoard) return;
+                // When BoardManager backs this .canvas.json file on disk directly, keep the editor
+                // baseline aligned without marking Orca's buffer dirty on every autosaved edit.
+                const shouldMirrorToEditor = !isSidebar && !activeEditorFileBacked;
+                if (msg.document) {
+                  if (!isSidebar && activeEditorFileBacked) {
+                    activeEditorSync?.syncBaseline(msg.document);
+                  }
+                  applySyncedDocument(msg.document, shouldMirrorToEditor);
+                } else if (msg.truncated) {
+                  void api.fetchCanvas().then((doc) => {
+                    if (!closed) {
+                      if (!isSidebar && activeEditorFileBacked) {
+                        activeEditorSync?.syncBaseline(doc);
+                      }
+                      applySyncedDocument(doc, shouldMirrorToEditor);
+                    }
+                  });
+                }
+              }),
+            );
+            subs.push(
+              orca.plugin.on("canvas:activity", (raw) => {
+                const msg = raw as { boardId?: string; activity?: AgentActivityEvent };
+                const currentBoard = getActiveBoardId();
+                if (msg.boardId && currentBoard && msg.boardId !== currentBoard) return;
+                if (msg.activity) handleActivity(msg.activity);
+              }),
+            );
+            subs.push(
+              orca.plugin.on("canvas:history", (raw) => {
+                const msg = raw as {
+                  boardId?: string;
+                  latestVersion?: CanvasVersionSummary;
+                  totalVersions?: number;
+                };
+                const currentBoard = getActiveBoardId();
+                if (msg.boardId && currentBoard && msg.boardId !== currentBoard) return;
+                if (msg.latestVersion && typeof msg.totalVersions === "number") {
+                  handleHistoryUpdate(msg.latestVersion, msg.totalVersions);
+                }
+              }),
+            );
+            subs.push(
+              orca.plugin.on("canvas:navigate", (raw) => {
+                if (isSidebar) return;
+                const msg = raw as { boardId?: string; target?: CanvasNavigateTarget };
+                const currentBoard = getActiveBoardId();
+                if (msg.boardId && currentBoard && msg.boardId !== currentBoard) return;
+                if (msg.target) set({ pendingNavigation: msg.target });
+              }),
+            );
+            subs.push(
+              orca.plugin.on("canvas:selection", (raw) => {
+                const msg = raw as { boardId?: string; selection?: CanvasSelectionState };
+                if (!msg.selection || msg.selection.source === CLIENT_SOURCE_ID) return;
+                const currentBoard = getActiveBoardId();
+                if (isSidebar && msg.boardId && currentBoard && msg.boardId !== currentBoard) {
+                  void loadSidebarBoard(msg.boardId).then(() => {
+                    if (!closed && msg.selection) applyRemoteSelection(msg.selection);
+                  });
+                  return;
+                }
+                applyRemoteSelection(msg.selection);
+              }),
+            );
+            subs.push(
+              orca.plugin.on("canvas:ui-action", (raw) => {
+                const msg = raw as { boardId?: string; action?: CanvasUiAction };
+                if (!msg.action) return;
+                const currentBoard = getActiveBoardId();
+                if (isSidebar && msg.boardId && currentBoard && msg.boardId !== currentBoard) {
+                  void loadSidebarBoard(msg.boardId).then(() => {
+                    if (!closed && msg.action) applyRemoteUiAction(msg.action);
+                  });
+                  return;
+                }
+                if (msg.boardId && currentBoard && msg.boardId !== currentBoard) return;
+                applyRemoteUiAction(msg.action);
+              }),
+            );
+            subs.push(
+              orca.plugin.on("orca:summary", (raw) => {
+                const nextSummary = raw as { activeBoardId?: string } | undefined;
+                if (isSidebar && nextSummary?.activeBoardId && nextSummary.activeBoardId !== getActiveBoardId()) {
+                  void loadSidebarBoard(nextSummary.activeBoardId);
+                }
+                void get().refreshOrcaContext();
+              }),
+            );
+          }
+        } catch (err) {
+          if (!closed) {
+            set({
+              connectionStatus: "disconnected",
+              errorMessage: err instanceof Error ? err.message : "Failed to initialize Design Canvas",
+            });
+          }
+        }
+      })();
+
+      return () => {
+        closed = true;
+        if (activityTimer) clearTimeout(activityTimer);
+        if (presencePruneTimer) clearTimeout(presencePruneTimer);
+        if (conflictRefreshTimer) clearTimeout(conflictRefreshTimer);
+        if (selectionSyncTimer) clearTimeout(selectionSyncTimer);
+        unsubExternal?.();
+        for (const s of subs) {
+          try {
+            s.dispose();
+          } catch {
+            // Ignore
+          }
+        }
+        activeEditorSync?.dispose();
+        activeEditorSync = null;
+        activeEditorFileBacked = false;
+      };
+    }
+
+    // ===== Mode 2: Orca Embedded Browser & Standalone Web (HTTP + WebSocket) =====
+    const loadInitial = () => {
+      api
+        .fetchCanvas()
+        .then((doc) => {
+          if (!closed) {
+            setActiveBoardId(doc.id);
+            applySyncedDocument(doc, false);
+          }
+        })
+        .catch((err) => {
+          if (!closed) set({ errorMessage: err instanceof Error ? err.message : "Failed to load canvas" });
+        });
+
+      api
+        .fetchHistory({ limit: 80 })
+        .then((hist) => {
+          if (!closed) {
+            set({
+              historyEntries: hist.entries,
+              historyConflicts: hist.conflicts,
+              historyTotal: hist.total,
+            });
+          }
+        })
+        .catch(() => {});
+
+      void get().refreshOrcaContext();
+    };
 
     const openSocket = () => {
       if (closed) return;
+      if (socket) {
+        try {
+          socket.onclose = null;
+          socket.close();
+        } catch {
+          // Ignore
+        }
+      }
       set({ connectionStatus: "connecting" });
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${proto}//${window.location.host}/ws`;
+      const boardId = getActiveBoardId();
+      const qs = boardId ? `?board=${encodeURIComponent(boardId)}` : "";
+      const wsUrl = `${proto}//${window.location.host}/ws${qs}`;
       socket = new WebSocket(wsUrl);
 
       socket.onopen = () => {
@@ -299,49 +827,25 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         try {
           const msg = JSON.parse(String(event.data)) as ServerWsMessage;
           if (msg.type === "canvas:sync") {
-            set((state) => {
-              const nodeIds = new Set(msg.document.nodes.map((n) => n.id));
-              const groupIds = new Set((msg.document.groups ?? []).map((g) => g.id));
-              const remainingSelected = state.selectedNodeIds.filter((id) => nodeIds.has(id));
-              const selectedGroupStillExists =
-                state.selectedGroupId && groupIds.has(state.selectedGroupId);
-              const activeThreadStillExists =
-                state.activeThreadId && msg.document.threads.some((t) => t.id === state.activeThreadId);
-              return {
-                document: msg.document,
-                selectedNodeIds: remainingSelected,
-                selectedNodeId: remainingSelected.length === 1 ? remainingSelected[0] : null,
-                selectedGroupId: selectedGroupStillExists ? state.selectedGroupId : null,
-                activeThreadId: activeThreadStillExists ? state.activeThreadId : null,
-                croppingNodeId:
-                  state.croppingNodeId && nodeIds.has(state.croppingNodeId)
-                    ? state.croppingNodeId
-                    : null,
-              };
-            });
+            applySyncedDocument(msg.document, false);
           } else if (msg.type === "agent:activity") {
-            set({ recentActivity: msg.activity });
-            if (activityTimer) clearTimeout(activityTimer);
-            activityTimer = setTimeout(() => {
-              set({ recentActivity: null });
-            }, 6000);
+            handleActivity(msg.activity);
           } else if (msg.type === "history:updated") {
-            set((state) => {
-              const withoutDup = state.historyEntries.filter(
-                (e) => e.version !== msg.latestVersion.version,
-              );
-              return {
-                historyEntries: [msg.latestVersion, ...withoutDup].slice(0, 120),
-                historyTotal: msg.totalVersions,
-              };
+            handleHistoryUpdate(msg.latestVersion, msg.totalVersions);
+          } else if (msg.type === "orca:theme") {
+            applyCanvasTheme(msg.colorScheme, msg.themeMode ?? "orca");
+          } else if (msg.type === "orca:context") {
+            set({
+              orcaContext: msg.context,
+              boards: msg.context.boards,
             });
-            // Keep conflict summary fresh when History panel is open
-            if (get().activePanelTab === "history" && get().inspectorOpen) {
-              void get().loadHistory({
-                limit: 80,
-                entityId: get().historyEntityFilterId ?? undefined,
-              });
-            }
+            applyCanvasTheme(msg.context.themeScheme, msg.context.themeMode);
+          } else if (msg.type === "canvas:navigate") {
+            set({ pendingNavigation: msg.target });
+          } else if (msg.type === "canvas:selection") {
+            applyRemoteSelection(msg.selection);
+          } else if (msg.type === "canvas:ui-action") {
+            applyRemoteUiAction(msg.action);
           }
         } catch {
           // Ignore malformed frame
@@ -359,10 +863,18 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       };
     };
 
+    activeReconnectTrigger = () => {
+      if (closed) return;
+      loadInitial();
+      openSocket();
+    };
+
+    loadInitial();
     openSocket();
 
     return () => {
       closed = true;
+      activeReconnectTrigger = null;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (activityTimer) clearTimeout(activityTimer);
       socket?.close();
@@ -405,6 +917,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   },
 
   focusThread: (threadId, containerWidth, containerHeight) => {
+    if (isOrcaSidebarMode()) {
+      set({ activeThreadId: threadId });
+      void api.navigateCanvasTarget({ kind: "thread", threadId });
+      return;
+    }
     const doc = get().document;
     if (!doc) return;
     const thread = doc.threads.find((t) => t.id === threadId);
@@ -458,6 +975,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   },
 
   panToNode: (nodeId, containerWidth, containerHeight) => {
+    if (isOrcaSidebarMode()) {
+      set({ selectedNodeId: nodeId, selectedNodeIds: [nodeId], selectedGroupId: null });
+      void api.navigateCanvasTarget({ kind: "node", nodeId });
+      return;
+    }
     const doc = get().document;
     const node = doc?.nodes.find((n) => n.id === nodeId);
     if (!node) return;
@@ -480,9 +1002,15 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       selectedNodeIds: [node.id],
       selectedGroupId: null,
     });
+    scheduleSelectionBroadcast(get);
   },
 
   panToGroup: (groupId, containerWidth, containerHeight) => {
+    if (isOrcaSidebarMode()) {
+      set({ selectedGroupId: groupId, selectedNodeId: null, selectedNodeIds: [] });
+      void api.navigateCanvasTarget({ kind: "group", groupId });
+      return;
+    }
     const group = get().document?.groups.find((g) => g.id === groupId);
     if (!group) return;
     const w = group.collapsed ? 320 : group.width;
@@ -498,14 +1026,19 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       selectedNodeId: null,
       selectedNodeIds: [],
     });
+    scheduleSelectionBroadcast(get);
   },
 
-  setTool: (tool) =>
+  setTool: (tool) => {
     set((state) => ({
       tool,
       draftPin: null,
       croppingNodeId: tool === "select" ? state.croppingNodeId : null,
-    })),
+    }));
+    if (isOrcaSidebarMode()) {
+      void api.sendCanvasUiAction({ kind: "setTool", tool }).catch(() => {});
+    }
+  },
 
   selectNode: (nodeId, additive = false) => {
     if (!nodeId) {
@@ -516,6 +1049,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         croppingNodeId: null,
       });
       syncAutoFollow(get, [], null);
+      scheduleSelectionBroadcast(get);
       return;
     }
     if (additive) {
@@ -538,6 +1072,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       }));
       syncAutoFollow(get, [nodeId], null);
     }
+    scheduleSelectionBroadcast(get);
   },
 
   setSelectedNodeIds: (nodeIds) => {
@@ -549,6 +1084,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       croppingNodeId: null,
     });
     syncAutoFollow(get, unique, null);
+    scheduleSelectionBroadcast(get);
   },
 
   selectGroup: (groupId) => {
@@ -559,6 +1095,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       croppingNodeId: null,
     });
     syncAutoFollow(get, [], groupId);
+    scheduleSelectionBroadcast(get);
   },
 
   clearSelection: () => {
@@ -568,9 +1105,13 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       selectedGroupId: null,
       croppingNodeId: null,
     });
+    scheduleSelectionBroadcast(get);
   },
 
-  setActiveThread: (threadId) => set({ activeThreadId: threadId, draftPin: null }),
+  setActiveThread: (threadId) => {
+    set({ activeThreadId: threadId, draftPin: null });
+    scheduleSelectionBroadcast(get);
+  },
   setDraftPin: (draft) => set({ draftPin: draft, activeThreadId: null }),
   toggleShowPins: () => set((s) => ({ showPins: !s.showPins })),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
@@ -585,19 +1126,49 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     if (tab === "history") {
       void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
     }
+    const mode = get().runtimeMode;
+    if (mode === "orca-editor" || mode === "orca-browser") {
+      void api.sendCanvasUiAction({ kind: "openPanelTab", tab }).catch(() => {});
+    }
   },
   openEntityHistory: (entityId) => {
     set({ inspectorOpen: true, activePanelTab: "history", historyEntityFilterId: entityId });
     void get().loadHistory({ limit: 80, entityId: entityId ?? undefined });
+    const mode = get().runtimeMode;
+    if (mode === "orca-editor" || mode === "orca-browser") {
+      void api
+        .sendCanvasUiAction({ kind: "openPanelTab", tab: "history", entityFilterId: entityId })
+        .catch(() => {});
+    }
   },
   setHistoryEntityFilterId: (entityId) => {
     set({ historyEntityFilterId: entityId });
   },
-  toggleFocusSpotlightDim: () => set((s) => ({ focusSpotlightDim: !s.focusSpotlightDim })),
-  setFocusDimMode: (mode) => set({ focusDimMode: mode }),
+  toggleFocusSpotlightDim: () => {
+    const next = !get().focusSpotlightDim;
+    set({ focusSpotlightDim: next });
+    if (isOrcaSidebarMode()) {
+      void api.sendCanvasUiAction({ kind: "setFocusView", focusSpotlightDim: next }).catch(() => {});
+    } else {
+      scheduleSelectionBroadcast(get);
+    }
+  },
+  setFocusDimMode: (mode) => {
+    set({ focusDimMode: mode });
+    if (isOrcaSidebarMode()) {
+      void api.sendCanvasUiAction({ kind: "setFocusView", focusDimMode: mode }).catch(() => {});
+    } else {
+      scheduleSelectionBroadcast(get);
+    }
+  },
   toggleAutoFollowFocus: () => {
     const next = !get().autoFollowFocus;
     set({ autoFollowFocus: next });
+    if (isOrcaSidebarMode()) {
+      void api.sendCanvasUiAction({ kind: "setFocusView", autoFollowFocus: next }).catch(() => {});
+    } else {
+      scheduleSelectionBroadcast(get);
+    }
     if (next) {
       const { selectedNodeIds, selectedGroupId } = get();
       if (selectedNodeIds.length > 0 || selectedGroupId) {
@@ -610,10 +1181,20 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   },
   setAgentModalOpen: (open) => set({ agentModalOpen: open }),
   setWebPreviewModalOpen: (open) => set({ webPreviewModalOpen: open }),
-  setContextEditorNodeId: (nodeId) =>
-    set({ contextEditorTarget: nodeId ? { kind: "node", id: nodeId } : null }),
-  setContextEditorTarget: (target) => set({ contextEditorTarget: target }),
-  setCroppingNodeId: (nodeId) =>
+  setContextEditorNodeId: (nodeId) => {
+    const target = nodeId ? ({ kind: "node", id: nodeId } as const) : null;
+    set({ contextEditorTarget: target });
+    if (target && isOrcaSidebarMode()) {
+      void api.sendCanvasUiAction({ kind: "openContextEditor", target }).catch(() => {});
+    }
+  },
+  setContextEditorTarget: (target) => {
+    set({ contextEditorTarget: target });
+    if (target && isOrcaSidebarMode()) {
+      void api.sendCanvasUiAction({ kind: "openContextEditor", target }).catch(() => {});
+    }
+  },
+  setCroppingNodeId: (nodeId) => {
     set((state) => ({
       croppingNodeId: nodeId,
       ...(nodeId
@@ -626,7 +1207,13 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             draftPin: null,
           }
         : { tool: state.tool }),
-    })),
+    }));
+    if (isOrcaSidebarMode()) {
+      void api.sendCanvasUiAction({ kind: "setCroppingNodeId", nodeId }).catch(() => {});
+    } else {
+      scheduleSelectionBroadcast(get);
+    }
+  },
   requestVideoSeek: (nodeId, timestamp) =>
     set((state) => ({
       videoSeekRequest: {
@@ -1111,7 +1698,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   },
 
   replyThread: async (threadId, body) => {
-    if (!body.trim()) return;
+    if (!body.trim()) return false;
     try {
       const updated = await api.replyToThread(threadId, body.trim());
       set((state) => {
@@ -1123,8 +1710,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           },
         };
       });
+      return true;
     } catch (err) {
       set({ errorMessage: err instanceof Error ? err.message : "Failed to post reply" });
+      return false;
     }
   },
 
@@ -1248,13 +1837,230 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   undoLastVersion: async () => {
     let entries = get().historyEntries;
     if (entries.length === 0) {
-      await get().loadHistory({ limit: 40 });
+      await get().loadHistory({ limit: 80 });
       entries = get().historyEntries;
     }
+    const undoneSet = new Set(get().undoneSourceVersions);
+    // Walk backward through YOUR (human) non-revert edits so repeated Cmd+Z steps backward
+    // cleanly without ping-ponging or silently undoing an AI agent's concurrent edit.
     const target = entries.find(
-      (e) => e.action !== "canvas:init" && e.action !== "checkpoint:created" && e.changeCount > 0,
+      (e) =>
+        e.actor.role === "human" &&
+        e.action !== "canvas:init" &&
+        e.action !== "checkpoint:created" &&
+        e.action !== "change:reverted" &&
+        e.action !== "version:reverted" &&
+        e.changeCount > 0 &&
+        !undoneSet.has(e.version),
     );
     if (!target) return false;
-    return get().revertChange(target.version, { restoreMode: "undo-change" });
+    try {
+      const res = await api.revertVersion(target.version, {
+        mode: "surgical",
+        restoreMode: "undo-change",
+      });
+      set((state) => ({
+        document: res.document,
+        undoneSourceVersions: [...state.undoneSourceVersions, target.version],
+        redoStack: [
+          ...state.redoStack,
+          { sourceVersion: target.version, revertVersion: res.version.version },
+        ],
+      }));
+      void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
+      return true;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : `Failed to undo v${target.version}` });
+      return false;
+    }
+  },
+
+  redoLastVersion: async () => {
+    const stack = get().redoStack;
+    if (stack.length === 0) return false;
+    const item = stack[stack.length - 1];
+    try {
+      const res = await api.revertVersion(item.revertVersion, {
+        mode: "surgical",
+        restoreMode: "undo-change",
+      });
+      set((state) => ({
+        document: res.document,
+        redoStack: state.redoStack.slice(0, -1),
+        undoneSourceVersions: state.undoneSourceVersions.filter((v) => v !== item.sourceVersion),
+      }));
+      void get().loadHistory({ limit: 80, entityId: get().historyEntityFilterId ?? undefined });
+      return true;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to redo change" });
+      return false;
+    }
+  },
+
+  clearPendingNavigation: () => set({ pendingNavigation: null }),
+
+  refreshOrcaContext: async () => {
+    try {
+      const ctx = await api.fetchOrcaContext();
+      if (ctx) {
+        set({ orcaContext: ctx, boards: ctx.boards });
+        applyCanvasTheme(ctx.themeScheme, ctx.themeMode);
+        return;
+      }
+      const list = await api.fetchBoards();
+      set({ boards: list.boards });
+    } catch {
+      // Standalone mode without Orca bridge
+    }
+  },
+
+  switchBoard: async (boardId) => {
+    try {
+      const res = await api.activateBoard(boardId);
+      setActiveBoardId(res.activeBoardId);
+      set({
+        activeBoardId: res.activeBoardId,
+        document: res.document,
+        selectedNodeId: null,
+        selectedNodeIds: [],
+        selectedGroupId: null,
+        activeThreadId: null,
+        draftPin: null,
+        croppingNodeId: null,
+        historyEntries: [],
+        historyConflicts: [],
+        undoneSourceVersions: [],
+        redoStack: [],
+        activeAgentPresence: {},
+      });
+      if (activeReconnectTrigger) {
+        activeReconnectTrigger();
+      } else {
+        void get().loadHistory({ limit: 80 });
+        void get().refreshOrcaContext();
+        if (isOrcaSidebarMode()) {
+          void api.fetchCanvasSelection(res.activeBoardId).then((sel) => {
+            if (!sel || sel.boardId !== getActiveBoardId()) return;
+            const currentDoc = get().document;
+            const validSelected = currentDoc
+              ? sel.selectedNodeIds.filter((id) => currentDoc.nodes.some((n) => n.id === id))
+              : sel.selectedNodeIds;
+            set({
+              selectedNodeIds: validSelected,
+              selectedNodeId: validSelected.length === 1 ? validSelected[0] : null,
+              selectedGroupId: sel.selectedGroupId,
+              activeThreadId: sel.activeThreadId,
+              croppingNodeId: sel.croppingNodeId,
+            });
+          });
+        }
+      }
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to switch board" });
+    }
+  },
+
+  createNewBoard: async (name) => {
+    try {
+      const created = await api.createBoard(name);
+      await get().switchBoard(created.id);
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to create board" });
+    }
+  },
+
+  deleteBoard: async (boardId) => {
+    try {
+      const res = await api.deleteBoard(boardId);
+      setActiveBoardId(res.activeBoardId);
+      set({
+        activeBoardId: res.activeBoardId,
+        document: res.document,
+        selectedNodeId: null,
+        selectedNodeIds: [],
+        selectedGroupId: null,
+        activeThreadId: null,
+        draftPin: null,
+        croppingNodeId: null,
+        historyEntries: [],
+        historyConflicts: [],
+        undoneSourceVersions: [],
+        redoStack: [],
+        activeAgentPresence: {},
+      });
+      if (activeReconnectTrigger) {
+        activeReconnectTrigger();
+      } else {
+        void get().loadHistory({ limit: 80 });
+        void get().refreshOrcaContext();
+      }
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to delete board" });
+    }
+  },
+
+  launchOrcaAgent: async (input) => {
+    try {
+      const res = await api.launchOrcaAgent({
+        ...input,
+        boardId: get().document?.id ?? getActiveBoardId() ?? undefined,
+      });
+      void get().refreshOrcaContext();
+      return res;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to launch Orca agent" });
+      return null;
+    }
+  },
+
+  sendToOrcaAgent: async (input) => {
+    try {
+      const res = await api.sendToOrcaAgent({
+        ...input,
+        boardId: get().document?.id ?? getActiveBoardId() ?? undefined,
+        enter: true,
+      });
+      return res.accepted;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to send to Orca terminal" });
+      return false;
+    }
+  },
+
+  focusOrcaTerminal: async (terminalId) => {
+    try {
+      await api.focusOrcaTerminal(terminalId);
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to focus terminal" });
+    }
+  },
+
+  openInOrcaBrowser: async () => {
+    try {
+      const res = await api.openInOrcaBrowser(get().document?.id ?? getActiveBoardId() ?? undefined);
+      if (!res.opened && res.reason === "browser_use_disabled") {
+        set({
+          errorMessage:
+            "Enable Settings → Browser → Agent Browser Use in Orca for 1-click Live Browser tabs (or open " +
+            res.url +
+            ").",
+        });
+      }
+      return res;
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to open Orca Browser tab" });
+      return null;
+    }
+  },
+
+  openInOrcaEditor: async () => {
+    try {
+      const res = await api.openInOrcaEditor(get().document?.id ?? getActiveBoardId() ?? undefined);
+      if (!res.opened && res.error) {
+        set({ errorMessage: res.error });
+      }
+    } catch (err) {
+      set({ errorMessage: err instanceof Error ? err.message : "Failed to open Custom Editor tab" });
+    }
   },
 }));

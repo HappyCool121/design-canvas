@@ -161,6 +161,7 @@ export const updateNodeSchema = z.object({
   naturalHeight: z.number().int().positive().max(16384).optional(),
   duration: z.number().min(0).max(86400).optional(),
   crop: imageCropSchema.nullable().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
 });
 
 export const batchMoveNodesSchema = z.object({
@@ -210,6 +211,7 @@ export const updateGroupSchema = z.object({
   addNodeIds: z.array(z.string().min(1)).optional(),
   removeNodeIds: z.array(z.string().min(1)).optional(),
   fitToMembers: z.boolean().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
 });
 
 export const setFocusSchema = z.object({

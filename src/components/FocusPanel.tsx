@@ -13,6 +13,8 @@ import {
   Link2,
   Lock,
   Plus,
+  Rocket,
+  Send,
   Shield,
   ShieldCheck,
   StickyNote,
@@ -20,12 +22,16 @@ import {
   Unlock,
   X,
 } from "lucide-react";
-import type { FocusColor, FocusRestrictionMode } from "../../shared/types";
+import {
+  ORCA_AGENT_CHOICES,
+  type FocusColor,
+  type FocusRestrictionMode,
+} from "../../shared/types";
 import { FOCUS_COLOR_LIST, FOCUS_COLOR_THEMES } from "../canvas/focusColors";
 import { useCanvasStore } from "../store/useCanvasStore";
 
 interface FocusPanelProps {
-  containerRef: React.RefObject<HTMLDivElement | null>;
+  containerRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 const RESTRICTION_OPTIONS: {
@@ -57,6 +63,8 @@ const RESTRICTION_OPTIONS: {
 export function FocusPanel({ containerRef }: FocusPanelProps) {
   const {
     document,
+    runtimeMode,
+    orcaContext,
     selectedNodeId,
     selectedNodeIds,
     selectedGroupId,
@@ -75,8 +83,11 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
     toggleFocusSpotlightDim,
     setFocusDimMode,
     toggleAutoFollowFocus,
+    launchOrcaAgent,
+    sendToOrcaAgent,
   } = useCanvasStore();
 
+  const inOrca = runtimeMode !== "standalone";
   const sessions = document?.focusSessions ?? [];
   const activeSession =
     sessions.find((s) => s.id === document?.activeFocusSessionId) ?? sessions[0] ?? null;
@@ -92,6 +103,16 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
   const [noteDraft, setNoteDraft] = useState("");
   const [agentDraft, setAgentDraft] = useState("");
   const [copiedMcp, setCopiedMcp] = useState(false);
+  const [launchAgentKind, setLaunchAgentKind] = useState<string>(orcaContext?.defaultAgent || "claude");
+  const [orcaInstruction, setOrcaInstruction] = useState("");
+  const [orcaBusy, setOrcaBusy] = useState(false);
+  const [orcaStatus, setOrcaStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (orcaContext?.defaultAgent) {
+      setLaunchAgentKind(orcaContext.defaultAgent);
+    }
+  }, [orcaContext?.defaultAgent]);
 
   useEffect(() => {
     setNameDraft(activeSession?.name ?? "");
@@ -159,10 +180,18 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
   const copyScopedMcp = async () => {
     if (!activeSession) return;
     const params = new URLSearchParams({ focus: activeSession.name });
+    if (document?.id && document.id !== "default") {
+      params.set("board", document.id);
+    }
     if (activeSession.assignedAgent) {
       params.set("agent", activeSession.assignedAgent);
     }
-    const url = `${window.location.protocol}//${window.location.hostname}:4310/mcp?${params.toString()}`;
+    const basePort = orcaContext?.serverPort ?? 4310;
+    const origin =
+      runtimeMode !== "standalone" || window.location.protocol === "orca-plugin-frame:"
+        ? `http://127.0.0.1:${basePort}`
+        : `${window.location.protocol}//${window.location.hostname}:${basePort}`;
+    const url = `${origin}/mcp?${params.toString()}`;
     const snippet = JSON.stringify(
       {
         mcpServers: {
@@ -525,6 +554,183 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
             </div>
           </div>
 
+          {/* Direct Orca Agent Launch / Dispatch for this Focus Session */}
+          {inOrca && (
+            <div className="space-y-2 rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-2.5 dark:border-emerald-800/50 dark:bg-emerald-950/20">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                  <Bot className="h-3 w-3" />
+                  Orca Agent Handoff
+                </span>
+                {orcaStatus && (
+                  <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    {orcaStatus}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={launchAgentKind}
+                  onChange={(e) => setLaunchAgentKind(e.target.value)}
+                  aria-label="Orca agent type"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none"
+                >
+                  {ORCA_AGENT_CHOICES.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.shortLabel}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={orcaBusy}
+                  onClick={async () => {
+                    setOrcaBusy(true);
+                    setOrcaStatus(null);
+                    try {
+                      const launched = await launchOrcaAgent({
+                        agent: launchAgentKind,
+                        focusSessionRef: activeSession.name,
+                        prompt: orcaInstruction.trim() || undefined,
+                      });
+                      if (launched) {
+                        setOrcaInstruction("");
+                        setOrcaStatus("Launched!");
+                        setTimeout(() => setOrcaStatus(null), 2200);
+                      }
+                    } finally {
+                      setOrcaBusy(false);
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <Rocket className="h-3 w-3 text-emerald-400" />
+                  <span>Launch</span>
+                </button>
+              </div>
+
+              <input
+                value={orcaInstruction}
+                onChange={(e) => setOrcaInstruction(e.target.value)}
+                placeholder="Optional instruction for this focus…"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none"
+              />
+
+              {(() => {
+                const terminalAgents = (orcaContext?.agents ?? []).filter(
+                  (a): a is typeof a & { terminalId: string } => Boolean(a.terminalId),
+                );
+                if (terminalAgents.length === 0) return null;
+
+                // Count open pins scoped to this focus session (or whole board if session is empty)
+                const scopedNodeSet = new Set(activeSession.nodeIds);
+                for (const n of document?.nodes ?? []) {
+                  if (n.groupId && activeSession.groupIds.includes(n.groupId)) {
+                    scopedNodeSet.add(n.id);
+                  }
+                }
+                const hasScopedTargets = scopedNodeSet.size > 0 || activeSession.groupIds.length > 0;
+                const openPinsCount = (document?.threads ?? []).filter((t) => {
+                  if (t.status !== "open") return false;
+                  if (!hasScopedTargets) return true;
+                  return t.anchor.kind === "node-point"
+                    ? scopedNodeSet.has(t.anchor.nodeId)
+                    : t.focusSessionId === activeSession.id;
+                }).length;
+
+                return (
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="flex flex-wrap gap-1">
+                      {terminalAgents.map((agent) => {
+                        const label = agent.title || agent.agent || "Agent";
+                        const isAssigned =
+                          Boolean(activeSession.assignedAgent) &&
+                          (label.toLowerCase().includes(activeSession.assignedAgent!.toLowerCase()) ||
+                            activeSession.assignedAgent!.toLowerCase().includes((agent.agent || "").toLowerCase()));
+                        return (
+                          <button
+                            key={agent.terminalId}
+                            type="button"
+                            disabled={orcaBusy}
+                            onClick={async () => {
+                              setOrcaBusy(true);
+                              setOrcaStatus(null);
+                              try {
+                                const ok = await sendToOrcaAgent({
+                                  terminalId: agent.terminalId,
+                                  focusSessionRef: activeSession.name,
+                                  text: orcaInstruction.trim() || undefined,
+                                });
+                                if (ok) {
+                                  setOrcaInstruction("");
+                                  setOrcaStatus(`Sent to ${label}`);
+                                  setTimeout(() => setOrcaStatus(null), 2200);
+                                }
+                              } finally {
+                                setOrcaBusy(false);
+                              }
+                            }}
+                            title={`Send "${activeSession.name}" focus brief${orcaInstruction.trim() ? " + instruction" : ""} to ${label}`}
+                            className={`inline-flex max-w-full items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold disabled:opacity-50 cursor-pointer ${
+                              isAssigned
+                                ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                                : "bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-indigo-50 hover:text-indigo-700"
+                            }`}
+                          >
+                            <Send className={`h-2.5 w-2.5 shrink-0 ${isAssigned ? "text-emerald-300" : "text-indigo-600"}`} />
+                            <span className="truncate">Send to {label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {openPinsCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={orcaBusy}
+                        onClick={async () => {
+                          const target =
+                            terminalAgents.find(
+                              (a) =>
+                                activeSession.assignedAgent &&
+                                (a.title || a.agent || "")
+                                  .toLowerCase()
+                                  .includes(activeSession.assignedAgent.toLowerCase()),
+                            ) ?? terminalAgents[0];
+                          const label = target.title || target.agent || "Agent";
+                          setOrcaBusy(true);
+                          setOrcaStatus(null);
+                          try {
+                            const ok = await sendToOrcaAgent({
+                              terminalId: target.terminalId,
+                              focusSessionRef: activeSession.name,
+                              allOpenPins: true,
+                              text: orcaInstruction.trim() || undefined,
+                            });
+                            if (ok) {
+                              setOrcaInstruction("");
+                              setOrcaStatus(`Sent ${openPinsCount} pin${openPinsCount === 1 ? "" : "s"} to ${label}`);
+                              setTimeout(() => setOrcaStatus(null), 2200);
+                            }
+                          } finally {
+                            setOrcaBusy(false);
+                          }
+                        }}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-200/80 bg-white px-2.5 py-1 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Send className="h-2.5 w-2.5" />
+                        <span>
+                          Send {openPinsCount} Open Pin{openPinsCount === 1 ? "" : "s"} to Agent
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
           {/* Quick Action to Add Current Selection */}
           {hasSelection && (
             <button
@@ -565,7 +771,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                     <button
                       type="button"
                       onClick={() => {
-                        const el = containerRef.current;
+                        const el = containerRef?.current;
                         panToGroup(group.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
                       }}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
@@ -600,7 +806,7 @@ export function FocusPanel({ containerRef }: FocusPanelProps) {
                     <button
                       type="button"
                       onClick={() => {
-                        const el = containerRef.current;
+                        const el = containerRef?.current;
                         panToNode(node.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
                       }}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"

@@ -29,10 +29,37 @@ pnpm dev
 - Local API & WebSocket server: `http://localhost:4310`
 - MCP Streamable HTTP endpoint: `http://localhost:4310/mcp`
 
+## Orca Plugin
+
+Build the self-contained Orca plugin (`orca-plugin/`, zero `node_modules/`, ~16 files):
+
+```bash
+pnpm build:plugin
+pnpm plugin:validate
+pnpm plugin:check
+pnpm plugin:test
+```
+
+Load into Orca Desktop as a development plugin:
+
+```bash
+orca plugin dev load ./orca-plugin
+# Orca will print the exact capability grants & --approve <fingerprint> command
+```
+
+Once enabled in Orca:
+- **Zero-setup background server & Auto-MCP**: Orca keeps the worker running automatically and injects `design-canvas` (`http://127.0.0.1:4310/mcp`) into launched agents under *Settings → MCP servers → From plugins*.
+- **Three integrated surfaces**:
+  - **Live Browser Mode** (default — `Cmd/Ctrl+Shift+D` or Status Bar click): Opens/reuses the board in an Orca Embedded Browser tab with full live `localhost` website previews, video streaming, Orca theme sync, and Orca Agents controls. *(Enable Settings → Browser → Agent Browser Use for 1-click tab opening.)*
+  - **Native Custom Editor (`*.canvas.json`)**: Double-click any `.canvas.json` file or use Orca's `+` tab menu → **Design Canvas**.
+  - **Sidebar Companion Panel**: Switch workspace boards, manage Focus Sessions, jump to or send pins to terminals, and launch Orca agents directly onto a Focus Session.
+
 ## Scripts
 
 - `pnpm dev` — run backend + Vite frontend together
-- `pnpm build` — typecheck & build frontend + backend
+- `pnpm build` — typecheck & build standalone frontend + backend
+- `pnpm build:plugin` — build self-contained Orca plugin into `orca-plugin/`
+- `pnpm plugin:validate` / `plugin:check` / `plugin:test` / `plugin:inspect` — validate, render-check, test, and inspect `./orca-plugin`
 - `pnpm start` — serve built production app on port `4310`
 - `pnpm mcp` — run stdio MCP bridge
 - `pnpm test` — run Vitest test suite

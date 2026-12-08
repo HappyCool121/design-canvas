@@ -4,13 +4,16 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  FileCode2,
   Gauge,
+  Globe,
   History,
   Layers,
   Maximize2,
   Minus,
   PanelRight,
   Plus,
+  Redo2,
   Snowflake,
   Undo2,
   Wifi,
@@ -18,6 +21,7 @@ import {
   Zap,
 } from "lucide-react";
 import { FOCUS_COLOR_THEMES } from "../canvas/focusColors";
+import { useContainerWidth } from "../hooks/useContainerWidth";
 import { useCanvasStore, type CanvasPerfMode } from "../store/useCanvasStore";
 import { zoomAtPoint } from "../canvas/viewport";
 
@@ -37,7 +41,16 @@ export function TopBar({ containerRef }: TopBarProps) {
     recentActivity,
     historyEntries,
     historyConflicts,
+    undoneSourceVersions,
+    redoStack,
+    runtimeMode,
+    boards,
+    orcaContext,
     renameBoard,
+    switchBoard,
+    createNewBoard,
+    openInOrcaBrowser,
+    openInOrcaEditor,
     setViewport,
     setPerfMode,
     fitToContent,
@@ -45,9 +58,11 @@ export function TopBar({ containerRef }: TopBarProps) {
     toggleInspector,
     openPanelTab,
     undoLastVersion,
+    redoLastVersion,
     setAgentModalOpen,
   } = useCanvasStore();
 
+  const containerWidth = useContainerWidth(containerRef);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(document?.name ?? "Untitled Design Board");
 
@@ -94,9 +109,19 @@ export function TopBar({ containerRef }: TopBarProps) {
     0,
   );
   const totalWebPreviews = (document?.nodes ?? []).filter((n) => n.type === "web-preview").length;
+  const undoneSet = new Set(undoneSourceVersions);
   const latestUndoable = historyEntries.find(
-    (e) => e.action !== "canvas:init" && e.action !== "checkpoint:created" && e.changeCount > 0,
+    (e) =>
+      e.actor.role === "human" &&
+      e.action !== "canvas:init" &&
+      e.action !== "checkpoint:created" &&
+      e.action !== "change:reverted" &&
+      e.action !== "version:reverted" &&
+      e.changeCount > 0 &&
+      !undoneSet.has(e.version),
   );
+  const canRedo = redoStack.length > 0;
+  const portConflict = Boolean(orcaContext?.portConflict);
 
   const perfOptions: { id: CanvasPerfMode; label: string; title: string }[] = [
     {
@@ -116,111 +141,231 @@ export function TopBar({ containerRef }: TopBarProps) {
     },
   ];
 
-  return (
-    <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-3 px-4 py-3">
-      {/* Left Pill: Brand, Board Name & Live Sync */}
-      <div className="pointer-events-auto flex items-center gap-2.5 rounded-2xl border border-slate-200/90 bg-white/92 px-3.5 py-2 shadow-sm shadow-slate-900/5 backdrop-blur-md">
-        <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
-          <Layers className="h-4 w-4" />
-        </div>
+  const cyclePerfMode = () => {
+    const order: CanvasPerfMode[] = ["auto", "eco", "live"];
+    const next = order[(order.indexOf(perfMode) + 1) % order.length];
+    setPerfMode(next);
+  };
 
-        {editingName ? (
-          <input
-            autoFocus
-            value={nameDraft}
-            onChange={(e) => setNameDraft(e.target.value)}
-            onBlur={commitName}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") commitName();
-              if (e.key === "Escape") {
-                setNameDraft(document?.name ?? "Untitled Design Board");
-                setEditingName(false);
-              }
-            }}
-            className="w-48 rounded-lg border border-indigo-400 bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none"
-          />
-        ) : (
+  // Width-budgeted progressive culling calibrated to actual pill widths so left and right
+  // chrome never collide or clip the board name/version pill on split Orca tabs.
+  const hasPreviews = totalWebPreviews > 0;
+  const isStandalone = runtimeMode === "standalone";
+  const standaloneOffset = isStandalone ? 90 : 0;
+  const showPerfFull = hasPreviews && containerWidth >= 1040 + standaloneOffset;
+  const showPerfCompact = hasPreviews && !showPerfFull && containerWidth >= 400;
+  const showPerfCounter = hasPreviews && containerWidth >= 1340 + standaloneOffset;
+  const showFocusPill = containerWidth >= 1360 + standaloneOffset;
+  const showPinsLabel = containerWidth >= 1240 + standaloneOffset;
+  const showHandoffLabel = containerWidth >= 1220 + standaloneOffset;
+  const showSyncLabel = containerWidth >= 1120 + standaloneOffset;
+  const showSyncWifiIcon = containerWidth >= 480;
+  const showBoardSwitcher =
+    runtimeMode === "orca-browser" && boards.length > 0 && containerWidth >= 1080;
+  const showAgentLabel = containerWidth >= (hasPreviews ? 800 : 720) + standaloneOffset;
+  const showZoom = containerWidth >= (hasPreviews ? 680 : 600) + standaloneOffset;
+  const showHandoffIcon = containerWidth >= 560;
+  const showUndo = containerWidth >= 460;
+  const showVersionPill = containerWidth >= 360;
+  const showPanelLabel = isStandalone && containerWidth >= 860;
+
+  return (
+    <>
+      <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-2 px-3 py-2.5">
+        {/* Left Pill: Brand, Board Name & Live Sync */}
+        <div className="pointer-events-auto flex min-w-0 flex-shrink items-center gap-2 overflow-hidden rounded-2xl border border-slate-200/90 bg-white/92 px-2.5 py-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
+            <Layers className="h-4 w-4" />
+          </div>
+
+          {editingName ? (
+            <input
+              autoFocus
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              onBlur={commitName}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitName();
+                if (e.key === "Escape") {
+                  setNameDraft(document?.name ?? "Untitled Design Board");
+                  setEditingName(false);
+                }
+              }}
+              className="w-40 min-w-0 rounded-lg border border-indigo-400 bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => setEditingName(true)}
+              title={`${document?.name ?? "Board"} — click to rename`}
+              className="min-w-[84px] max-w-48 truncate rounded-lg px-1.5 py-0.5 text-left text-sm font-semibold text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
+            >
+              {document?.name ?? "Loading…"}
+            </button>
+          )}
+
+          <div className="h-4 w-px shrink-0 bg-slate-200" />
+
+          <div
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium"
+            title={
+              portConflict
+                ? `Port ${orcaContext?.configuredPort ?? 4310} was occupied, so Design Canvas bound :${orcaContext?.serverPort}. Auto-injected MCP expects :${orcaContext?.configuredPort ?? 4310}. Stop the other process and reload plugin.`
+                : connectionStatus === "connected"
+                  ? runtimeMode === "standalone"
+                    ? "Live synced with local server & MCP agents"
+                    : `Connected to Orca Design Canvas worker · Auto-MCP: ${orcaContext?.mcpUrl ?? "http://127.0.0.1:4310/mcp"}`
+                  : "Reconnecting to local canvas server…"
+            }
+          >
+            {portConflict ? (
+              <>
+                <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+                {showSyncWifiIcon && <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+                {showSyncLabel && (
+                  <span className="whitespace-nowrap font-semibold text-amber-600">
+                    Port :{orcaContext?.serverPort}
+                  </span>
+                )}
+              </>
+            ) : connectionStatus === "connected" ? (
+              <>
+                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                {showSyncWifiIcon && <Wifi className="h-3.5 w-3.5 shrink-0 text-emerald-600" />}
+                {showSyncLabel && (
+                  <span className="whitespace-nowrap text-slate-500">
+                    {runtimeMode === "standalone" ? "Live" : "Orca MCP"}
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-400" />
+                {showSyncWifiIcon && <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+                {showSyncLabel && <span className="whitespace-nowrap text-amber-600">Syncing</span>}
+              </>
+            )}
+          </div>
+
+        {/* Multi-Board Switcher (shown in Orca Browser mode when wide enough) */}
+        {showBoardSwitcher && (
+          <>
+            <div className="h-4 w-px shrink-0 bg-slate-200" />
+            <div className="flex shrink-0 items-center gap-1">
+              <select
+                value={document?.id ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "__new__") {
+                    void createNewBoard();
+                  } else if (val && val !== document?.id) {
+                    void switchBoard(val);
+                  }
+                }}
+                title="Switch workspace board"
+                className="max-w-36 truncate rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none cursor-pointer"
+              >
+                {boards.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+                <option value="__new__">+ New Board…</option>
+              </select>
+            </div>
+          </>
+        )}
+
+        {/* Quick Handoff between Custom Editor and Live Embedded Browser */}
+        {runtimeMode === "orca-editor" && showHandoffIcon && (
+          <>
+            <div className="h-4 w-px shrink-0 bg-slate-200" />
+            <button
+              type="button"
+              onClick={() => void openInOrcaBrowser()}
+              title="Open this board in Orca Embedded Browser for live interactive localhost website previews"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 transition-colors cursor-pointer"
+            >
+              <Globe className="h-3.5 w-3.5 shrink-0" />
+              {showHandoffLabel && <span>Live Browser</span>}
+            </button>
+          </>
+        )}
+        {runtimeMode === "orca-browser" && orcaContext?.workspace && showHandoffIcon && (
           <button
             type="button"
-            onClick={() => setEditingName(true)}
-            title="Click to rename board"
-            className="max-w-52 truncate rounded-lg px-1.5 py-0.5 text-sm font-semibold text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
+            onClick={() => void openInOrcaEditor()}
+            title="Open this workspace's .canvas.json file in Orca's native editor tab"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-200/80 transition-colors cursor-pointer"
           >
-            {document?.name ?? "Loading…"}
+            <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+            {showHandoffLabel && <span>Editor Tab</span>}
           </button>
         )}
 
-        <div className="h-4 w-px bg-slate-200" />
-
-        <div
-          className="flex items-center gap-1.5 text-xs font-medium"
-          title={
-            connectionStatus === "connected"
-              ? "Live synced with local server & MCP agents"
-              : "Reconnecting to local canvas server…"
-          }
-        >
-          {connectionStatus === "connected" ? (
-            <>
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              <Wifi className="h-3.5 w-3.5 text-emerald-600" />
-              <span className="hidden sm:inline text-slate-500">Live</span>
-            </>
-          ) : (
-            <>
-              <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
-              <WifiOff className="h-3.5 w-3.5 text-amber-500" />
-              <span className="hidden sm:inline text-amber-600">Syncing</span>
-            </>
-          )}
-        </div>
-
-        <div className="h-4 w-px bg-slate-200" />
-
         {/* Version History Pill + Quick Undo */}
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => openPanelTab("history")}
-            title="Open Version History & Diffs"
-            className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-              historyConflicts.length > 0
-                ? "bg-amber-100 text-amber-900 hover:bg-amber-200/80"
-                : "bg-slate-100 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700"
-            }`}
-          >
-            <History className="h-3 w-3" />
-            <span>v{document?.currentVersion ?? 1}</span>
-            {historyConflicts.length > 0 && (
-              <span className="rounded-full bg-amber-600 px-1 text-[9px] font-bold text-white">
-                {historyConflicts.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void undoLastVersion()}
-            disabled={!latestUndoable}
-            title={
-              latestUndoable
-                ? `Undo v${latestUndoable.version}: ${latestUndoable.summary} (⌘Z)`
-                : "No recent change to undo"
-            }
-            className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {activeFocusSession && focusSessions.length > 1 && (
+        {showVersionPill && (
           <>
-            <div className="hidden xl:block h-4 w-px bg-slate-200" />
+            <div className="h-4 w-px shrink-0 bg-slate-200" />
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => openPanelTab("history")}
+                title="Open Version History & Diffs"
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  historyConflicts.length > 0
+                    ? "bg-amber-100 text-amber-900 hover:bg-amber-200/80"
+                    : "bg-slate-100 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700"
+                }`}
+              >
+                <History className="h-3 w-3 shrink-0" />
+                <span>v{document?.currentVersion ?? 1}</span>
+                {historyConflicts.length > 0 && (
+                  <span className="rounded-full bg-amber-600 px-1 text-[9px] font-bold text-white">
+                    {historyConflicts.length}
+                  </span>
+                )}
+              </button>
+
+              {showUndo && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void undoLastVersion()}
+                    disabled={!latestUndoable}
+                    title={
+                      latestUndoable
+                        ? `Undo your v${latestUndoable.version}: ${latestUndoable.summary} (⌘Z)`
+                        : "No recent change to undo"
+                    }
+                    className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" />
+                  </button>
+                  {canRedo && (
+                    <button
+                      type="button"
+                      onClick={() => void redoLastVersion()}
+                      title="Redo undone change (⌘⇧Z)"
+                      className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                    >
+                      <Redo2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        )}
+
+        {activeFocusSession && focusSessions.length > 1 && showFocusPill && (
+          <>
+            <div className="h-4 w-px shrink-0 bg-slate-200" />
             <button
               type="button"
               onClick={() => openPanelTab("focus")}
               title={`Active focus session: ${activeFocusSession.name} (click to switch)`}
-              className="hidden xl:inline-flex items-center gap-1.5 rounded-lg bg-slate-100/90 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-100/90 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-200/70 cursor-pointer"
             >
               <span
                 className={`h-2 w-2 rounded-full ${FOCUS_COLOR_THEMES[activeFocusSession.color].dot}`}
@@ -231,21 +376,13 @@ export function TopBar({ containerRef }: TopBarProps) {
         )}
       </div>
 
-      {/* Center Live Agent Activity Toast */}
-      {recentActivity && (
-        <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50/95 px-3.5 py-1.5 text-xs font-medium text-emerald-800 shadow-md backdrop-blur-md">
-          <Bot className="h-3.5 w-3.5 text-emerald-600" />
-          <span>{recentActivity.detail}</span>
-        </div>
-      )}
-
       {/* Right Controls: Perf Mode + Canvas Zoom Controls + View/Agent Controls */}
-      <div className="pointer-events-auto flex items-center gap-2">
-        {/* Render Performance Mode Switcher */}
-        {totalWebPreviews > 0 && (
+      <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+        {/* Render Performance Mode Switcher (Full on wide tabs, compact cycle icon on narrow tabs) */}
+        {showPerfFull && (
           <div
             data-testid="perf-mode-controls"
-            className="flex items-center gap-1 rounded-2xl border border-slate-200/90 bg-white/92 p-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md"
+            className="flex shrink-0 items-center gap-1 rounded-2xl border border-slate-200/90 bg-white/92 p-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md"
           >
             <div className="flex items-center gap-1 pl-1 pr-0.5 text-[11px] font-medium text-slate-500">
               {perfMode === "eco" ? (
@@ -255,9 +392,11 @@ export function TopBar({ containerRef }: TopBarProps) {
               ) : (
                 <Gauge className="h-3.5 w-3.5 text-indigo-600" />
               )}
-              <span className="hidden xl:inline text-[10px] font-semibold text-slate-600">
-                {livePreviewCount}/{totalWebPreviews} live
-              </span>
+              {showPerfCounter && (
+                <span className="whitespace-nowrap text-[10px] font-semibold text-slate-600">
+                  {livePreviewCount}/{totalWebPreviews} live
+                </span>
+              )}
             </div>
             <div className="flex items-center rounded-xl bg-slate-100 p-0.5">
               {perfOptions.map((opt) => (
@@ -279,100 +418,147 @@ export function TopBar({ containerRef }: TopBarProps) {
           </div>
         )}
 
-        {/* Canvas Scaling Controls (moved from bottom-left to top-right) */}
-        <div
-          data-testid="canvas-zoom-controls"
-          className="hidden sm:flex items-center gap-0.5 rounded-2xl border border-slate-200/90 bg-white/92 p-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md"
-        >
+        {showPerfCompact && (
           <button
             type="button"
-            onClick={() => zoomBy(0.8)}
-            title="Zoom out"
-            className="rounded-xl p-1.5 text-slate-600 hover:bg-slate-100 cursor-pointer"
+            data-testid="perf-mode-controls"
+            onClick={cyclePerfMode}
+            title={`Preview mode: ${perfMode.toUpperCase()} (${livePreviewCount}/${totalWebPreviews} live) — click to cycle Auto → Eco → Live`}
+            className="flex shrink-0 items-center justify-center rounded-2xl border border-slate-200/90 bg-white/92 p-2 shadow-sm shadow-slate-900/5 backdrop-blur-md hover:bg-slate-50 transition-colors cursor-pointer"
           >
-            <Minus className="h-3.5 w-3.5" />
+            {perfMode === "eco" ? (
+              <Snowflake className="h-4 w-4 text-sky-600" />
+            ) : perfMode === "live" ? (
+              <Zap className="h-4 w-4 text-emerald-600" />
+            ) : (
+              <Gauge className="h-4 w-4 text-indigo-600" />
+            )}
           </button>
-          <button
-            type="button"
-            onClick={resetZoom}
-            title="Reset zoom to 100%"
-            className="min-w-11 rounded-xl px-1.5 py-1 text-center text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-          >
-            {Math.round(viewport.zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            onClick={() => zoomBy(1.25)}
-            title="Zoom in"
-            className="rounded-xl p-1.5 text-slate-600 hover:bg-slate-100 cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-          <div className="mx-0.5 h-4 w-px bg-slate-200" />
-          <button
-            type="button"
-            onClick={handleFit}
-            title="Fit all items to screen (Shift+1)"
-            className="rounded-xl p-1.5 text-slate-600 hover:bg-slate-100 cursor-pointer"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        )}
 
-        {/* View, Panel & Agent Controls */}
-        <div className="flex items-center gap-1.5 rounded-2xl border border-slate-200/90 bg-white/92 p-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md">
+        {/* Canvas Scaling Controls */}
+        {showZoom && (
+          <div
+            data-testid="canvas-zoom-controls"
+            className="flex shrink-0 items-center gap-0.5 rounded-2xl border border-slate-200/90 bg-white/92 p-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md"
+          >
+            <button
+              type="button"
+              onClick={() => zoomBy(0.8)}
+              title="Zoom out"
+              className="rounded-xl p-1.5 text-slate-600 hover:bg-slate-100 cursor-pointer"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={resetZoom}
+              title="Reset zoom to 100%"
+              className="min-w-11 whitespace-nowrap rounded-xl px-1.5 py-1 text-center text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+            >
+              {Math.round(viewport.zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => zoomBy(1.25)}
+              title="Zoom in"
+              className="rounded-xl p-1.5 text-slate-600 hover:bg-slate-100 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+            <div className="mx-0.5 h-4 w-px bg-slate-200" />
+            <button
+              type="button"
+              onClick={handleFit}
+              title="Fit all items to screen (Shift+1)"
+              className="rounded-xl p-1.5 text-slate-600 hover:bg-slate-100 cursor-pointer"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* View, Panel (standalone only) & Agent Controls */}
+        <div className="flex shrink-0 items-center gap-1 rounded-2xl border border-slate-200/90 bg-white/92 p-1.5 shadow-sm shadow-slate-900/5 backdrop-blur-md">
           <button
             type="button"
             onClick={toggleShowPins}
             title={showPins ? "Hide comment pins" : "Show comment pins"}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
               showPins
                 ? "bg-slate-100 text-slate-800 hover:bg-slate-200/70"
                 : "text-slate-500 hover:bg-slate-100"
             }`}
           >
-            {showPins ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-            <span className="hidden lg:inline">{showPins ? "Pins On" : "Pins Off"}</span>
+            {showPins ? <Eye className="h-3.5 w-3.5 shrink-0" /> : <EyeOff className="h-3.5 w-3.5 shrink-0" />}
+            {showPinsLabel && <span>{showPins ? "Pins On" : "Pins Off"}</span>}
           </button>
 
-          <button
-            type="button"
-            onClick={toggleInspector}
-            title={inspectorOpen ? "Collapse side panel" : "Expand side panel"}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-              inspectorOpen
-                ? "bg-indigo-50 text-indigo-700"
-                : "text-slate-600 hover:bg-slate-100"
-            }`}
-          >
-            <PanelRight className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Panel</span>
-            {focusedCount > 0 && (
-              <span
-                title={`${focusedCount} focused for agent`}
-                className="inline-flex items-center gap-0.5 rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-bold text-white"
-              >
-                <Crosshair className="h-2.5 w-2.5" />
-                {focusedCount}
-              </span>
-            )}
-            {openThreadCount > 0 && (
-              <span className="rounded-full bg-indigo-600 px-1.5 py-0.2 text-[10px] font-bold text-white">
-                {openThreadCount}
-              </span>
-            )}
-          </button>
+          {isStandalone && (
+            <button
+              type="button"
+              onClick={toggleInspector}
+              title={inspectorOpen ? "Collapse side panel" : "Expand side panel"}
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                inspectorOpen
+                  ? "bg-indigo-50 text-indigo-700"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <PanelRight className="h-3.5 w-3.5 shrink-0" />
+              {showPanelLabel && <span>Panel</span>}
+              {focusedCount > 0 && (
+                <span
+                  title={`${focusedCount} focused for agent`}
+                  className="inline-flex items-center gap-0.5 rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-bold text-white"
+                >
+                  <Crosshair className="h-2.5 w-2.5" />
+                  {focusedCount}
+                </span>
+              )}
+              {openThreadCount > 0 && (
+                <span className="rounded-full bg-indigo-600 px-1.5 py-0.2 text-[10px] font-bold text-white">
+                  {openThreadCount}
+                </span>
+              )}
+            </button>
+          )}
 
           <button
             type="button"
             onClick={() => setAgentModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-slate-800 transition-colors cursor-pointer"
+            title={
+              isStandalone
+                ? "Connect Agent via MCP"
+                : `Orca Agents${orcaContext?.agents.length ? ` (${orcaContext.agents.length} running)` : ""}`
+            }
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-slate-800 transition-colors cursor-pointer"
           >
-            <Bot className="h-3.5 w-3.5 text-emerald-400" />
-            <span>Connect Agent</span>
+            <Bot className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            {showAgentLabel ? (
+              <span>
+                {isStandalone
+                  ? "Connect Agent"
+                  : `Orca Agents${orcaContext?.agents.length ? ` (${orcaContext.agents.length})` : ""}`}
+              </span>
+            ) : !isStandalone && orcaContext?.agents.length ? (
+              <span className="text-[11px] font-semibold">{orcaContext.agents.length}</span>
+            ) : null}
           </button>
         </div>
-      </div>
-    </header>
+        </div>
+      </header>
+
+      {/* Live Agent Activity Toast (floats below TopBar so it never steals horizontal space or hides on narrow panes) */}
+      {recentActivity && (
+        <div className="pointer-events-none fixed inset-x-0 top-15 z-30 flex justify-center px-4">
+          <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50/95 px-3.5 py-1 text-xs font-medium text-emerald-800 shadow-md backdrop-blur-md">
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+            <Bot className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+            <span className="max-w-72 truncate">{recentActivity.detail}</span>
+          </div>
+        </div>
+      )}
+    </>
   );
 }

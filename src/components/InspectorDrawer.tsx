@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import {
+  Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -21,10 +23,13 @@ import {
   PanelRightClose,
   RefreshCw,
   Repeat,
+  Rocket,
   RotateCcw,
+  Send,
   SlidersHorizontal,
   Snowflake,
   StickyNote,
+  Terminal,
   Trash2,
   Ungroup,
   Unlock,
@@ -34,7 +39,9 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  ORCA_AGENT_CHOICES,
   VIEWPORT_PRESET_SIZES,
+  type CommentThread,
   type GroupColor,
   type ViewportPreset,
   type WebPreviewRenderMode,
@@ -45,6 +52,7 @@ import {
   normalizeImageCrop,
 } from "../../shared/crop";
 import { FOCUS_COLOR_THEMES } from "../canvas/focusColors";
+import { openExternalOrSave } from "../api/assetCache";
 import { formatMediaTime } from "../canvas/media";
 import { useCanvasStore, type RightPanelTab } from "../store/useCanvasStore";
 import { FocusPanel } from "./FocusPanel";
@@ -52,6 +60,54 @@ import { HistoryPanel } from "./HistoryPanel";
 
 interface InspectorDrawerProps {
   containerRef: React.RefObject<HTMLDivElement | null>;
+}
+
+export interface InspectorPanelBodyProps {
+  mode: "floating" | "sidebar";
+  containerRef?: React.RefObject<HTMLDivElement | null>;
+}
+
+interface PanelTabDef {
+  id: RightPanelTab;
+  label: string;
+  shortLabel: string;
+  icon: typeof SlidersHorizontal;
+  badge?: number | string;
+  badgeTone?: "indigo" | "amber" | "rose";
+}
+
+function buildPanelTabs(counts: {
+  openThreadCount: number;
+  totalFocusedCount: number;
+  historyConflictCount: number;
+}): PanelTabDef[] {
+  return [
+    { id: "inspector", label: "Inspector", shortLabel: "Edit", icon: SlidersHorizontal },
+    {
+      id: "comments",
+      label: "Comments",
+      shortLabel: "Pins",
+      icon: MessageSquare,
+      badge: counts.openThreadCount > 0 ? counts.openThreadCount : undefined,
+      badgeTone: "indigo",
+    },
+    {
+      id: "focus",
+      label: "Focus",
+      shortLabel: "Focus",
+      icon: Crosshair,
+      badge: counts.totalFocusedCount > 0 ? counts.totalFocusedCount : undefined,
+      badgeTone: "amber",
+    },
+    {
+      id: "history",
+      label: "History",
+      shortLabel: "History",
+      icon: History,
+      badge: counts.historyConflictCount > 0 ? `!${counts.historyConflictCount}` : undefined,
+      badgeTone: counts.historyConflictCount > 0 ? "rose" : "indigo",
+    },
+  ];
 }
 
 const PRESET_LIST: { id: ViewportPreset; label: string }[] = [
@@ -78,10 +134,11 @@ const RENDER_MODE_LIST: { id: WebPreviewRenderMode; label: string }[] = [
   { id: "baked", label: "Frozen" },
 ];
 
-export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
+export function InspectorPanelBody({ mode, containerRef }: InspectorPanelBodyProps) {
   const {
     document,
-    inspectorOpen,
+    runtimeMode,
+    orcaContext,
     activePanelTab,
     selectedNodeId,
     selectedNodeIds,
@@ -92,7 +149,6 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     setTool,
     toggleInspector,
     setActivePanelTab,
-    openPanelTab,
     openEntityHistory,
     setContextEditorTarget,
     setCroppingNodeId,
@@ -107,9 +163,28 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     deleteSelectedNodes,
     toggleFocusItems,
     focusCurrentSelection,
+    launchOrcaAgent,
+    sendToOrcaAgent,
+    focusOrcaTerminal,
   } = useCanvasStore();
 
   const [filter, setFilter] = useState<"open" | "all" | "resolved">("open");
+  const [launchAgentKind, setLaunchAgentKind] = useState<string>(orcaContext?.defaultAgent || "claude");
+  const [selectedPinAgentId, setSelectedPinAgentId] = useState<string>("");
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [agentFeedback, setAgentFeedback] = useState<string | null>(null);
+  const [sentThreadId, setSentThreadId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (orcaContext?.defaultAgent) {
+      setLaunchAgentKind(orcaContext.defaultAgent);
+    }
+  }, [orcaContext?.defaultAgent]);
+
+  const inOrca = runtimeMode !== "standalone";
+  const runningAgents = orcaContext?.agents ?? [];
+  const terminalAgents = runningAgents.filter((a) => Boolean(a.terminalId));
+  const primaryAgent = terminalAgents[0] ?? null;
 
   const selectedNode = document?.nodes.find((n) => n.id === selectedNodeId) ?? null;
   const selectedGroup = document?.groups.find((g) => g.id === selectedGroupId) ?? null;
@@ -142,6 +217,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
   const [groupDescDraft, setGroupDescDraft] = useState("");
   const [urlDraft, setUrlDraft] = useState("");
   const [htmlDraft, setHtmlDraft] = useState("");
+  const [cssDraft, setCssDraft] = useState("");
   const [vpWDraft, setVpWDraft] = useState(1440);
   const [vpHDraft, setVpHDraft] = useState(900);
 
@@ -151,6 +227,7 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
     if (selectedNode?.type === "web-preview") {
       setUrlDraft(selectedNode.source.kind === "url" ? selectedNode.source.url : "");
       setHtmlDraft(selectedNode.source.kind === "html" ? selectedNode.source.html : "");
+      setCssDraft(selectedNode.source.kind === "html" ? (selectedNode.source.css ?? "") : "");
       setVpWDraft(selectedNode.viewportWidth);
       setVpHDraft(selectedNode.viewportHeight);
     }
@@ -286,12 +363,15 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
           bumpRevision: true,
         });
       }
-    } else if (htmlDraft !== selectedNode.source.html) {
+    } else if (
+      htmlDraft !== selectedNode.source.html ||
+      cssDraft !== (selectedNode.source.css ?? "")
+    ) {
       void persistNodePatch(selectedNode.id, {
         source: {
           kind: "html",
           html: htmlDraft,
-          ...(selectedNode.source.css ? { css: selectedNode.source.css } : {}),
+          ...(cssDraft.length > 0 ? { css: cssDraft } : {}),
         },
         bumpRevision: true,
       });
@@ -305,69 +385,129 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
         : Math.round((selectedNode.width / Math.max(1, selectedNode.viewportWidth)) * 100)
       : 100;
 
-  const panelTabs: {
-    id: RightPanelTab;
-    label: string;
-    shortLabel: string;
-    icon: typeof SlidersHorizontal;
-    badge?: number | string;
-    badgeTone?: "indigo" | "amber" | "rose";
-  }[] = [
-    { id: "inspector", label: "Inspector", shortLabel: "Edit", icon: SlidersHorizontal },
-    {
-      id: "comments",
-      label: "Comments",
-      shortLabel: "Pins",
-      icon: MessageSquare,
-      badge: openThreadCount > 0 ? openThreadCount : undefined,
-      badgeTone: "indigo",
-    },
-    {
-      id: "focus",
-      label: "Focus",
-      shortLabel: "Focus",
-      icon: Crosshair,
-      badge: totalFocusedCount > 0 ? totalFocusedCount : undefined,
-      badgeTone: "amber",
-    },
-    {
-      id: "history",
-      label: "History",
-      shortLabel: "History",
-      icon: History,
-      badge: historyConflicts.length > 0 ? `!${historyConflicts.length}` : undefined,
-      badgeTone: historyConflicts.length > 0 ? "rose" : "indigo",
-    },
-  ];
+  const panelTabs = buildPanelTabs({
+    openThreadCount,
+    totalFocusedCount,
+    historyConflictCount: historyConflicts.length,
+  });
+
+  const handleLaunchOrcaAgent = async () => {
+    setAgentBusy(true);
+    setAgentFeedback(null);
+    try {
+      const launched = await launchOrcaAgent({ agent: launchAgentKind });
+      if (launched) {
+        setAgentFeedback("Agent launched in Orca");
+        setTimeout(() => setAgentFeedback(null), 2200);
+      }
+    } finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const handleSendBriefToAgent = async (terminalId: string, name: string) => {
+    setAgentBusy(true);
+    setAgentFeedback(null);
+    try {
+      const ok = await sendToOrcaAgent({ terminalId });
+      if (ok) {
+        setAgentFeedback(`Sent brief to ${name}`);
+        setTimeout(() => setAgentFeedback(null), 2200);
+      }
+    } finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const resolveAgentForThread = (thread: CommentThread) => {
+    if (terminalAgents.length === 0) return null;
+    if (selectedPinAgentId) {
+      const explicit = terminalAgents.find((a) => a.terminalId === selectedPinAgentId);
+      if (explicit) return explicit;
+    }
+    if (thread.anchor.kind === "node-point") {
+      const anchorNodeId = thread.anchor.nodeId;
+      const anchorNode = document?.nodes.find((n) => n.id === anchorNodeId);
+      const matchingSession = focusSessions.find(
+        (s) =>
+          s.assignedAgent?.trim() &&
+          (s.nodeIds.includes(anchorNodeId) ||
+            Boolean(anchorNode?.groupId && s.groupIds.includes(anchorNode.groupId))),
+      );
+      if (matchingSession?.assignedAgent) {
+        const needle = matchingSession.assignedAgent.trim().toLowerCase();
+        const matchedAgent = terminalAgents.find((a) => {
+          const agentKind = (a.agent ?? "").toLowerCase();
+          const title = (a.title ?? "").toLowerCase();
+          return (
+            agentKind === needle ||
+            title === needle ||
+            title.includes(needle) ||
+            (agentKind && needle.includes(agentKind))
+          );
+        });
+        if (matchedAgent) return matchedAgent;
+      }
+    }
+    return primaryAgent;
+  };
+
+  const handleSendThreadToAgent = async (threadId: string, terminalId?: string) => {
+    const resolvedTerminalId = terminalId ?? primaryAgent?.terminalId;
+    if (!resolvedTerminalId) return;
+    const ok = await sendToOrcaAgent({
+      terminalId: resolvedTerminalId,
+      threadId,
+    });
+    if (ok) {
+      setSentThreadId(threadId);
+      setTimeout(() => setSentThreadId((cur) => (cur === threadId ? null : cur)), 2000);
+    }
+  };
 
   return (
-    <>
-      {/* Collapsed Right-Edge Icon Rail: 1-click access to Inspector, Comments, Focus, or History */}
-      {!inspectorOpen && (
-        <div
-          data-testid="collapsed-panel-rail"
-          className="fixed right-0 top-1/2 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-l-2xl border border-r-0 border-slate-200/90 bg-white/95 p-1.5 shadow-lg shadow-slate-900/8 backdrop-blur-md"
-        >
+    <div
+      {...(mode === "sidebar"
+        ? { "data-testid": "right-side-panel", "data-active-tab": activePanelTab }
+        : {})}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
+      {/* Top Segmented Tab Bar (+ Collapse Button in floating standalone mode only) */}
+      <div
+        className={`flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2 py-2 ${
+          mode === "sidebar" ? "px-2.5 py-1.5" : ""
+        }`}
+      >
+        <div className="grid flex-1 grid-cols-4 gap-0.5 rounded-xl bg-slate-200/60 p-0.5">
           {panelTabs.map((tab) => {
             const Icon = tab.icon;
-            const isAmber = tab.badgeTone === "amber" && Boolean(tab.badge);
+            const active = activePanelTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => openPanelTab(tab.id)}
-                title={`Open ${tab.label} panel`}
-                data-rail-tab={tab.id}
-                className={`relative flex h-9 w-9 items-center justify-center rounded-xl transition-colors cursor-pointer ${
-                  isAmber
-                    ? "bg-amber-50 text-amber-700 hover:bg-amber-100"
-                    : "text-slate-500 hover:bg-indigo-50 hover:text-indigo-600"
+                data-panel-tab={tab.id}
+                onClick={() => setActivePanelTab(tab.id)}
+                title={tab.label}
+                className={`flex min-w-0 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10px] font-semibold transition-all cursor-pointer ${
+                  active
+                    ? "bg-white text-slate-900 shadow-2xs"
+                    : "text-slate-500 hover:text-slate-800"
                 }`}
               >
-                <Icon className="h-4 w-4" />
+                <Icon
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    active
+                      ? tab.id === "focus"
+                        ? "text-amber-600"
+                        : "text-indigo-600"
+                      : ""
+                  }`}
+                />
+                <span className="truncate">{tab.shortLabel}</span>
                 {tab.badge !== undefined && (
                   <span
-                    className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white shadow-xs ${
+                    className={`shrink-0 rounded-full px-1 py-0.2 text-[9px] font-bold text-white ${
                       tab.badgeTone === "amber"
                         ? "bg-amber-500"
                         : tab.badgeTone === "rose"
@@ -382,66 +522,8 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
             );
           })}
         </div>
-      )}
 
-      {/* Unified 4-Tab Collapsible Right Side Panel */}
-      <aside
-        aria-hidden={!inspectorOpen}
-        data-testid="right-side-panel"
-        data-active-tab={activePanelTab}
-        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[376px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out ${
-          inspectorOpen
-            ? "translate-x-0 opacity-100 pointer-events-auto"
-            : "translate-x-[calc(100%+24px)] opacity-0 pointer-events-none"
-        }`}
-      >
-        {/* Top Segmented Tab Bar + Collapse Button */}
-        <div className="flex items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/70 px-2 py-2">
-          <div className="grid flex-1 grid-cols-4 gap-0.5 rounded-xl bg-slate-200/60 p-0.5">
-            {panelTabs.map((tab) => {
-              const Icon = tab.icon;
-              const active = activePanelTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  data-panel-tab={tab.id}
-                  onClick={() => setActivePanelTab(tab.id)}
-                  title={tab.label}
-                  className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[10px] font-semibold transition-all cursor-pointer ${
-                    active
-                      ? "bg-white text-slate-900 shadow-2xs"
-                      : "text-slate-500 hover:text-slate-800"
-                  }`}
-                >
-                  <Icon
-                    className={`h-3.5 w-3.5 shrink-0 ${
-                      active
-                        ? tab.id === "focus"
-                          ? "text-amber-600"
-                          : "text-indigo-600"
-                        : ""
-                    }`}
-                  />
-                  <span className="truncate">{tab.shortLabel}</span>
-                  {tab.badge !== undefined && (
-                    <span
-                      className={`rounded-full px-1 py-0.2 text-[9px] font-bold text-white ${
-                        tab.badgeTone === "amber"
-                          ? "bg-amber-500"
-                          : tab.badgeTone === "rose"
-                            ? "bg-rose-600"
-                            : "bg-indigo-600"
-                      }`}
-                    >
-                      {tab.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
+        {mode === "floating" && (
           <button
             type="button"
             onClick={toggleInspector}
@@ -450,7 +532,8 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
           >
             <PanelRightClose className="h-4 w-4" />
           </button>
-        </div>
+        )}
+      </div>
 
         {/* TAB 1: INSPECTOR (Full Panel Height) */}
         {activePanelTab === "inspector" && (
@@ -711,16 +794,20 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                     {(selectedNode.type === "image" ||
                       selectedNode.type === "video" ||
                       selectedNode.type === "web-preview") && (
-                      <a
-                        href={`/api/nodes/${selectedNode.id}/annotated`}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="Preview the pin-annotated frame that the agent receives"
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 transition-colors"
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openExternalOrSave(
+                            `/api/nodes/${selectedNode.id}/annotated`,
+                            `${selectedNode.title}-annotated.png`,
+                          )
+                        }
+                        title="Preview or save the pin-annotated frame that the agent receives"
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer"
                       >
                         <span>Agent View</span>
                         <ExternalLink className="h-3 w-3" />
-                      </a>
+                      </button>
                     )}
                   </div>
                 </div>
@@ -774,19 +861,21 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                         <span className="font-semibold uppercase tracking-wider text-slate-500">
                           Image Info
                         </span>
-                        <a
-                          href={
-                            activeCrop
-                              ? `/api/nodes/${selectedNode.id}/annotated?pins=false`
-                              : selectedNode.assetUrl
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openExternalOrSave(
+                              activeCrop
+                                ? `/api/nodes/${selectedNode.id}/annotated?pins=false`
+                                : selectedNode.assetUrl,
+                              activeCrop ? `${selectedNode.title}-cropped.png` : selectedNode.filename,
+                            )
                           }
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline"
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
                         >
                           <span>{activeCrop ? "Open cropped" : "Open file"}</span>
                           <ExternalLink className="h-2.5 w-2.5" />
-                        </a>
+                        </button>
                       </div>
 
                       <div className="grid grid-cols-2 gap-1.5 text-[11px]">
@@ -861,15 +950,14 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                       <span className="font-semibold uppercase tracking-wider text-slate-500">
                         Video Info
                       </span>
-                      <a
-                        href={selectedNode.assetUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline"
+                      <button
+                        type="button"
+                        onClick={() => void openExternalOrSave(selectedNode.assetUrl, selectedNode.filename)}
+                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
                       >
                         <span>Open file</span>
                         <ExternalLink className="h-2.5 w-2.5" />
-                      </a>
+                      </button>
                     </div>
 
                     <div className="grid grid-cols-2 gap-1.5 text-[11px]">
@@ -1061,26 +1149,41 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                         </div>
                       </div>
                     ) : (
-                      <div>
-                        <div className="flex items-center justify-between">
-                          <label className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                            Prototype HTML
-                          </label>
-                          <button
-                            type="button"
-                            onClick={commitPreviewSource}
-                            className="text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
-                          >
-                            Apply &amp; Reload
-                          </button>
+                      <div className="space-y-2">
+                        <div>
+                          <div className="flex items-center justify-between">
+                            <label className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                              Prototype HTML
+                            </label>
+                            <button
+                              type="button"
+                              onClick={commitPreviewSource}
+                              className="text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
+                            >
+                              Apply &amp; Reload
+                            </button>
+                          </div>
+                          <textarea
+                            rows={4}
+                            value={htmlDraft}
+                            onChange={(e) => setHtmlDraft(e.target.value)}
+                            onBlur={commitPreviewSource}
+                            className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-100 focus:outline-none"
+                          />
                         </div>
-                        <textarea
-                          rows={4}
-                          value={htmlDraft}
-                          onChange={(e) => setHtmlDraft(e.target.value)}
-                          onBlur={commitPreviewSource}
-                          className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-100 focus:outline-none"
-                        />
+                        <div>
+                          <label className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                            Prototype CSS (optional)
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={cssDraft}
+                            onChange={(e) => setCssDraft(e.target.value)}
+                            onBlur={commitPreviewSource}
+                            placeholder="/* Additional styles injected into <style> */"
+                            className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                          />
+                        </div>
                       </div>
                     )}
 
@@ -1191,15 +1294,185 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
 
             {/* Empty State when Nothing is Selected */}
             {!selectedNode && !selectedGroup && selectedNodeIds.length <= 1 && (
-              <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 p-6 text-center">
-                <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
-                  <MousePointerClick className="h-5 w-5" />
+              mode === "sidebar" ? (
+                <div className="space-y-3">
+                  {/* Compact Selection Hint + Board Summary */}
+                  <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                    <div className="flex items-center gap-2">
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white text-slate-500 ring-1 ring-slate-200/80">
+                        <MousePointerClick className="h-3.5 w-3.5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-800">No item selected</div>
+                        <div className="text-[11px] text-slate-500">
+                          Click any card or group on the canvas to edit it here.
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-2.5 grid grid-cols-3 gap-1.5 text-center">
+                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80">
+                        <div className="text-xs font-bold text-slate-800">
+                          {document?.nodes.length ?? 0}
+                        </div>
+                        <div className="text-[10px] text-slate-400">Items</div>
+                      </div>
+                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80">
+                        <div className="text-xs font-bold text-slate-800">
+                          {document?.groups.length ?? 0}
+                        </div>
+                        <div className="text-[10px] text-slate-400">Groups</div>
+                      </div>
+                      <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/80">
+                        <div className="text-xs font-bold text-slate-800">{openThreadCount}</div>
+                        <div className="text-[10px] text-slate-400">Open Pins</div>
+                      </div>
+                    </div>
+
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                      <span className="inline-flex items-center gap-1">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                          V
+                        </kbd>
+                        Select
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                          C
+                        </kbd>
+                        Pin
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                          G
+                        </kbd>
+                        Group
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <kbd className="rounded bg-white px-1 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200">
+                          F
+                        </kbd>
+                        Focus
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Running Orca Agents + 1-Click Launch */}
+                  <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                        <Bot className="h-3.5 w-3.5 text-emerald-600" />
+                        <span>Orca Agents</span>
+                        {runningAgents.length > 0 && (
+                          <span className="rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-700">
+                            {runningAgents.length}
+                          </span>
+                        )}
+                      </span>
+                      {agentFeedback && (
+                        <span className="text-[10px] font-semibold text-emerald-600">
+                          {agentFeedback}
+                        </span>
+                      )}
+                    </div>
+
+                    {runningAgents.length === 0 ? (
+                      <p className="text-[11px] leading-relaxed text-slate-500">
+                        No running agent terminals in this workspace yet. Launch one below — Orca auto-wires the Design Canvas MCP server.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {runningAgents.map((agent, idx) => {
+                          const label = agent.title || agent.agent || "Agent";
+                          const terminalId = agent.terminalId;
+                          return (
+                            <div
+                              key={terminalId ?? `${label}-${idx}`}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-2 ring-1 ring-slate-200/80"
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className={`h-2 w-2 shrink-0 rounded-full ${
+                                    agent.state === "working"
+                                      ? "bg-emerald-500"
+                                      : agent.state === "waiting" || agent.state === "blocked"
+                                        ? "bg-amber-400"
+                                        : "bg-slate-300"
+                                  }`}
+                                />
+                                <div className="min-w-0">
+                                  <div className="truncate text-xs font-semibold text-slate-800">
+                                    {label}
+                                  </div>
+                                  <div className="truncate text-[10px] capitalize text-slate-400">
+                                    {agent.agent ? `${agent.agent} · ${agent.state}` : agent.state}
+                                  </div>
+                                </div>
+                              </div>
+                              {terminalId && (
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void focusOrcaTerminal(terminalId)}
+                                    title={`Focus ${label} terminal`}
+                                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                                  >
+                                    <Terminal className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={agentBusy}
+                                    onClick={() => void handleSendBriefToAgent(terminalId, label)}
+                                    title={`Send board brief to ${label}`}
+                                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-indigo-50 px-2 py-1 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Send className="h-2.5 w-2.5" />
+                                    <span>Brief</span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <select
+                        value={launchAgentKind}
+                        onChange={(e) => setLaunchAgentKind(e.target.value)}
+                        aria-label="Choose Orca agent to launch"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none"
+                      >
+                        {ORCA_AGENT_CHOICES.map((choice) => (
+                          <option key={choice.id} value={choice.id}>
+                            {choice.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={agentBusy}
+                        onClick={() => void handleLaunchOrcaAgent()}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Rocket className="h-3 w-3 text-emerald-400" />
+                        <span>Launch</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <p className="mt-3 text-xs font-semibold text-slate-700">No item selected</p>
-                <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                  Click any image, video, note, website preview, or group on the canvas to edit its properties, playback, and shared context.
-                </p>
-              </div>
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 p-6 text-center">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
+                    <MousePointerClick className="h-5 w-5" />
+                  </div>
+                  <p className="mt-3 text-xs font-semibold text-slate-700">No item selected</p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                    Click any image, video, note, website preview, or group on the canvas to edit its properties, playback, and shared context.
+                  </p>
+                </div>
+              )
             )}
           </div>
         )}
@@ -1229,6 +1502,25 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
               </div>
             </div>
 
+            {inOrca && terminalAgents.length > 1 && (
+              <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-1.5 text-[11px]">
+                <span className="shrink-0 font-medium text-slate-500">Send pins to</span>
+                <select
+                  value={selectedPinAgentId}
+                  onChange={(e) => setSelectedPinAgentId(e.target.value)}
+                  aria-label="Target Orca agent for comment pins"
+                  className="min-w-0 max-w-44 truncate rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 focus:border-indigo-400 focus:outline-none cursor-pointer"
+                >
+                  <option value="">Auto (Focus agent)</option>
+                  {terminalAgents.map((agent, idx) => (
+                    <option key={agent.terminalId ?? idx} value={agent.terminalId ?? ""}>
+                      {agent.title || agent.agent || `Terminal ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="flex-1 overflow-y-auto p-3 space-y-2">
               {threads.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-slate-200 p-6 text-center">
@@ -1254,68 +1546,103 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
                       : "Canvas";
 
                   return (
-                    <button
+                    <div
                       key={thread.id}
-                      type="button"
-                      onClick={() => {
-                        const el = containerRef.current;
-                        focusThread(thread.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
-                      }}
-                      className={`w-full rounded-xl border p-3 text-left transition-all cursor-pointer ${
+                      className={`rounded-xl border transition-all ${
                         isActive
                           ? "border-indigo-400 bg-indigo-50/50 ring-2 ring-indigo-100"
                           : "border-slate-200/80 bg-white hover:border-slate-300 hover:bg-slate-50/60"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span
-                            className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[10px] font-bold text-white ${
-                              thread.status === "resolved"
-                                ? "bg-slate-400"
-                                : firstMsg?.author === "agent"
-                                  ? "bg-emerald-600"
-                                  : "bg-indigo-600"
-                            }`}
-                          >
-                            #{thread.pinNumber}
-                          </span>
-                          <span className="truncate text-[11px] font-semibold text-slate-700">
-                            {targetTitle}
-                          </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const el = containerRef?.current;
+                          focusThread(thread.id, el?.clientWidth ?? 1200, el?.clientHeight ?? 800);
+                        }}
+                        className="w-full p-3 text-left cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[10px] font-bold text-white ${
+                                thread.status === "resolved"
+                                  ? "bg-slate-400"
+                                  : firstMsg?.author === "agent"
+                                    ? "bg-emerald-600"
+                                    : "bg-indigo-600"
+                              }`}
+                            >
+                              #{thread.pinNumber}
+                            </span>
+                            <span className="truncate text-[11px] font-semibold text-slate-700">
+                              {targetTitle}
+                            </span>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {hasAgent && (
+                              <span className="inline-flex items-center rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                Agent
+                              </span>
+                            )}
+                            {thread.status === "resolved" && (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-slate-400" />
+                            )}
+                          </div>
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-1">
-                          {hasAgent && (
-                            <span className="inline-flex items-center rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-                              Agent
+                        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600">
+                          {firstMsg?.body}
+                        </p>
+
+                        <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
+                          <span>
+                            {thread.messages.length}{" "}
+                            {thread.messages.length === 1 ? "message" : "messages"}
+                          </span>
+                          {thread.anchor.kind === "node-point" && (
+                            <span>
+                              {Math.round(thread.anchor.nx * 100)}%, {Math.round(thread.anchor.ny * 100)}%
+                              {thread.anchor.timestamp !== undefined
+                                ? ` · @ ${formatMediaTime(thread.anchor.timestamp)}`
+                                : ""}
                             </span>
                           )}
-                          {thread.status === "resolved" && (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-slate-400" />
-                          )}
                         </div>
-                      </div>
+                      </button>
 
-                      <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600">
-                        {firstMsg?.body}
-                      </p>
-
-                      <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
-                        <span>
-                          {thread.messages.length}{" "}
-                          {thread.messages.length === 1 ? "message" : "messages"}
-                        </span>
-                        {thread.anchor.kind === "node-point" && (
-                          <span>
-                            {Math.round(thread.anchor.nx * 100)}%, {Math.round(thread.anchor.ny * 100)}%
-                            {thread.anchor.timestamp !== undefined
-                              ? ` · @ ${formatMediaTime(thread.anchor.timestamp)}`
-                              : ""}
-                          </span>
-                        )}
-                      </div>
-                    </button>
+                      {(() => {
+                        const targetAgent = inOrca ? resolveAgentForThread(thread) : null;
+                        const targetTerminalId = targetAgent?.terminalId;
+                        if (!targetAgent || !targetTerminalId) return null;
+                        const targetLabel = targetAgent.title || targetAgent.agent || "Agent";
+                        return (
+                          <div className="flex items-center justify-end border-t border-slate-100 px-3 py-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleSendThreadToAgent(thread.id, targetTerminalId)
+                              }
+                              title={`Send pin #${thread.pinNumber} to ${targetLabel}`}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold text-indigo-600 hover:bg-indigo-50 cursor-pointer"
+                            >
+                              {sentThreadId === thread.id ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-600" />
+                                  <span className="text-emerald-600">Sent to {targetLabel}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Send className="h-2.5 w-2.5" />
+                                  <span>Send to {targetLabel}</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        );
+                      })()}
+                    </div>
                   );
                 })
               )}
@@ -1328,6 +1655,86 @@ export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
 
         {/* TAB 4: VERSION HISTORY & DECONFLICTION */}
         {activePanelTab === "history" && <HistoryPanel />}
+    </div>
+  );
+}
+
+export function InspectorDrawer({ containerRef }: InspectorDrawerProps) {
+  const {
+    document,
+    inspectorOpen,
+    activePanelTab,
+    historyConflicts,
+    openPanelTab,
+  } = useCanvasStore();
+
+  const openThreadCount = (document?.threads ?? []).filter((t) => t.status === "open").length;
+  const totalFocusedCount = (document?.focusSessions ?? []).reduce(
+    (sum, s) => sum + s.nodeIds.length + s.groupIds.length,
+    0,
+  );
+  const panelTabs = buildPanelTabs({
+    openThreadCount,
+    totalFocusedCount,
+    historyConflictCount: historyConflicts.length,
+  });
+
+  return (
+    <>
+      {/* Collapsed Right-Edge Icon Rail: 1-click access to Inspector, Comments, Focus, or History */}
+      {!inspectorOpen && (
+        <div
+          data-testid="collapsed-panel-rail"
+          className="fixed right-0 top-1/2 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-l-2xl border border-r-0 border-slate-200/90 bg-white/95 p-1.5 shadow-lg shadow-slate-900/8 backdrop-blur-md"
+        >
+          {panelTabs.map((tab) => {
+            const Icon = tab.icon;
+            const isAmber = tab.badgeTone === "amber" && Boolean(tab.badge);
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => openPanelTab(tab.id)}
+                title={`Open ${tab.label} panel`}
+                data-rail-tab={tab.id}
+                className={`relative flex h-9 w-9 items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                  isAmber
+                    ? "bg-amber-50 text-amber-700 hover:bg-amber-100"
+                    : "text-slate-500 hover:bg-indigo-50 hover:text-indigo-600"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {tab.badge !== undefined && (
+                  <span
+                    className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white shadow-xs ${
+                      tab.badgeTone === "amber"
+                        ? "bg-amber-500"
+                        : tab.badgeTone === "rose"
+                          ? "bg-rose-600"
+                          : "bg-indigo-600"
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Unified 4-Tab Collapsible Right Side Panel (Standalone Web Mode) */}
+      <aside
+        aria-hidden={!inspectorOpen}
+        data-testid="right-side-panel"
+        data-active-tab={activePanelTab}
+        className={`fixed bottom-4 right-4 top-16 z-20 flex w-[376px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 shadow-xl shadow-slate-900/6 backdrop-blur-md transition-all duration-200 ease-out ${
+          inspectorOpen
+            ? "translate-x-0 opacity-100 pointer-events-auto"
+            : "translate-x-[calc(100%+24px)] opacity-0 pointer-events-none"
+        }`}
+      >
+        <InspectorPanelBody mode="floating" containerRef={containerRef} />
       </aside>
     </>
   );

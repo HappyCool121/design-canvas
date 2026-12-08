@@ -1,14 +1,43 @@
 import { useEffect, useState } from "react";
-import { Bot, Check, Copy, FileText, Lock, Plug, Shield, X } from "lucide-react";
+import {
+  Bot,
+  Check,
+  Copy,
+  FileText,
+  Lock,
+  Plug,
+  Rocket,
+  Send,
+  Shield,
+  Terminal,
+  X,
+} from "lucide-react";
+import { ORCA_AGENT_CHOICES } from "../../shared/types";
 import { FOCUS_COLOR_THEMES } from "../canvas/focusColors";
 import { useCanvasStore } from "../store/useCanvasStore";
 import { fetchExportContext } from "../api/client";
 
 export function AgentConnectModal() {
-  const { document, agentModalOpen, setAgentModalOpen } = useCanvasStore();
-  const [tab, setTab] = useState<"mcp" | "context">("mcp");
+  const {
+    document,
+    runtimeMode,
+    orcaContext,
+    agentModalOpen,
+    setAgentModalOpen,
+    refreshOrcaContext,
+    launchOrcaAgent,
+    sendToOrcaAgent,
+    focusOrcaTerminal,
+  } = useCanvasStore();
+
+  const inOrca = runtimeMode !== "standalone";
+  const [tab, setTab] = useState<"orca" | "mcp" | "context">(inOrca ? "orca" : "mcp");
   const [selectedSessionRef, setSelectedSessionRef] = useState<string>("");
   const [agentNameDraft, setAgentNameDraft] = useState<string>("");
+  const [launchAgentKind, setLaunchAgentKind] = useState<string>(orcaContext?.defaultAgent || "claude");
+  const [launchPrompt, setLaunchPrompt] = useState<string>("");
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [markdown, setMarkdown] = useState<string>("");
   const [dataDir, setDataDir] = useState<string>("");
   const [loadingContext, setLoadingContext] = useState(false);
@@ -20,6 +49,11 @@ export function AgentConnectModal() {
 
   useEffect(() => {
     if (!agentModalOpen) return;
+    if (inOrca) {
+      setTab((prev) => (prev === "context" ? prev : "orca"));
+      void refreshOrcaContext();
+    }
+    setActionSuccess(null);
     setLoadingContext(true);
     fetchExportContext(chosenSession?.name)
       .then((res) => {
@@ -30,7 +64,7 @@ export function AgentConnectModal() {
         setMarkdown("Failed to load canvas context.");
       })
       .finally(() => setLoadingContext(false));
-  }, [agentModalOpen, chosenSession?.name]);
+  }, [agentModalOpen, chosenSession?.name, inOrca, refreshOrcaContext]);
 
   useEffect(() => {
     if (chosenSession?.assignedAgent) {
@@ -42,10 +76,16 @@ export function AgentConnectModal() {
 
   const projectRoot = dataDir ? dataDir.replace(/\/data$/, "") : "<path-to-canvas-repo>";
   const query = new URLSearchParams();
+  if (document?.id && document.id !== "default") query.set("board", document.id);
   if (chosenSession) query.set("focus", chosenSession.name);
   if (agentNameDraft.trim()) query.set("agent", agentNameDraft.trim());
   const qs = query.toString();
-  const httpEndpoint = `${window.location.protocol}//${window.location.hostname}:4310/mcp${qs ? `?${qs}` : ""}`;
+  const basePort = orcaContext?.serverPort ?? 4310;
+  const hostOrigin =
+    inOrca || window.location.protocol === "orca-plugin-frame:"
+      ? `http://127.0.0.1:${basePort}`
+      : `${window.location.protocol}//${window.location.hostname}:${basePort}`;
+  const httpEndpoint = `${hostOrigin}/mcp${qs ? `?${qs}` : ""}`;
 
   const serverKey = chosenSession
     ? `design-canvas-${chosenSession.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
@@ -91,10 +131,40 @@ export function AgentConnectModal() {
     }
   };
 
+  const handleLaunch = async () => {
+    setActionBusy(true);
+    setActionSuccess(null);
+    const res = await launchOrcaAgent({
+      agent: launchAgentKind,
+      focusSessionRef: chosenSession?.name,
+      prompt: launchPrompt.trim() || undefined,
+    });
+    setActionBusy(false);
+    if (res) {
+      setLaunchPrompt("");
+      setActionSuccess(`Launched ${launchAgentKind} in Orca terminal ${res.terminalId}`);
+    }
+  };
+
+  const handleSendBrief = async (terminalId: string) => {
+    setActionBusy(true);
+    setActionSuccess(null);
+    const ok = await sendToOrcaAgent({
+      terminalId,
+      focusSessionRef: chosenSession?.name,
+    });
+    setActionBusy(false);
+    if (ok) {
+      setActionSuccess("Sent canvas focus brief directly to the running agent terminal.");
+    }
+  };
+
+  const liveAgents = orcaContext?.agents ?? [];
+
   return (
     <div
       onClick={() => setAgentModalOpen(false)}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -107,9 +177,13 @@ export function AgentConnectModal() {
               <Bot className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Connect AI Agents</h2>
+              <h2 className="text-base font-semibold text-slate-900">
+                {inOrca ? "Orca Agents & Live MCP" : "Connect AI Agents"}
+              </h2>
               <p className="text-xs text-slate-500">
-                Connect shared or focus-sandboxed agents with live sync &amp; full version history
+                {inOrca
+                  ? "design-canvas MCP is automatically injected into Orca agents — launch or drive terminals directly"
+                  : "Connect shared or focus-sandboxed agents with live sync & full version history"}
               </p>
             </div>
           </div>
@@ -123,7 +197,21 @@ export function AgentConnectModal() {
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-2 border-b border-slate-100 bg-slate-50/70 px-6 py-2.5">
+        <div className="flex flex-wrap gap-2 border-b border-slate-100 bg-slate-50/70 px-6 py-2.5">
+          {inOrca && (
+            <button
+              type="button"
+              onClick={() => setTab("orca")}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                tab === "orca"
+                  ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200"
+                  : "text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              <Rocket className="h-3.5 w-3.5 text-indigo-600" />
+              Orca Agents ({liveAgents.length})
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab("mcp")}
@@ -134,7 +222,7 @@ export function AgentConnectModal() {
             }`}
           >
             <Plug className="h-3.5 w-3.5 text-emerald-600" />
-            MCP Server (Live Sync)
+            {inOrca ? "Manual MCP Config" : "MCP Server (Live Sync)"}
           </button>
           <button
             type="button"
@@ -150,7 +238,7 @@ export function AgentConnectModal() {
           </button>
         </div>
 
-        {/* Scope Selector (shared across both tabs) */}
+        {/* Scope Selector (shared across tabs) */}
         <div className="border-b border-slate-100 bg-white px-6 py-3">
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div>
@@ -210,7 +298,138 @@ export function AgentConnectModal() {
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
-          {tab === "mcp" ? (
+          {tab === "orca" && inOrca ? (
+            <>
+              {/* Auto-MCP Banner */}
+              <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-900">
+                <div>
+                  <p className="font-semibold">Zero-Config Orca MCP Active</p>
+                  <p className="mt-0.5 text-emerald-800">
+                    Every agent launched in Orca automatically sees the <code>design-canvas</code> MCP server (
+                    <code>{orcaContext?.mcpUrl ?? httpEndpoint}</code>) routed to this workspace&apos;s active board.
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10px] font-bold text-white">
+                  AUTO
+                </span>
+              </div>
+
+              {actionSuccess && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-medium text-indigo-800">
+                  {actionSuccess}
+                </div>
+              )}
+
+              {/* Launch New Orca Agent */}
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Launch New Orca Agent on {chosenSession ? `"${chosenSession.name}"` : "This Board"}
+                  </h3>
+                  {orcaContext?.workspace && (
+                    <span className="text-[11px] text-slate-500">
+                      {orcaContext.workspace.displayName} ({orcaContext.workspace.branch})
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <select
+                    value={launchAgentKind}
+                    onChange={(e) => setLaunchAgentKind(e.target.value)}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-indigo-400 focus:outline-none"
+                  >
+                    {ORCA_AGENT_CHOICES.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={launchPrompt}
+                    onChange={(e) => setLaunchPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleLaunch();
+                    }}
+                    placeholder="Optional instruction (e.g. fix Pin #1 spacing)..."
+                    className="sm:col-span-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={actionBusy || !orcaContext?.workspace}
+                  onClick={() => void handleLaunch()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <Rocket className="h-3.5 w-3.5" />
+                  <span>{actionBusy ? "Launching…" : "Launch Agent in Workspace"}</span>
+                </button>
+              </div>
+
+              {/* Running Workspace Agents */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-semibold text-slate-900">
+                  Running Orca Agents in Workspace ({liveAgents.length})
+                </h3>
+                {liveAgents.length === 0 ? (
+                  <p className="rounded-2xl border border-dashed border-slate-200 px-4 py-5 text-center text-xs text-slate-500">
+                    No running agent terminals in this workspace yet. Launch one above!
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {liveAgents.map((agent, idx) => (
+                      <div
+                        key={agent.terminalId || `${agent.agent || "agent"}-${idx}`}
+                        className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-xs font-semibold text-slate-900">
+                              {agent.title || agent.agent || "Agent"}
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                agent.state === "working"
+                                  ? "bg-indigo-100 text-indigo-700"
+                                  : agent.state === "waiting" || agent.state === "blocked"
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "bg-emerald-100 text-emerald-700"
+                              }`}
+                            >
+                              {agent.state}
+                            </span>
+                          </div>
+                          {agent.task?.title && (
+                            <p className="mt-0.5 truncate text-[11px] text-slate-500">{agent.task.title}</p>
+                          )}
+                        </div>
+                        {agent.terminalId && (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void focusOrcaTerminal(agent.terminalId!)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              <Terminal className="h-3 w-3" />
+                              Focus
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => void handleSendBrief(agent.terminalId!)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Send className="h-3 w-3 text-emerald-400" />
+                              Send Focus
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : tab === "mcp" ? (
             <>
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
@@ -238,41 +457,44 @@ export function AgentConnectModal() {
                 </pre>
               </div>
 
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-800">
-                    Option B — Stdio MCP Bridge
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void copyText("stdio", stdioConfigSnippet)}
-                    className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 cursor-pointer"
-                  >
-                    {copiedKey === "stdio" ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" /> Copy JSON
-                      </>
-                    )}
-                  </button>
+              {!inOrca && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-800">
+                      Option B — Stdio MCP Bridge
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText("stdio", stdioConfigSnippet)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 cursor-pointer"
+                    >
+                      {copiedKey === "stdio" ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" /> Copy JSON
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <pre className="overflow-x-auto rounded-2xl bg-slate-900 p-4 text-xs leading-relaxed text-slate-100">
+                    {stdioConfigSnippet}
+                  </pre>
                 </div>
-                <pre className="overflow-x-auto rounded-2xl bg-slate-900 p-4 text-xs leading-relaxed text-slate-100">
-                  {stdioConfigSnippet}
-                </pre>
-              </div>
+              )}
 
               <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-4 text-xs leading-relaxed text-emerald-900 space-y-1.5">
                 <p className="font-semibold">Available MCP Tools</p>
                 <p className="text-emerald-800">
-                  <strong>Canvas &amp; Visuals:</strong> <code>get_canvas</code>, <code>inspect_node</code>,{" "}
-                  <code>inspect_group</code>, <code>add_note</code>, <code>add_image_from_path</code>,{" "}
-                  <code>add_video_from_path</code>, <code>add_web_preview</code>, <code>update_web_preview</code>,{" "}
-                  <code>update_node</code>, <code>delete_node</code>, <code>create_group</code>,{" "}
-                  <code>update_group</code>, <code>delete_group</code>, <code>list_comments</code>,{" "}
-                  <code>create_comment</code>, <code>reply_to_comment</code>, <code>set_comment_status</code>.
+                  <strong>Canvas &amp; Visuals:</strong> <code>list_boards</code>, <code>get_canvas</code>,{" "}
+                  <code>inspect_node</code>, <code>inspect_group</code>, <code>add_note</code>,{" "}
+                  <code>add_image_from_path</code>, <code>add_video_from_path</code>, <code>add_web_preview</code>,{" "}
+                  <code>update_web_preview</code>, <code>patch_web_preview</code>, <code>update_node</code>,{" "}
+                  <code>delete_node</code>, <code>create_group</code>, <code>update_group</code>,{" "}
+                  <code>delete_group</code>, <code>list_comments</code>, <code>create_comment</code>,{" "}
+                  <code>reply_to_comment</code>, <code>set_comment_status</code>.
                 </p>
                 <p className="text-emerald-800">
                   <strong>Multi-Agent Focus:</strong> <code>list_focus_sessions</code>, <code>get_focus</code>,{" "}

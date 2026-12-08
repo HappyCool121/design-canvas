@@ -1,5 +1,62 @@
 @import "tailwindcss";
 
+:root {
+  --dc-bg: var(--orca-background, #f5f6f8);
+  --dc-dot: var(--orca-border, #cbd5e1);
+  --dc-surface: var(--orca-card, #ffffff);
+  --dc-surface-glass: color-mix(in srgb, var(--orca-card, #ffffff) 92%, transparent);
+  --dc-surface-muted: var(--orca-muted, #f1f5f9);
+  --dc-border: var(--orca-border, #e2e8f0);
+  --dc-text: var(--orca-foreground, #0f172a);
+  --dc-text-muted: var(--orca-muted-foreground, #64748b);
+  --dc-accent: var(--orca-primary, #4f46e5);
+}
+
+/* Explicit light override inside a dark Orca host frame */
+html.dark[data-canvas-theme="light"],
+html[data-canvas-theme="light"][data-canvas-theme-mode="light"] {
+  --dc-bg: #f5f6f8;
+  --dc-dot: #cbd5e1;
+  --dc-surface: #ffffff;
+  --dc-surface-glass: rgba(255, 255, 255, 0.92);
+  --dc-surface-muted: #f1f5f9;
+  --dc-border: #e2e8f0;
+  --dc-text: #0f172a;
+  --dc-text-muted: #64748b;
+  --dc-accent: #4f46e5;
+  color-scheme: light;
+}
+
+/* Dark theme: active when data-canvas-theme="dark", or before JS boot when Orca sets html.dark */
+html.dark:not([data-canvas-theme="light"]),
+html[data-canvas-theme="dark"] {
+  --dc-bg: var(--orca-background, #0d1016);
+  --dc-dot: var(--orca-border, #252c38);
+  --dc-surface: var(--orca-card, #151922);
+  --dc-surface-glass: color-mix(in srgb, var(--orca-card, #151922) 92%, transparent);
+  --dc-surface-muted: var(--orca-muted, #1e2430);
+  --dc-border: var(--orca-border, #2a3140);
+  --dc-text: var(--orca-foreground, #e8edf5);
+  --dc-text-muted: var(--orca-muted-foreground, #94a3b8);
+  --dc-accent: var(--orca-primary, #6366f1);
+  color-scheme: dark;
+}
+
+/* Explicit dark override inside a light Orca host frame (avoid inheriting light --orca-* tokens) */
+html.light[data-canvas-theme="dark"],
+html[data-canvas-theme="dark"][data-canvas-theme-mode="dark"] {
+  --dc-bg: #0d1016;
+  --dc-dot: #252c38;
+  --dc-surface: #151922;
+  --dc-surface-glass: rgba(21, 25, 34, 0.92);
+  --dc-surface-muted: #1e2430;
+  --dc-border: #2a3140;
+  --dc-text: #e8edf5;
+  --dc-text-muted: #94a3b8;
+  --dc-accent: #6366f1;
+  color-scheme: dark;
+}
+
 @layer base {
   html,
   body,
@@ -8,13 +65,255 @@
     width: 100%;
     margin: 0;
     padding: 0;
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: var(--dc-bg);
+    color: var(--dc-text);
+    font-family: var(--orca-font-sans, "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   }
 }
 
 .canvas-dot-grid {
-  background-color: #f4f5f7;
-  background-image: radial-gradient(circle, #cbd5e1 1.15px, transparent 1.15px);
+  background-color: var(--dc-bg);
+  background-image: radial-gradient(circle, var(--dc-dot) 1.15px, transparent 1.15px);
+}
+
+/* Native Orca dark-mode adaptation for floating chrome, drawers, modals, notes, badges, and inputs */
+html.dark:not([data-canvas-theme="light"]) header .bg-white\/92,
+html[data-canvas-theme="dark"] header .bg-white\/92,
+html.dark:not([data-canvas-theme="light"]) aside .bg-white\/95,
+html[data-canvas-theme="dark"] aside .bg-white\/95,
+html.dark:not([data-canvas-theme="light"]) .bg-white\/92,
+html[data-canvas-theme="dark"] .bg-white\/92,
+html.dark:not([data-canvas-theme="light"]) .bg-white\/95,
+html[data-canvas-theme="dark"] .bg-white\/95 {
+  background-color: var(--dc-surface-glass) !important;
+  border-color: var(--dc-border) !important;
+  color: var(--dc-text) !important;
+}
+
+html.dark:not([data-canvas-theme="light"]) aside,
+html[data-canvas-theme="dark"] aside,
+html.dark:not([data-canvas-theme="light"]) [role="dialog"],
+html[data-canvas-theme="dark"] [role="dialog"] {
+  color: var(--dc-text);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-white,
+html[data-canvas-theme="dark"] .bg-white {
+  background-color: var(--dc-surface);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-slate-50,
+html[data-canvas-theme="dark"] .bg-slate-50,
+html.dark:not([data-canvas-theme="light"]) .bg-slate-50\/70,
+html[data-canvas-theme="dark"] .bg-slate-50\/70,
+html.dark:not([data-canvas-theme="light"]) .bg-slate-50\/80,
+html[data-canvas-theme="dark"] .bg-slate-50\/80,
+html.dark:not([data-canvas-theme="light"]) .bg-slate-100,
+html[data-canvas-theme="dark"] .bg-slate-100,
+html.dark:not([data-canvas-theme="light"]) .bg-slate-100\/90,
+html[data-canvas-theme="dark"] .bg-slate-100\/90,
+html.dark:not([data-canvas-theme="light"]) .bg-slate-200\/60,
+html[data-canvas-theme="dark"] .bg-slate-200\/60 {
+  background-color: var(--dc-surface-muted);
+}
+
+html.dark:not([data-canvas-theme="light"]) .ring-slate-200,
+html[data-canvas-theme="dark"] .ring-slate-200,
+html.dark:not([data-canvas-theme="light"]) .ring-slate-200\/80,
+html[data-canvas-theme="dark"] .ring-slate-200\/80 {
+  --tw-ring-color: var(--dc-border);
+}
+
+/* Native Orca right-sidebar panel surface polish */
+[data-testid="orca-native-sidebar"] {
+  background-color: var(--dc-surface);
+  color: var(--dc-text);
+}
+
+html.dark:not([data-canvas-theme="light"]) .border-slate-100,
+html[data-canvas-theme="dark"] .border-slate-100,
+html.dark:not([data-canvas-theme="light"]) .border-slate-200,
+html[data-canvas-theme="dark"] .border-slate-200,
+html.dark:not([data-canvas-theme="light"]) .border-slate-200\/90,
+html[data-canvas-theme="dark"] .border-slate-200\/90,
+html.dark:not([data-canvas-theme="light"]) .border-slate-200\/80,
+html[data-canvas-theme="dark"] .border-slate-200\/80 {
+  border-color: var(--dc-border);
+}
+
+html.dark:not([data-canvas-theme="light"]) .text-slate-900,
+html[data-canvas-theme="dark"] .text-slate-900,
+html.dark:not([data-canvas-theme="light"]) .text-slate-800,
+html[data-canvas-theme="dark"] .text-slate-800 {
+  color: var(--dc-text);
+}
+
+html.dark:not([data-canvas-theme="light"]) .text-slate-700,
+html[data-canvas-theme="dark"] .text-slate-700,
+html.dark:not([data-canvas-theme="light"]) .text-slate-600,
+html[data-canvas-theme="dark"] .text-slate-600,
+html.dark:not([data-canvas-theme="light"]) .text-slate-500,
+html[data-canvas-theme="dark"] .text-slate-500 {
+  color: var(--dc-text-muted);
+}
+
+/* Dark-mode adaptation for tinted sticky notes, Focus cards, and accent pills */
+html.dark:not([data-canvas-theme="light"]) .bg-amber-50,
+html[data-canvas-theme="dark"] .bg-amber-50,
+html.dark:not([data-canvas-theme="light"]) .bg-amber-50\/70,
+html[data-canvas-theme="dark"] .bg-amber-50\/70,
+html.dark:not([data-canvas-theme="light"]) .bg-amber-50\/95,
+html[data-canvas-theme="dark"] .bg-amber-50\/95 {
+  background-color: rgba(120, 53, 15, 0.28);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-indigo-50,
+html[data-canvas-theme="dark"] .bg-indigo-50,
+html.dark:not([data-canvas-theme="light"]) .bg-indigo-50\/50,
+html[data-canvas-theme="dark"] .bg-indigo-50\/50,
+html.dark:not([data-canvas-theme="light"]) .bg-indigo-50\/70,
+html[data-canvas-theme="dark"] .bg-indigo-50\/70,
+html.dark:not([data-canvas-theme="light"]) .bg-indigo-50\/95,
+html[data-canvas-theme="dark"] .bg-indigo-50\/95 {
+  background-color: rgba(49, 46, 129, 0.34);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-emerald-50,
+html[data-canvas-theme="dark"] .bg-emerald-50,
+html.dark:not([data-canvas-theme="light"]) .bg-emerald-50\/40,
+html[data-canvas-theme="dark"] .bg-emerald-50\/40,
+html.dark:not([data-canvas-theme="light"]) .bg-emerald-50\/70,
+html[data-canvas-theme="dark"] .bg-emerald-50\/70,
+html.dark:not([data-canvas-theme="light"]) .bg-emerald-50\/95,
+html[data-canvas-theme="dark"] .bg-emerald-50\/95 {
+  background-color: rgba(6, 78, 59, 0.32);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-rose-50,
+html[data-canvas-theme="dark"] .bg-rose-50,
+html.dark:not([data-canvas-theme="light"]) .bg-rose-50\/70,
+html[data-canvas-theme="dark"] .bg-rose-50\/70 {
+  background-color: rgba(136, 19, 55, 0.3);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-violet-50\/70,
+html[data-canvas-theme="dark"] .bg-violet-50\/70 {
+  background-color: rgba(76, 29, 149, 0.32);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-sky-50\/70,
+html[data-canvas-theme="dark"] .bg-sky-50\/70 {
+  background-color: rgba(12, 74, 110, 0.32);
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-amber-100,
+html[data-canvas-theme="dark"] .bg-amber-100 {
+  background-color: rgba(146, 64, 14, 0.42);
+  color: #fde68a;
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-indigo-100,
+html[data-canvas-theme="dark"] .bg-indigo-100 {
+  background-color: rgba(67, 56, 202, 0.42);
+  color: #c7d2fe;
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-emerald-100,
+html[data-canvas-theme="dark"] .bg-emerald-100 {
+  background-color: rgba(4, 120, 87, 0.42);
+  color: #a7f3d0;
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-violet-100,
+html[data-canvas-theme="dark"] .bg-violet-100 {
+  background-color: rgba(109, 40, 217, 0.42);
+  color: #ddd6fe;
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-rose-100,
+html[data-canvas-theme="dark"] .bg-rose-100 {
+  background-color: rgba(190, 18, 60, 0.42);
+  color: #fecdd3;
+}
+
+html.dark:not([data-canvas-theme="light"]) .bg-sky-100,
+html[data-canvas-theme="dark"] .bg-sky-100 {
+  background-color: rgba(3, 105, 161, 0.42);
+  color: #bae6fd;
+}
+
+html.dark:not([data-canvas-theme="light"]) .border-amber-200,
+html[data-canvas-theme="dark"] .border-amber-200,
+html.dark:not([data-canvas-theme="light"]) .border-amber-200\/80,
+html[data-canvas-theme="dark"] .border-amber-200\/80,
+html.dark:not([data-canvas-theme="light"]) .border-amber-200\/90,
+html[data-canvas-theme="dark"] .border-amber-200\/90 {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+html.dark:not([data-canvas-theme="light"]) .border-indigo-200,
+html[data-canvas-theme="dark"] .border-indigo-200,
+html.dark:not([data-canvas-theme="light"]) .border-indigo-200\/80,
+html[data-canvas-theme="dark"] .border-indigo-200\/80,
+html.dark:not([data-canvas-theme="light"]) .border-indigo-200\/90,
+html[data-canvas-theme="dark"] .border-indigo-200\/90 {
+  border-color: rgba(99, 102, 241, 0.4);
+}
+
+html.dark:not([data-canvas-theme="light"]) .border-emerald-200,
+html[data-canvas-theme="dark"] .border-emerald-200,
+html.dark:not([data-canvas-theme="light"]) .border-emerald-200\/80,
+html[data-canvas-theme="dark"] .border-emerald-200\/80,
+html.dark:not([data-canvas-theme="light"]) .border-emerald-200\/90,
+html[data-canvas-theme="dark"] .border-emerald-200\/90 {
+  border-color: rgba(16, 185, 129, 0.38);
+}
+
+html.dark:not([data-canvas-theme="light"]) .border-rose-200,
+html[data-canvas-theme="dark"] .border-rose-200,
+html.dark:not([data-canvas-theme="light"]) .border-rose-200\/80,
+html[data-canvas-theme="dark"] .border-rose-200\/80,
+html.dark:not([data-canvas-theme="light"]) .border-rose-200\/90,
+html[data-canvas-theme="dark"] .border-rose-200\/90 {
+  border-color: rgba(244, 63, 94, 0.38);
+}
+
+html.dark:not([data-canvas-theme="light"]) .text-amber-900,
+html[data-canvas-theme="dark"] .text-amber-900,
+html.dark:not([data-canvas-theme="light"]) .text-amber-800,
+html[data-canvas-theme="dark"] .text-amber-800 {
+  color: #fde68a;
+}
+
+html.dark:not([data-canvas-theme="light"]) .text-indigo-900,
+html[data-canvas-theme="dark"] .text-indigo-900,
+html.dark:not([data-canvas-theme="light"]) .text-indigo-800,
+html[data-canvas-theme="dark"] .text-indigo-800,
+html.dark:not([data-canvas-theme="light"]) .text-indigo-700,
+html[data-canvas-theme="dark"] .text-indigo-700 {
+  color: #c7d2fe;
+}
+
+html.dark:not([data-canvas-theme="light"]) .text-emerald-900,
+html[data-canvas-theme="dark"] .text-emerald-900,
+html.dark:not([data-canvas-theme="light"]) .text-emerald-800,
+html[data-canvas-theme="dark"] .text-emerald-800,
+html.dark:not([data-canvas-theme="light"]) .text-emerald-700,
+html[data-canvas-theme="dark"] .text-emerald-700 {
+  color: #a7f3d0;
+}
+
+html.dark:not([data-canvas-theme="light"]) .text-rose-800,
+html[data-canvas-theme="dark"] .text-rose-800,
+html.dark:not([data-canvas-theme="light"]) .text-rose-700,
+html[data-canvas-theme="dark"] .text-rose-700 {
+  color: #fecdd3;
+}
+
+/* Keep website preview iframes & canvas whiteboards clean on white unless styled by page */
+html.dark:not([data-canvas-theme="light"]) [data-preview-state],
+html[data-canvas-theme="dark"] [data-preview-state] {
+  background-color: #ffffff;
 }
 
 /* Reduce GPU paint cost during active pan/zoom gestures */
