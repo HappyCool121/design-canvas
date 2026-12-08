@@ -338,19 +338,7 @@ function isThreadInFocusSession(
 
 function readContainedAssetBuffer(store: ManagedBoard["store"], assetUrlOrName: string): Buffer {
   const safeName = path.basename(assetUrlOrName.split("?")[0]);
-  const opened = store.openContainedAssetFd(safeName);
-  try {
-    const buf = Buffer.allocUnsafe(opened.stat.size);
-    let offset = 0;
-    while (offset < opened.stat.size) {
-      const n = fs.readSync(opened.fd, buf, offset, opened.stat.size - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return buf.subarray(0, offset);
-  } finally {
-    fs.closeSync(opened.fd);
-  }
+  return store.readContainedAssetBuffer(safeName).buffer;
 }
 
 function guessMimeFromExt(filePath: string): string {
@@ -765,11 +753,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  const buildInternalPreviewUrl = (nodeId: string, revision: number, boardId: string): string => {
+    const base = `http://127.0.0.1:${serverPort}/previews/${encodeURIComponent(nodeId)}?rev=${revision}&board=${encodeURIComponent(boardId)}`;
+    const cap = appInstance?.issueScopedCapability({
+      role: "agent",
+      boardId,
+      nodeId,
+      agentName: "snapshot-baker",
+      exp: Math.floor(Date.now() / 1000) + 60,
+    });
+    return cap ? `${base}&cap=${encodeURIComponent(cap)}` : base;
+  };
+
   const openBoardInBrowser = async (
     boardId?: string,
   ): Promise<{ opened: boolean; url: string; reason?: string }> => {
     const managed = boardId ? boardManager.setActiveBoard(boardId) : boardManager.resolveBoard();
-    const url = getServerUrl(managed.id);
+    const baseUrl = getServerUrl(managed.id);
+    const ticket = appInstance?.issueBootstrapTicket();
+    const url = ticket
+      ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}bootstrap=${encodeURIComponent(ticket)}`
+      : baseUrl;
     const res = await openOrFocusOrcaBrowserTab({
       url,
       originPrefix: `http://127.0.0.1:${serverPort}`,
@@ -1662,15 +1666,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               typeof p.expectedVersion === "number" && Number.isInteger(p.expectedVersion)
                 ? p.expectedVersion
                 : undefined;
-            if (expectedVersion !== undefined) {
-              const liveVersion = store.getCanvas().currentVersion;
-              if (liveVersion !== expectedVersion) {
-                throw new Error(
-                  `VERSION_CONFLICT: Canvas moved to version ${liveVersion} (expected ${expectedVersion}). Reload or reconcile before renaming.`,
-                );
-              }
-            }
-            return store.renameCanvas(String(p.name || ""));
+            return store.renameCanvas(String(p.name || ""), undefined, expectedVersion);
           }
           case "createNote":
             return store.addNoteNode({
@@ -1879,7 +1875,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (mutatesManagedBoard && managed.record.filePath) {
         boardManager.assertBackingFileClean(managed.id);
       }
-      const result = await dispatch(action);
+      let result: unknown;
+      try {
+        result = await dispatch(action);
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          "code" in err &&
+          typeof (err as { code?: unknown }).code === "string" &&
+          !err.message.includes(String((err as { code: string }).code))
+        ) {
+          throw new Error(`[${(err as { code: string }).code}] ${err.message}`);
+        }
+        throw err;
+      }
       if (mutatesManagedBoard && managed.record.filePath) {
         const writeErr = boardManager.getFileWriteError(managed.id);
         if (writeErr) {
@@ -2055,7 +2064,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const targetUrl =
             node.source.kind === "url"
               ? node.source.url
-              : `http://127.0.0.1:${serverPort}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(managed.id)}`;
+              : buildInternalPreviewUrl(node.id, node.revision, managed.id);
           const shot = await snapshotCache.getOrBakeSnapshot({
             node,
             targetUrl,
@@ -2126,7 +2135,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             const targetUrl =
               node.source.kind === "url"
                 ? node.source.url
-                : `http://127.0.0.1:${serverPort}/previews/${encodeURIComponent(node.id)}?rev=${node.revision}&board=${encodeURIComponent(managed.id)}`;
+                : buildInternalPreviewUrl(node.id, node.revision, managed.id);
             const shot = await snapshotCache.getOrBakeSnapshot({
               node,
               targetUrl,

@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { CanvasGroup, CanvasNode, CommentThread, EntityChange } from "../shared/types.js";
@@ -166,9 +166,21 @@ export function createCanvasMcpServer(
     actor?: ActorContext;
     boardManager?: BoardManager;
     isBoardHardBound?: boolean;
+    issuePreviewCapability?: (boardId: string, nodeId: string) => string;
   },
 ): McpServer {
   const getBaseUrl = options?.getBaseUrl ?? (() => `http://127.0.0.1:${process.env.CANVAS_PORT || 4310}`);
+  const issuePreviewCapability = options?.issuePreviewCapability;
+  const buildInternalBakeUrl = (
+    node: Extract<CanvasNode, { type: "web-preview" }>,
+    targetStore: CanvasStore,
+  ): string => {
+    if (node.source.kind === "url") return node.source.url;
+    const base = `${getBaseUrl()}${buildPreviewUrl(node, targetStore)}`;
+    if (!issuePreviewCapability) return base;
+    const cap = issuePreviewCapability(targetStore.boardId, node.id);
+    return `${base}&cap=${encodeURIComponent(cap)}`;
+  };
   const defaultSnapshotCache = options?.snapshotCache ?? new SnapshotCache(defaultStore.dataDir);
   const boardManager = options?.boardManager;
   const isBoardHardBound = Boolean(options?.isBoardHardBound);
@@ -289,6 +301,7 @@ export function createCanvasMcpServer(
     targetStore.emitAgentActivity(action, `${prefix}: ${detail}`, {
       ...extra,
       agentName: label,
+      actorId: actor.principalId,
       focusSessionId,
       focusSessionName,
     });
@@ -304,8 +317,9 @@ export function createCanvasMcpServer(
   ): Promise<{ data: string; mimeType: string; annotated: boolean } | null> {
     const threads = targetStore.getThreadsForNode(node.id, actor);
     if (node.type === "image") {
+      const safeName = path.basename(node.assetUrl.split("?")[0]);
       const rendered = await renderAnnotatedImage({
-        diskPath: targetStore.getAssetDiskPath(node),
+        rawBuffer: targetStore.readContainedAssetBuffer(safeName).buffer,
         node,
         threads,
         includePins,
@@ -322,10 +336,15 @@ export function createCanvasMcpServer(
         frameBuffer = await extractVideoFrameBuffer(targetStore.getAssetDiskPath(node), timestampSec);
       }
       if (!frameBuffer) {
-        const posterPath = targetStore.getPosterDiskPath(node);
-        if (posterPath && fs.existsSync(posterPath)) {
-          frameBuffer = fs.readFileSync(posterPath);
-        } else {
+        if (node.posterUrl) {
+          try {
+            const safePoster = path.basename(node.posterUrl.split("?")[0]);
+            frameBuffer = targetStore.readContainedAssetBuffer(safePoster).buffer;
+          } catch {
+            frameBuffer = null;
+          }
+        }
+        if (!frameBuffer) {
           frameBuffer = await extractVideoFrameBuffer(targetStore.getAssetDiskPath(node), 0);
         }
       }
@@ -346,10 +365,7 @@ export function createCanvasMcpServer(
       };
     }
     if (node.type === "web-preview") {
-      const targetUrl =
-        node.source.kind === "url"
-          ? node.source.url
-          : `${getBaseUrl()}${buildPreviewUrl(node, targetStore)}`;
+      const targetUrl = buildInternalBakeUrl(node, targetStore);
       const shot = await targetSnapshotCache.getOrBakeSnapshot({
         node,
         targetUrl,
@@ -506,8 +522,9 @@ export function createCanvasMcpServer(
         const textSummary = formatNodeDetails(store, node, threads);
 
         if (node.type === "image") {
+          const safeName = path.basename(node.assetUrl.split("?")[0]);
           const rendered = await renderAnnotatedImage({
-            diskPath: store.getAssetDiskPath(node),
+            rawBuffer: store.readContainedAssetBuffer(safeName).buffer,
             node,
             threads,
             includePins,
@@ -565,10 +582,7 @@ export function createCanvasMcpServer(
         }
 
         if (node.type === "web-preview") {
-          const targetUrl =
-            node.source.kind === "url"
-              ? node.source.url
-              : `${getBaseUrl()}${buildPreviewUrl(node, store)}`;
+          const targetUrl = buildInternalBakeUrl(node, store);
           try {
             const shot = await snapshotCache.getOrBakeSnapshot({ node, targetUrl });
             const rendered = await renderAnnotatedBuffer({

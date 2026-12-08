@@ -13,6 +13,7 @@ import type {
 } from "../shared/types.js";
 import { CanvasStore, createEmptyCanvasDocument, normalizeCanvasDocument } from "./store.js";
 import { SnapshotCache } from "./snapshot-cache.js";
+import { cancelAllScreenshots } from "./screenshot.js";
 
 export interface BoardRecord {
   id: string;
@@ -1798,6 +1799,7 @@ export class BoardManager {
    */
   public async drainAllCaches(timeoutMs = 2000): Promise<void> {
     const loadedBoards = Array.from(this.loaded.values());
+    cancelAllScreenshots();
     const drainTasks: Array<Promise<unknown>> = [];
     for (const managed of loadedBoards) {
       try {

@@ -983,6 +983,14 @@ export function createCanvasApp(options?: {
       actor,
       boardManager,
       isBoardHardBound,
+      issuePreviewCapability: (targetBoardId: string, nodeId: string) =>
+        issueScopedCapability({
+          role: "agent",
+          boardId: targetBoardId,
+          nodeId,
+          agentName: "snapshot-baker",
+          exp: Math.floor(Date.now() / 1000) + 60,
+        }),
     });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
