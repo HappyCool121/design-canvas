@@ -304,6 +304,10 @@ let activeHistoryFilters: {
 } | null = null;
 const CLIENT_SOURCE_ID = `surface-${Math.random().toString(36).slice(2, 9)}`;
 const PRESENCE_TTL_MS = 18_000;
+const DETACHED_CONFLICT_NOTICE =
+  "Opened in detached editor mode (duplicate board ID detected) — saves stay scoped to this file.";
+const STALE_REJECTED_WARNING =
+  "External file change was older than the live board; showing latest live board.";
 
 interface ProjectedNodeBounds {
   x: number;
@@ -391,6 +395,26 @@ function isStaleBoardRequest(
   return false;
 }
 
+export type DocOrderTuple = readonly [stateRevision: number, currentVersion: number];
+
+export function getDocOrderTuple(doc: CanvasDocument | null | undefined): DocOrderTuple {
+  if (!doc) return [0, 0];
+  const currentVersion =
+    typeof doc.currentVersion === "number" && Number.isFinite(doc.currentVersion)
+      ? doc.currentVersion
+      : 0;
+  const stateRevision =
+    typeof doc.stateRevision === "number" && Number.isFinite(doc.stateRevision)
+      ? doc.stateRevision
+      : currentVersion;
+  return [stateRevision, currentVersion];
+}
+
+export function compareDocOrderTuple(a: DocOrderTuple, b: DocOrderTuple): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
 function isStaleSameBoardDocument(
   currentDoc: CanvasDocument | null,
   nextDoc: CanvasDocument,
@@ -398,9 +422,7 @@ function isStaleSameBoardDocument(
 ): boolean {
   if (forceAuthoritative || !currentDoc) return false;
   if (currentDoc.id !== nextDoc.id) return false;
-  const curVer = Number.isFinite(currentDoc.currentVersion) ? currentDoc.currentVersion : 0;
-  const nextVer = Number.isFinite(nextDoc.currentVersion) ? nextDoc.currentVersion : 0;
-  return nextVer < curVer;
+  return compareDocOrderTuple(getDocOrderTuple(nextDoc), getDocOrderTuple(currentDoc)) < 0;
 }
 
 function makeRevertIdempotencyKey(
@@ -891,18 +913,28 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
             if (editorSync && orca?.plugin) {
               lastEditorBaseline = editorSync.isFromNewTemplate ? null : editorSync.initialDocument;
 
+              type AttachStatus = "attached" | "hydrated" | "stale_rejected" | "detached_conflict";
+              interface AttachEditorOutcome {
+                attachStatus?: AttachStatus;
+                document: CanvasDocument;
+                boardId: string;
+                fileWriteError?: string | null;
+                cancelled?: boolean;
+              }
+
               const attachEditorDoc = async (
                 docToAttach: CanvasDocument,
                 isInitial: boolean,
                 explicitBaseVersion?: number,
-              ) => {
+                options?: { suppressStaleSideEffects?: boolean },
+              ): Promise<AttachEditorOutcome | null> => {
                 if (editorSync.decodeError) {
                   set({
                     isReadOnlyEditor: true,
                     connectionStatus: "connected",
                     errorMessage: editorSync.decodeError,
                   });
-                  return;
+                  return null;
                 }
 
                 const reqGen = boardTransitionGen;
@@ -928,18 +960,56 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                   boardId: string;
                   document: CanvasDocument;
                   fileBacked?: boolean;
+                  attachStatus?: AttachStatus;
                   readOnly?: boolean;
                   fileWriteError?: string | null;
                 };
 
-                if (closed || boardTransitionGen !== reqGen) return;
-                if (attached.fileBacked !== undefined) {
+                if (closed || boardTransitionGen !== reqGen) {
+                  return {
+                    attachStatus: attached.attachStatus,
+                    document: attached.document,
+                    boardId: attached.boardId,
+                    fileWriteError: attached.fileWriteError,
+                    cancelled: true,
+                  };
+                }
+
+                const attachStatus = attached.attachStatus;
+                if (attachStatus === "detached_conflict") {
+                  // Keep saves scoped to Orca's native document session so duplicate IDs never overwrite another file.
+                  activeEditorFileBacked = false;
+                } else if (attached.fileBacked !== undefined) {
                   activeEditorFileBacked = Boolean(attached.fileBacked);
                 }
+
                 const effectiveReadOnly = Boolean(handleReadOnly || attached.readOnly);
                 const hasWriteError = Boolean(attached.fileWriteError);
                 const prevBoardId = get().activeBoardId ?? get().document?.id;
                 const boardChanged = Boolean(prevBoardId && prevBoardId !== attached.boardId);
+
+                if (attachStatus === "stale_rejected" && options?.suppressStaleSideEffects) {
+                  setActiveBoardId(attached.boardId);
+                  if (boardChanged) {
+                    set({ ...createBoardResetPatch(), activeBoardId: attached.boardId });
+                  }
+                  applySyncedDocument(attached.document, {
+                    mirrorToEditor: false,
+                    syncEditorBaseline: false,
+                    forceAuthoritative: true,
+                  });
+                  set({
+                    isReadOnlyEditor: effectiveReadOnly,
+                    connectionStatus: "connected",
+                  });
+                  return {
+                    attachStatus,
+                    document: attached.document,
+                    boardId: attached.boardId,
+                    fileWriteError: attached.fileWriteError,
+                  };
+                }
+
                 setActiveBoardId(attached.boardId);
                 if (boardChanged) {
                   set({ ...createBoardResetPatch(), activeBoardId: attached.boardId });
@@ -950,16 +1020,41 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                   applySyncedDocument(attached.document, {
                     mirrorToEditor: false,
                     fileWriteError: attached.fileWriteError ?? "Failed to write canvas file.",
-                    forceAuthoritative: isInitial || boardChanged,
+                    forceAuthoritative: isInitial || boardChanged || attachStatus === "stale_rejected",
                   });
                   set({
                     isReadOnlyEditor: effectiveReadOnly,
                     connectionStatus: "connected",
                   });
-                  return;
+                  return {
+                    attachStatus,
+                    document: attached.document,
+                    boardId: attached.boardId,
+                    fileWriteError: attached.fileWriteError,
+                  };
                 }
 
                 syncFileWriteErrorState(null);
+
+                if (attachStatus === "stale_rejected") {
+                  applySyncedDocument(attached.document, {
+                    mirrorToEditor: false,
+                    syncEditorBaseline: true,
+                    forceAuthoritative: true,
+                  });
+                  set({
+                    isReadOnlyEditor: effectiveReadOnly,
+                    connectionStatus: "connected",
+                    errorMessage: STALE_REJECTED_WARNING,
+                  });
+                  return {
+                    attachStatus,
+                    document: attached.document,
+                    boardId: attached.boardId,
+                    fileWriteError: attached.fileWriteError,
+                  };
+                }
+
                 // Only push back to Orca's document session on initial attach when initializing a
                 // brand-new __new__ template file (and not read-only); opening an existing .canvas.json stays clean!
                 if (isInitial && editorSync.isFromNewTemplate && !effectiveReadOnly) {
@@ -977,30 +1072,116 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                 set({
                   isReadOnlyEditor: effectiveReadOnly,
                   connectionStatus: "connected",
-                  errorMessage: null,
+                  errorMessage:
+                    attachStatus === "detached_conflict" ? DETACHED_CONFLICT_NOTICE : null,
                 });
+                return {
+                  attachStatus,
+                  document: attached.document,
+                  boardId: attached.boardId,
+                  fileWriteError: attached.fileWriteError,
+                };
+              };
+
+              let externalReplaceInFlight = false;
+              let queuedExternalDoc: CanvasDocument | null = null;
+              let queuedBaseOverride: CanvasDocument | null = null;
+
+              const processExternalReplace = async (
+                incomingDoc: CanvasDocument,
+                baseOverride: CanvasDocument | null,
+              ): Promise<boolean> => {
+                if (closed) return false;
+                if (editorSync.decodeError) {
+                  await attachEditorDoc(incomingDoc, false);
+                  return false;
+                }
+
+                const capturedBase = baseOverride ?? lastEditorBaseline;
+                const currentLiveDoc = get().document;
+                const sameBoard = Boolean(currentLiveDoc && currentLiveDoc.id === incomingDoc.id);
+                const firstBaseDoc =
+                  sameBoard && capturedBase && capturedBase.id === currentLiveDoc!.id
+                    ? capturedBase
+                    : currentLiveDoc;
+                const firstPayload =
+                  sameBoard && firstBaseDoc
+                    ? mergeDocuments3Way(firstBaseDoc, incomingDoc, currentLiveDoc!)
+                    : incomingDoc;
+                const firstBaseVersion = sameBoard
+                  ? currentLiveDoc!.currentVersion
+                  : incomingDoc.currentVersion;
+
+                const firstRes = await attachEditorDoc(firstPayload, false, firstBaseVersion, {
+                  suppressStaleSideEffects: true,
+                });
+                if (!firstRes || firstRes.cancelled || closed) return false;
+
+                if (firstRes.attachStatus !== "stale_rejected") {
+                  return !firstRes.fileWriteError;
+                }
+
+                // Rebase once against the newly returned live document (bounded to 1 retry)
+                const freshLiveDoc = firstRes.document;
+                const rebaseBase =
+                  capturedBase && capturedBase.id === freshLiveDoc.id
+                    ? capturedBase
+                    : freshLiveDoc;
+                const rebasedExternal =
+                  incomingDoc.id === freshLiveDoc.id
+                    ? incomingDoc
+                    : { ...incomingDoc, id: freshLiveDoc.id };
+                const rebasedDoc = mergeDocuments3Way(rebaseBase, rebasedExternal, freshLiveDoc);
+                const retryRes = await attachEditorDoc(
+                  rebasedDoc,
+                  false,
+                  freshLiveDoc.currentVersion,
+                  { suppressStaleSideEffects: false },
+                );
+                if (!retryRes || retryRes.cancelled || closed) return false;
+                return retryRes.attachStatus !== "stale_rejected" && !retryRes.fileWriteError;
+              };
+
+              const drainExternalReplaceQueue = async () => {
+                if (externalReplaceInFlight) return;
+                externalReplaceInFlight = true;
+                try {
+                  while (!closed && queuedExternalDoc) {
+                    const nextDoc = queuedExternalDoc;
+                    queuedExternalDoc = null;
+                    const baseForThisDoc = queuedBaseOverride;
+                    try {
+                      const accepted = await processExternalReplace(nextDoc, baseForThisDoc);
+                      if (queuedExternalDoc && accepted) {
+                        // A newer external disk snapshot arrived while this one was in flight:
+                        // use the just-accepted external snapshot as its 3-way merge ancestor.
+                        queuedBaseOverride = nextDoc;
+                      }
+                    } catch {
+                      // Keep draining any newer queued external replacement
+                    }
+                  }
+                } finally {
+                  queuedBaseOverride = null;
+                  externalReplaceInFlight = false;
+                }
               };
 
               unsubExternal = editorSync.onExternalReplace((replacedDoc) => {
                 if (closed) return;
-                if (editorSync.decodeError) {
-                  void attachEditorDoc(replacedDoc, false).catch(() => {});
-                  return;
-                }
-                const currentLiveDoc = get().document;
-                if (currentLiveDoc && currentLiveDoc.id === replacedDoc.id) {
-                  const baseDoc =
-                    lastEditorBaseline && lastEditorBaseline.id === currentLiveDoc.id
-                      ? lastEditorBaseline
-                      : currentLiveDoc;
-                  const mergedDoc = mergeDocuments3Way(baseDoc, replacedDoc, currentLiveDoc);
-                  void attachEditorDoc(mergedDoc, false, currentLiveDoc.currentVersion).catch(() => {});
-                } else {
-                  void attachEditorDoc(replacedDoc, false, replacedDoc.currentVersion).catch(() => {});
-                }
+                queuedExternalDoc = replacedDoc;
+                void drainExternalReplaceQueue();
               });
 
-              await attachEditorDoc(editorSync.initialDocument, true);
+              externalReplaceInFlight = true;
+              try {
+                await attachEditorDoc(editorSync.initialDocument, true);
+              } finally {
+                externalReplaceInFlight = false;
+              }
+              if (!closed && queuedExternalDoc) {
+                void drainExternalReplaceQueue();
+              }
             } else {
               const reqGen = boardTransitionGen;
               const reqBoardId = getActiveBoardId();
@@ -1187,7 +1368,9 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         .fetchCanvas(reqBoardId ?? undefined)
         .then((doc) => {
           if (closed || boardTransitionGen !== reqGen) return;
-          if (reqBoardId && getActiveBoardId() && getActiveBoardId() !== reqBoardId) return;
+          const currentBoardId = get().activeBoardId ?? get().document?.id ?? getActiveBoardId();
+          if (reqBoardId && currentBoardId && currentBoardId !== reqBoardId) return;
+          if (!reqBoardId && currentBoardId && currentBoardId !== doc.id) return;
           setActiveBoardId(doc.id);
           applySyncedDocument(doc, {
             mirrorToEditor: false,
@@ -1265,6 +1448,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
           if (msg.type === "canvas:sync") {
             const prevBoardId = get().activeBoardId ?? get().document?.id;
             const nextBoardId = msg.boardId ?? msg.document.id;
+            const firstAuthoritativeBoard = Boolean(!prevBoardId && nextBoardId);
             const boardChanged = Boolean(prevBoardId && nextBoardId && prevBoardId !== nextBoardId);
             const forceAuthoritative = boardChanged || reconnectAuthoritativePending;
             reconnectAuthoritativePending = false;
@@ -1278,6 +1462,18 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
                 mirrorToEditor: false,
                 fileWriteError: msg.fileWriteError,
                 forceAuthoritative: true,
+              });
+              refreshUndoTimeline(nextBoardId, nextGen);
+            } else if (firstAuthoritativeBoard && nextBoardId) {
+              // Fence any slower in-flight initial unbound REST fetchCanvas() reply once WS assigns the first board.
+              boardTransitionGen += 1;
+              const nextGen = boardTransitionGen;
+              setActiveBoardId(nextBoardId);
+              applySyncedDocument(msg.document, {
+                mirrorToEditor: false,
+                syncEditorBaseline: activeEditorFileBacked && !hasWriteError,
+                fileWriteError: msg.fileWriteError,
+                forceAuthoritative,
               });
               refreshUndoTimeline(nextBoardId, nextGen);
             } else {
@@ -1734,13 +1930,13 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     })),
   clearError: () => set({ errorMessage: null }),
 
-  renameBoard: async (name, _expectedVersion) => {
+  renameBoard: async (name, expectedVersion) => {
     if (!guardWritable()) return false;
     const trimmed = name.trim();
     if (!trimmed) return false;
     const { reqBoardId, reqGen } = captureRequestContext(get);
     try {
-      const doc = await api.renameCanvas(trimmed, reqBoardId ?? undefined);
+      const doc = await api.renameCanvas(trimmed, reqBoardId ?? undefined, expectedVersion);
       if (isStaleBoardRequest(get, reqBoardId, reqGen)) return false;
       set((state) =>
         isStaleSameBoardDocument(state.document, doc) ? state : { document: doc },
@@ -1918,7 +2114,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     const entityKey = `node:${nodeId}`;
     const reqSeq = ++localMutationSeq;
     entityWriteSeq.set(entityKey, reqSeq);
-    const startVersion = get().document?.currentVersion ?? 0;
+    const beforeTuple = getDocOrderTuple(get().document);
     const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.patchNode(nodeId, patch, reqBoardId ?? undefined);
@@ -1928,7 +2124,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
         if (
           authoritativeSyncSeq > startSyncSeq &&
-          (state.document.currentVersion ?? 0) > startVersion
+          compareDocOrderTuple(getDocOrderTuple(state.document), beforeTuple) > 0
         ) {
           return state;
         }
@@ -2093,7 +2289,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     const entityKey = `group:${groupId}`;
     const reqSeq = ++localMutationSeq;
     entityWriteSeq.set(entityKey, reqSeq);
-    const startVersion = get().document?.currentVersion ?? 0;
+    const beforeTuple = getDocOrderTuple(get().document);
     const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.patchGroup(groupId, patch, reqBoardId ?? undefined);
@@ -2103,7 +2299,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
         if (
           authoritativeSyncSeq > startSyncSeq &&
-          (state.document.currentVersion ?? 0) > startVersion
+          compareDocOrderTuple(getDocOrderTuple(state.document), beforeTuple) > 0
         ) {
           return state;
         }
@@ -2373,7 +2569,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     const entityKey = `thread:${threadId}`;
     const reqSeq = ++localMutationSeq;
     entityWriteSeq.set(entityKey, reqSeq);
-    const startVersion = get().document?.currentVersion ?? 0;
+    const beforeTuple = getDocOrderTuple(get().document);
     const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.replyToThread(threadId, body.trim(), reqBoardId ?? undefined);
@@ -2383,7 +2579,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
         if (
           authoritativeSyncSeq > startSyncSeq &&
-          (state.document.currentVersion ?? 0) > startVersion
+          compareDocOrderTuple(getDocOrderTuple(state.document), beforeTuple) > 0
         ) {
           return state;
         }
@@ -2409,7 +2605,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
     const entityKey = `thread:${threadId}`;
     const reqSeq = ++localMutationSeq;
     entityWriteSeq.set(entityKey, reqSeq);
-    const startVersion = get().document?.currentVersion ?? 0;
+    const beforeTuple = getDocOrderTuple(get().document);
     const startSyncSeq = authoritativeSyncSeq;
     try {
       const updated = await api.patchThread(threadId, { status }, reqBoardId ?? undefined);
@@ -2419,7 +2615,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => {
         if (entityWriteSeq.get(entityKey) !== reqSeq) return state;
         if (
           authoritativeSyncSeq > startSyncSeq &&
-          (state.document.currentVersion ?? 0) > startVersion
+          compareDocOrderTuple(getDocOrderTuple(state.document), beforeTuple) > 0
         ) {
           return state;
         }

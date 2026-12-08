@@ -119,33 +119,39 @@ export function parseCanvasFileText(text: string): DecodedCanvasFileResult {
   const rawId = typeof parsed.id === "string" ? parsed.id.trim() : "";
   const isFromNewTemplate = !rawId || rawId === "__new__";
   const fallback = createClientEmptyDocument(isFromNewTemplate ? undefined : rawId);
+  const document: CanvasDocument = {
+    ...fallback,
+    ...parsed,
+    id: fallback.id,
+    name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name : fallback.name,
+    nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+    groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+    threads: Array.isArray(parsed.threads) ? parsed.threads : [],
+    focus: isPlainObject(parsed.focus)
+      ? (parsed.focus as CanvasDocument["focus"])
+      : fallback.focus,
+    focusSessions:
+      Array.isArray(parsed.focusSessions) && parsed.focusSessions.length > 0
+        ? parsed.focusSessions
+        : fallback.focusSessions,
+    activeFocusSessionId: parsed.activeFocusSessionId ?? fallback.activeFocusSessionId,
+    nextPinNumber:
+      typeof parsed.nextPinNumber === "number" && Number.isFinite(parsed.nextPinNumber)
+        ? parsed.nextPinNumber
+        : 1,
+    currentVersion:
+      typeof parsed.currentVersion === "number" && Number.isFinite(parsed.currentVersion)
+        ? parsed.currentVersion
+        : 1,
+    updatedAt: parsed.updatedAt || fallback.updatedAt,
+  };
+  if (typeof parsed.stateRevision === "number" && Number.isFinite(parsed.stateRevision)) {
+    document.stateRevision = parsed.stateRevision;
+  } else {
+    delete document.stateRevision;
+  }
   return {
-    document: {
-      ...fallback,
-      ...parsed,
-      id: fallback.id,
-      name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name : fallback.name,
-      nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
-      groups: Array.isArray(parsed.groups) ? parsed.groups : [],
-      threads: Array.isArray(parsed.threads) ? parsed.threads : [],
-      focus: isPlainObject(parsed.focus)
-        ? (parsed.focus as CanvasDocument["focus"])
-        : fallback.focus,
-      focusSessions:
-        Array.isArray(parsed.focusSessions) && parsed.focusSessions.length > 0
-          ? parsed.focusSessions
-          : fallback.focusSessions,
-      activeFocusSessionId: parsed.activeFocusSessionId ?? fallback.activeFocusSessionId,
-      nextPinNumber:
-        typeof parsed.nextPinNumber === "number" && Number.isFinite(parsed.nextPinNumber)
-          ? parsed.nextPinNumber
-          : 1,
-      currentVersion:
-        typeof parsed.currentVersion === "number" && Number.isFinite(parsed.currentVersion)
-          ? parsed.currentVersion
-          : 1,
-      updatedAt: parsed.updatedAt || fallback.updatedAt,
-    },
+    document,
     isFromNewTemplate,
     decodeError: null,
   };
@@ -345,6 +351,10 @@ export function mergeCanvasDocuments(
   const baseVer = Number.isFinite(base.currentVersion) ? base.currentVersion : 1;
   const outsideVer = Number.isFinite(outside.currentVersion) ? outside.currentVersion : 1;
   const mineVer = Number.isFinite(mine.currentVersion) ? mine.currentVersion : 1;
+  const stateRevisions = [base.stateRevision, outside.stateRevision, mine.stateRevision].filter(
+    (v): v is number => typeof v === "number" && Number.isFinite(v),
+  );
+  const stateRevision = stateRevisions.length > 0 ? Math.max(...stateRevisions) : undefined;
 
   return {
     id: outside.id || mine.id || base.id,
@@ -364,6 +374,7 @@ export function mergeCanvasDocuments(
         }
       : mine.focus,
     currentVersion: Math.max(baseVer, outsideVer, mineVer),
+    ...(stateRevision !== undefined ? { stateRevision } : {}),
     updatedAt:
       outside.updatedAt > mine.updatedAt ? outside.updatedAt : mine.updatedAt,
   };
@@ -425,6 +436,7 @@ export async function startOrcaEditorDocumentSync(): Promise<EditorSyncHandle | 
   });
 
   let lastSerialized = encodeCanvasFileText(session.value);
+  let wasInDecodeError = Boolean(decodeError);
 
   return {
     initialDocument: session.value,
@@ -447,8 +459,15 @@ export async function startOrcaEditorDocumentSync(): Promise<EditorSyncHandle | 
     },
     onExternalReplace: (listener: (doc: CanvasDocument) => void) => {
       const sub = session.onReplace((nextDoc) => {
+        if (decodeError) {
+          wasInDecodeError = true;
+          listener(nextDoc);
+          return;
+        }
+        const recoveredFromDecodeError = wasInDecodeError;
+        wasInDecodeError = false;
         const nextSerialized = encodeCanvasFileText(nextDoc);
-        if (!decodeError && nextSerialized === lastSerialized) return;
+        if (!recoveredFromDecodeError && nextSerialized === lastSerialized) return;
         lastSerialized = nextSerialized;
         listener(nextDoc);
       });

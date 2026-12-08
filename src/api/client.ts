@@ -54,9 +54,42 @@ export const FRAME_CLIENT_ID =
     ? `frame_${crypto.randomUUID()}`
     : `frame_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 
+function normalizeHeaders(headers?: HeadersInit): Record<string, string> {
+  if (!headers) return {};
+  if (headers instanceof Headers) {
+    const out: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    const out: Record<string, string> = {};
+    for (const [key, value] of headers) {
+      out[key] = value;
+    }
+    return out;
+  }
+  return { ...headers };
+}
+
 async function safeFetch(url: string, init?: RequestInit, boardId?: string): Promise<Response> {
   try {
-    return await fetch(withBoardQuery(url, boardId), init);
+    const headers = normalizeHeaders(init?.headers);
+    if (url.startsWith("/api/")) {
+      const token = getOrcaBridgeToken();
+      if (token && !headers["X-Orca-Bridge-Token"]) {
+        headers["X-Orca-Bridge-Token"] = token;
+      }
+      const resolvedBoardId = boardId ?? getActiveBoardId();
+      if (resolvedBoardId && !headers["X-Canvas-Board"]) {
+        headers["X-Canvas-Board"] = resolvedBoardId;
+      }
+    }
+    return await fetch(withBoardQuery(url, boardId), {
+      ...init,
+      headers,
+    });
   } catch {
     throw new Error(SERVER_UNREACHABLE_MSG);
   }
@@ -92,8 +125,8 @@ async function requestJson<T>(url: string, init?: RequestInit, boardId?: string)
       ...init,
       headers: {
         "Content-Type": "application/json",
+        ...normalizeHeaders(init?.headers),
         ...orcaAuthHeaders(boardId),
-        ...(init?.headers || {}),
       },
     },
     boardId,
@@ -152,13 +185,21 @@ export function fetchCanvas(boardId?: string): Promise<CanvasDocument> {
   return requestJson<CanvasDocument>("/api/canvas", undefined, boardId);
 }
 
-export function renameCanvas(name: string, boardId?: string): Promise<CanvasDocument> {
-  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasDocument>("renameCanvas", { name }, boardId);
+export function renameCanvas(
+  name: string,
+  boardId?: string,
+  expectedVersion?: number,
+): Promise<CanvasDocument> {
+  const body = stripUndefinedDeep({
+    name,
+    expectedVersion,
+  });
+  if (isOrcaIsolatedFrame()) return pluginRpc<CanvasDocument>("renameCanvas", body, boardId);
   return requestJson<CanvasDocument>(
     "/api/canvas",
     {
       method: "PATCH",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(body),
     },
     boardId,
   );

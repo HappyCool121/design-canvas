@@ -265,7 +265,10 @@ async function fetchChunkedAssetBytes(
             `Asset fileKey changed mid-transfer: ${fileKey ?? "none"} -> ${next.fileKey ?? "none"}`,
           );
         }
+        // Raw static assets (`kind === "asset"`) are immutable files validated via fileKey/totalBytes/mimeType;
+        // do not abort/retry them when unrelated board mutations bump docVersion.
         if (
+          params.kind !== "asset" &&
           (docVersion !== undefined || next.docVersion !== undefined) &&
           next.docVersion !== docVersion
         ) {
